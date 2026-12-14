@@ -25,7 +25,7 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 mod address;
 
 mod t_address;
-pub use t_address::TAddress;
+pub use t_address::{P521SigningKey, TAddress, sign_p521_builtin_call};
 
 pub mod compute_key;
 pub use compute_key::*;

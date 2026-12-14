@@ -2,7 +2,14 @@
 
 This repository starts the transparent account implementation in snarkVM. Its baseline is the snarkVM commit pinned by snarkOS at `2cd0d7bd5`. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
 
-The account crate exposes `TAddress::from_ml_dsa_65_public_key` for a 1,952-byte FIPS 204 public key. The 33-byte account key is `0x01 || SHA-256(0x01 || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
+The account crate derives a 33-byte t-address as `scheme || SHA-256(scheme || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
+
+| Account scheme | Tag | Public-key encoding | Constructor |
+| --- | --- | --- | --- |
+| ML-DSA-65 | `0x01` | 1,952-byte FIPS 204 public key | `TAddress::from_ml_dsa_65_public_key` |
+| ECDSA P-521 | `0x02` | 67-byte compressed SEC1 point | `TAddress::from_p521_public_key` |
+
+For P-521 account authorization, pass the canonical unsigned body to `sign_p521_builtin_call` or `TAddress::verify_p521_builtin_call`. Both hash the ASCII prefix `aleo/builtin/v1` followed by the body with SHA-512. The signer returns 132 bytes, with `r` and low-`s` as 66-byte big-endian integers. The verifier checks the supplied public key against the claimed account and rejects high-`s` signatures. P-521 is a classical account scheme. The V1 design requires ML-DSA-65 for t-validator consensus signatures.
 
 Run the address conformance tests from the repository root.
 
@@ -11,6 +18,8 @@ cargo test --locked -p snarkvm-console-account --test t_address
 ```
 
 The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrn6m0tjrx`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
+
+The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
 
 The next integration milestone is a legacy-funded `transfer_in` followed by a t-to-t transfer and a transfer back to legacy. That milestone needs signed built-in calls, fee handling, and activation of the transparent pool.
 

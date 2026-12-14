@@ -23,6 +23,11 @@ features = [ "address", "boolean", "field", "group", "scalar" ]
 [dependencies.bs58]
 version = "0.5"
 
+[dependencies.p521]
+version = "0.14.1"
+default-features = false
+features = [ "ecdsa" ]
+
 [dependencies.sha2]
 workspace = true
 
@@ -34,6 +39,9 @@ workspace = true
 features = [ "derive" ]
 
 [dev-dependencies.bincode]
+workspace = true
+
+[dev-dependencies.hex]
 workspace = true
 
 [dev-dependencies.criterion]

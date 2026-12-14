@@ -13,7 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use snarkvm_console_account::{Address, FromBytes, Result, TAddress, ToBytes, bech32};
+use snarkvm_console_account::{
+    Address,
+    FromBytes,
+    P521SigningKey,
+    Result,
+    TAddress,
+    ToBytes,
+    bech32,
+    sign_p521_builtin_call,
+};
 use snarkvm_console_network::MainnetV0;
 
 const PUBLIC_KEY: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
@@ -47,7 +56,7 @@ fn standalone_bytes_and_framed_reads() -> Result<()> {
     assert_eq!(TAddress::read_le(&mut stream)?, address);
     assert_eq!(stream, [0xa5]);
     let mut reserved_scheme = raw;
-    reserved_scheme[0] = 2;
+    reserved_scheme[0] = 0x03;
     assert!(TAddress::from_bytes_le(&reserved_scheme).is_err());
     Ok(())
 }
@@ -57,7 +66,7 @@ fn invalid_text_is_rejected() -> Result<()> {
     let bytes = ADDRESS.parse::<TAddress>()?.to_bytes_le()?;
     let hrp = bech32::Hrp::parse("aleot")?;
     let mut reserved_scheme = bytes.clone();
-    reserved_scheme[0] = 2;
+    reserved_scheme[0] = 0x03;
     for invalid in [
         // The checksum is valid, but the final data symbol has nonzero padding.
         "aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrnmxel875".to_owned(),
@@ -80,5 +89,97 @@ fn serde_uses_the_canonical_text_and_fixed_binary_forms() -> Result<()> {
     assert_eq!(serde_json::from_value::<TAddress>(serde_json::json!(ADDRESS))?, address);
     assert_eq!(bincode::serialize(&address)?, address.to_bytes_le()?);
     assert_eq!(bincode::deserialize::<TAddress>(&address.to_bytes_le()?)?, address);
+    Ok(())
+}
+
+// The public point is the SEC 2 P-521 generator. The RFC 6979 signature was
+// generated with noble-curves and independently verified with OpenSSL.
+const P521_KEY_HEX: &str = "0200c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
+const P521_ADDRESS: &str = "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w";
+const CALL_BODY: &[u8] = b"t-address P-521 account fixture 0";
+const P521_SIG_HEX: &str = concat!(
+    "0077ffa8d3b30f74697aa9e5f091344f37170ea27bf1b18fc0fb9e3ecf54ef654595f3c16176b03a2f51d7296b8af539287bd18e37fd70bec9ea8a5386eca9c51fab",
+    "009126609f3652577308ed28c75d065e6c3751d6f422b9f46e62a1613e5ce1ebab7158c2f26734203122f5262ce2c87cc0905044b6106d71fcb01f6d304b695f8602",
+);
+
+#[test]
+fn p521_interoperability() -> Result<()> {
+    let public_key = hex::decode(P521_KEY_HEX)?;
+    let address = TAddress::from_p521_public_key(&public_key)?;
+    assert_eq!(address.as_bytes()[0], 0x02);
+    assert_eq!(address.to_string(), P521_ADDRESS);
+    assert_eq!(P521_ADDRESS.parse::<TAddress>()?, address);
+    assert_eq!(TAddress::from_bytes_le(address.as_bytes())?, address);
+    assert_eq!(serde_json::from_value::<TAddress>(serde_json::json!(P521_ADDRESS))?, address);
+    assert_eq!(bincode::serialize(&address)?, address.as_bytes().as_slice());
+
+    let mut scalar = [0u8; 66];
+    scalar[65] = 1;
+    let key = P521SigningKey::from_slice(&scalar)?;
+    assert_eq!(key.verifying_key().to_sec1_point(true).as_bytes(), public_key);
+    let signed = sign_p521_builtin_call(&key, CALL_BODY)?;
+    assert_eq!(hex::encode(signed), P521_SIG_HEX);
+    address.verify_p521_builtin_call(&public_key, CALL_BODY, &signed)?;
+    Ok(())
+}
+
+#[test]
+fn p521_requires_canonical_compressed_points() -> Result<()> {
+    let public_key = hex::decode(P521_KEY_HEX)?;
+    let mut out_of_field = [0xff; 67];
+    out_of_field[0] = 2;
+    // x = 3 is in the base field but has no point on P-521.
+    let mut off_curve = [0; 67];
+    off_curve[0] = 2;
+    off_curve[66] = 3;
+    let mut bad_prefix = public_key.clone();
+    bad_prefix[0] = 4;
+    assert!(TAddress::from_p521_public_key(&public_key[..66]).is_err());
+    assert!(TAddress::from_p521_public_key(&bad_prefix).is_err());
+    assert!(TAddress::from_p521_public_key(&out_of_field).is_err());
+    assert!(TAddress::from_p521_public_key(&off_curve).is_err());
+    assert!(TAddress::from_p521_public_key(&[0]).is_err());
+    let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(&public_key)?;
+    assert!(TAddress::from_p521_public_key(key.to_sec1_point(false).as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn p521_signature_binds_address_scheme_and_call() -> Result<()> {
+    let public_key = hex::decode(P521_KEY_HEX)?;
+    let signature = hex::decode(P521_SIG_HEX)?;
+    let address = P521_ADDRESS.parse::<TAddress>()?;
+    let mut other_key = public_key.clone();
+    other_key[0] ^= 1;
+    let other_address = TAddress::from_p521_public_key(&other_key)?;
+    assert_ne!(address, other_address);
+    assert!(other_address.verify_p521_builtin_call(&public_key, CALL_BODY, &signature).is_err());
+    assert!(address.verify_p521_builtin_call(&other_key, CALL_BODY, &signature).is_err());
+    assert!(address.verify_p521_builtin_call(&public_key, b"different body", &signature).is_err());
+    let mut wrong_scheme = *address.as_bytes();
+    wrong_scheme[0] = 1;
+    assert!(TAddress::try_from(wrong_scheme)?.verify_p521_builtin_call(&public_key, CALL_BODY, &signature).is_err());
+
+    let unprefixed_sig = hex::decode(concat!(
+        "006bb0722cd44e6a07693f798b2ace5a4f02889d2fa7a6636175a3c3c72058fbc841be46268975a22ac8acb85fa6dfe520e645575f69ae73343ea5ff384a6cc17481",
+        "006dcbaa6531ccad229321690917d033d729b1314e3dc85f148867581c064865b4278b1d37808d4f82ee4c60a639c8995c7cf8226323c2f1b0295011491f3da815d4",
+    ))?;
+    assert!(address.verify_p521_builtin_call(&public_key, CALL_BODY, &unprefixed_sig).is_err());
+    Ok(())
+}
+
+#[test]
+fn p521_rejects_high_s_and_malformed_signatures() -> Result<()> {
+    let public_key = hex::decode(P521_KEY_HEX)?;
+    let signature = hex::decode(P521_SIG_HEX)?;
+    let address = P521_ADDRESS.parse::<TAddress>()?;
+    let mut high_s = signature.clone();
+    high_s[66..].copy_from_slice(&hex::decode("016ed99f60c9ada88cf712d738a2f9a193c8ae290bdd460b919d5e9ec1a31e145488f8c3951c8b0f65488aa5d4662e8ce53feb7113a81c2a4afe9c0286d327d8de07")?);
+    let der = p521::ecdsa::Signature::from_slice(&signature)?.to_der();
+    let mut trailing = signature.clone();
+    trailing.push(0);
+    for malformed in [high_s.as_slice(), &signature[..131], &trailing, &[0; 132], &[0xff; 132], der.as_bytes()] {
+        assert!(address.verify_p521_builtin_call(&public_key, CALL_BODY, malformed).is_err());
+    }
     Ok(())
 }

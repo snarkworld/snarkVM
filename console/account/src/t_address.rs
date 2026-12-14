@@ -15,6 +15,12 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
+pub use p521::ecdsa::SigningKey as P521SigningKey;
+use p521::ecdsa::{
+    Signature as P521Signature,
+    VerifyingKey as P521VerifyingKey,
+    signature::{MultipartSigner, MultipartVerifier},
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -45,6 +51,23 @@ use crate::{
 const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleot");
 const ML_DSA_65: u8 = 0x01;
 const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
+const P521: u8 = 0x02;
+const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
+
+/// Signs the built-in-call domain followed by the canonical unsigned body with ECDSA P-521/SHA-512.
+/// The result is the fixed-width, big-endian concatenation of r and low-s (66 bytes each).
+pub fn sign_p521_builtin_call(key: &P521SigningKey, unsigned_body: &[u8]) -> Result<[u8; 132]> {
+    let signature: P521Signature = key.try_multipart_sign(&[BUILTIN_CALL_DOMAIN, unsigned_body])?;
+    Ok(signature.normalize_s().to_bytes().into())
+}
+
+fn parse_p521_public_key(public_key: &[u8]) -> Result<P521VerifyingKey> {
+    ensure!(
+        public_key.len() == 67 && matches!(public_key[0], 0x02 | 0x03),
+        "Expected a compressed 67-byte P-521 public key"
+    );
+    Ok(P521VerifyingKey::from_sec1_bytes(public_key)?)
+}
 
 /// A V1 transparent address. Its 33 bytes contain the signature scheme and the digest of its tagged public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,11 +77,31 @@ impl TAddress {
     /// Derives an address from the FIPS 204 encoding of an ML-DSA-65 public key.
     pub fn from_ml_dsa_65_public_key(public_key: &[u8]) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
-        let digest = Sha256::new().chain_update([ML_DSA_65]).chain_update(public_key).finalize();
+        Ok(Self::from_tagged_public_key(ML_DSA_65, public_key))
+    }
+
+    /// Derives an account address from the canonical compressed SEC1 encoding of a P-521 public key.
+    pub fn from_p521_public_key(public_key: &[u8]) -> Result<Self> {
+        parse_p521_public_key(public_key)?;
+        Ok(Self::from_tagged_public_key(P521, public_key))
+    }
+
+    /// Verifies a fixed-width, low-s P-521 built-in-call signature against this account address.
+    /// The caller supplies the canonical unsigned body, including its network and genesis binding.
+    pub fn verify_p521_builtin_call(&self, public_key: &[u8], unsigned_body: &[u8], signature: &[u8]) -> Result<()> {
+        let key = parse_p521_public_key(public_key)?;
+        ensure!(*self == Self::from_tagged_public_key(P521, public_key), "P-521 key does not match the t-address");
+        let signature = P521Signature::from_slice(signature)?;
+        ensure!(signature == signature.normalize_s(), "Expected a low-s P-521 signature");
+        Ok(key.multipart_verify(&[BUILTIN_CALL_DOMAIN, unsigned_body], &signature)?)
+    }
+
+    fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
+        let digest = Sha256::new().chain_update([scheme]).chain_update(public_key).finalize();
         let mut bytes = [0; 33];
-        bytes[0] = ML_DSA_65;
+        bytes[0] = scheme;
         bytes[1..].copy_from_slice(&digest);
-        Ok(Self(bytes))
+        Self(bytes)
     }
 
     /// Returns the canonical binary address used as the transparent account key.
@@ -71,7 +114,7 @@ impl TryFrom<[u8; 33]> for TAddress {
     type Error = Error;
 
     fn try_from(bytes: [u8; 33]) -> Result<Self> {
-        ensure!(bytes[0] == ML_DSA_65, "Unsupported t-address scheme: {}", bytes[0]);
+        ensure!(matches!(bytes[0], ML_DSA_65 | P521), "Unsupported t-address scheme: {}", bytes[0]);
         Ok(Self(bytes))
     }
 }
