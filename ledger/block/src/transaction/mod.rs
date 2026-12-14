@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod builtin;
+pub use builtin::*;
+
 mod deployment;
 pub use deployment::*;
 
@@ -55,6 +58,8 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
+    /// The built-in transaction authorizes a native public transfer and its fees.
+    Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
 }
 
 impl<N: Network> Transaction<N> {
@@ -106,6 +111,13 @@ impl<N: Network> Transaction<N> {
         // Construct the execution transaction.
         Ok(Self::Fee(id.into(), fee))
     }
+
+    /// Initializes a built-in transaction from a verified signed intent.
+    pub fn from_builtin(signed: SignedBuiltin<N>) -> Result<Self> {
+        signed.verify()?;
+        let id = *Self::builtin_tree(&signed.body)?.root();
+        Ok(Self::Builtin(id.into(), Box::new(signed)))
+    }
 }
 
 impl<N: Network> Transaction<N> {
@@ -125,6 +137,12 @@ impl<N: Network> Transaction<N> {
     #[inline]
     pub const fn is_fee(&self) -> bool {
         matches!(self, Self::Fee(..))
+    }
+
+    /// Returns `true` if the transaction is a built-in transaction.
+    #[inline]
+    pub const fn is_builtin(&self) -> bool {
+        matches!(self, Self::Builtin(..))
     }
 }
 
@@ -181,35 +199,40 @@ impl<N: Network> Transaction<N> {
             _ => None,
         }
     }
-}
 
-/// A helper enum for iterators and consuming iterators over a transaction.
-enum IterWrap<T, I1: Iterator<Item = T>, I2: Iterator<Item = T>, I3: Iterator<Item = T>> {
-    Deploy(I1),
-    Execute(I2),
-    Fee(I3),
-}
-
-impl<T, I1: Iterator<Item = T>, I2: Iterator<Item = T>, I3: Iterator<Item = T>> Iterator for IterWrap<T, I1, I2, I3> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Returns the signed intent if the transaction is a built-in transaction.
+    pub fn builtin(&self) -> Option<&SignedBuiltin<N>> {
         match self {
-            Self::Deploy(iter) => iter.next(),
-            Self::Execute(iter) => iter.next(),
-            Self::Fee(iter) => iter.next(),
+            Self::Builtin(_, signed) => Some(signed),
+            _ => None,
         }
     }
 }
 
-impl<T, I1: DoubleEndedIterator<Item = T>, I2: DoubleEndedIterator<Item = T>, I3: DoubleEndedIterator<Item = T>>
-    DoubleEndedIterator for IterWrap<T, I1, I2, I3>
+/// A helper enum for iterators and consuming iterators over a transaction.
+enum IterWrap<T, I1: Iterator<Item = T>, I2: Iterator<Item = T>> {
+    SingleTransition(I1),
+    Execute(I2),
+}
+
+impl<T, I1: Iterator<Item = T>, I2: Iterator<Item = T>> Iterator for IterWrap<T, I1, I2> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::SingleTransition(iter) => iter.next(),
+            Self::Execute(iter) => iter.next(),
+        }
+    }
+}
+
+impl<T, I1: DoubleEndedIterator<Item = T>, I2: DoubleEndedIterator<Item = T>> DoubleEndedIterator
+    for IterWrap<T, I1, I2>
 {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Deploy(iter) => iter.next_back(),
+            Self::SingleTransition(iter) => iter.next_back(),
             Self::Execute(iter) => iter.next_back(),
-            Self::Fee(iter) => iter.next_back(),
         }
     }
 }
@@ -220,7 +243,7 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Deploy(id, ..) => *id,
             Self::Execute(id, ..) => *id,
-            Self::Fee(id, ..) => *id,
+            Self::Fee(id, ..) | Self::Builtin(id, ..) => *id,
         }
     }
 
@@ -231,6 +254,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.total_fee()?)),
         }
     }
 
@@ -241,6 +265,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.base_fee)),
         }
     }
 
@@ -251,6 +276,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.priority_fee)),
         }
     }
 
@@ -260,6 +286,7 @@ impl<N: Network> Transaction<N> {
             Self::Deploy(_, _, _, _, fee) => Some(fee.clone()),
             Self::Execute(_, _, _, fee) => fee.clone(),
             Self::Fee(_, fee) => Some(fee.clone()),
+            Self::Builtin(..) => None,
         }
     }
 }
@@ -277,6 +304,7 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
+            Self::Builtin(..) => false,
         }
     }
 
@@ -312,6 +340,7 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
+            Self::Builtin(..) => None,
         }
     }
 
@@ -340,11 +369,12 @@ impl<N: Network> Transaction<N> {
     /// Returns an iterator over all transitions.
     pub fn transitions(&self) -> impl '_ + DoubleEndedIterator<Item = &Transition<N>> {
         match self {
-            Self::Deploy(_, _, _, _, fee) => IterWrap::Deploy(Some(fee.transition()).into_iter()),
+            Self::Deploy(_, _, _, _, fee) => IterWrap::SingleTransition(Some(fee.transition()).into_iter()),
             Self::Execute(_, _, execution, fee) => {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
-            Self::Fee(_, fee) => IterWrap::Fee(Some(fee.transition()).into_iter()),
+            Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.transition()).into_iter()),
+            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
         }
     }
 
@@ -407,11 +437,12 @@ impl<N: Network> Transaction<N> {
     /// Returns a consuming iterator over all transitions.
     pub fn into_transitions(self) -> impl DoubleEndedIterator<Item = Transition<N>> {
         match self {
-            Self::Deploy(_, _, _, _, fee) => IterWrap::Deploy(Some(fee.into_transition()).into_iter()),
+            Self::Deploy(_, _, _, _, fee) => IterWrap::SingleTransition(Some(fee.into_transition()).into_iter()),
             Self::Execute(_, _, execution, fee) => {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
-            Self::Fee(_, fee) => IterWrap::Fee(Some(fee.into_transition()).into_iter()),
+            Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.into_transition()).into_iter()),
+            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
         }
     }
 

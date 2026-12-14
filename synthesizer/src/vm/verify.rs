@@ -164,6 +164,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             bail!("Transaction '{}' already exists in the ledger", transaction.id())
         }
 
+        if let Transaction::Builtin(id, signed) = transaction {
+            ensure!(rejected_id.is_none(), "Built-in transaction '{id}' has an unexpected rejected ID");
+            let height = current_block_height.checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
+            return self.check_builtin_at(transaction, signed, height);
+        }
+        Self::ensure_credits_t_namespace(transaction)?;
+
         // Compute the Merkle root of the transaction.
         // Debug-mode only, as the `Transaction` constructor recomputes the transaction ID at initialization.
         #[cfg(debug_assertions)]
@@ -750,6 +757,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
             }
             Transaction::Fee(..) => { /* no-op */ }
+            Transaction::Builtin(..) => unreachable!("Built-in transactions are checked before process verification"),
         }
 
         // Because the Stacks in the Process may have changed, recreate the cache key.
@@ -850,6 +858,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Ensure the fee can be safely skipped.
                     ensure!(!is_fee_required, "Transaction '{id}' is missing a fee (execution)");
                 }
+            }
+            Transaction::Builtin(id, signed) => {
+                ensure!(rejected_id.is_none(), "Built-in transaction '{id}' has an unexpected rejected ID");
+                let height = current_height.checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
+                self.check_builtin_at(transaction, signed, height)?;
             }
             // Note: This transaction type does not need to check the fee amount, because:
             //  1. The fee is guaranteed to be non-zero by the constructor of `Transaction::Fee`.

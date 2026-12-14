@@ -3925,3 +3925,274 @@ fn test_store_open_error_advice() {
     let error = crate::store_open_error(anyhow::anyhow!("Corruption: bad block")).to_string();
     assert!(error.contains("snarkos clean"), "{error}");
 }
+
+#[cfg(feature = "dev-network")]
+#[test]
+fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
+    use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, p521_builtin_public_key};
+    use snarkvm_ledger_block::{BuiltinAddress, BuiltinBody, SignedBuiltin};
+    use snarkvm_synthesizer::{
+        CREDITS_T_PROGRAM_ID,
+        program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait},
+    };
+
+    const CREDIT: u64 = 1_000_000;
+    let rng = &mut TestRng::fixed(521);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.latest_block();
+    let replay_storage = StorageMode::new_test(None);
+    let replay = CurrentLedger::load(genesis.clone(), replay_storage.clone())?;
+    let activation = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing dev activation height")?;
+    let credits_t = ProgramID::from_str(CREDITS_T_PROGRAM_ID)?;
+    let account = Identifier::from_str("account")?;
+    let legacy_signer = BuiltinAddress::Legacy(address);
+    let legacy_recipient = Address::try_from(&PrivateKey::new(rng)?)?;
+    let payout = BuiltinAddress::Legacy(legacy_recipient);
+    let mut p521_scalar = [0; 66];
+    p521_scalar[65] = 1;
+    let p521_first = P521SigningKey::from_slice(&p521_scalar)?;
+    p521_scalar[65] = 2;
+    let p521_second = P521SigningKey::from_slice(&p521_scalar)?;
+    let pq_first = MlDsa65SigningKey::from_seed(&[3; 32]);
+    let pq_second = MlDsa65SigningKey::from_seed(&[4; 32]);
+    let p521_first_address = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_first))?;
+    let p521_second_address = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_second))?;
+    let pq_first_address = TAddress::from_ml_dsa_65_public_key(&pq_first.public_key())?;
+    let pq_second_address = TAddress::from_ml_dsa_65_public_key(&pq_second.public_key())?;
+
+    let state_root = ledger.latest_state_root();
+    let body = |signer, recipient, amount, salt| -> Result<_> {
+        let mut body = BuiltinBody {
+            network: CurrentNetwork::ID,
+            genesis: genesis.hash(),
+            state_root,
+            expires_at: activation + 10,
+            base_fee: 0,
+            priority_fee: 11,
+            salt: [salt; 32],
+            signer,
+            recipient,
+            amount,
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        Ok(body)
+    };
+    let p521_in = body(legacy_signer, BuiltinAddress::Transparent(p521_first_address), 100 * CREDIT, 1)?;
+    let pq_in = body(legacy_signer, BuiltinAddress::Transparent(pq_first_address), 100 * CREDIT, 2)?;
+    let p521_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(p521_in.clone(), &private_key, rng)?)?;
+    let pq_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(pq_in, &private_key, rng)?)?;
+    let fee = |transaction: &Transaction<CurrentNetwork>| -> Result<u64> {
+        Ok(*transaction.base_fee_amount()? + *transaction.priority_fee_amount()?)
+    };
+
+    let prepare = |transactions, rng: &mut TestRng| {
+        ledger
+            .prepare_advance_to_next_beacon_block_with_timestamp(
+                &private_key,
+                vec![],
+                vec![],
+                transactions,
+                ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+                rng,
+            )
+            .context("Failed to prepare the public transfer test block")
+    };
+    let verify_and_apply = |block: &Block<CurrentNetwork>, rng: &mut TestRng| -> Result<Vec<_>> {
+        let (block_spend_limit, block_synthesis_limit) = Authority::<CurrentNetwork>::beacon_limits(block.height());
+        let state = FinalizeGlobalState::new::<CurrentNetwork>(
+            block.round(),
+            block.height(),
+            (block.height() >= CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V12)?).then_some(block.timestamp()),
+            block.cumulative_weight(),
+            block.cumulative_proof_target(),
+            block.previous_hash(),
+            block_spend_limit,
+            block_synthesis_limit,
+        )?;
+        let ratified = replay.vm.check_speculate(
+            state,
+            block.timestamp() - replay.latest_timestamp(),
+            block.ratifications(),
+            block.solutions(),
+            block.transactions(),
+            rng,
+        )?;
+        assert_eq!(block.transactions().to_finalize_root(ratified.clone())?, block.finalize_root());
+        ledger.advance_to_next_block(block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_hash(), replay.latest_hash());
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(ratified)
+    };
+    let balance = |ledger: &CurrentLedger, program, key: &Plaintext<CurrentNetwork>| -> Result<u64> {
+        match ledger.vm.finalize_store().get_value_confirmed(program, account, key)? {
+            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => Ok(*balance),
+            None => Ok(0),
+            _ => bail!("Invalid account balance"),
+        }
+    };
+    let transparent_key = |address: TAddress| -> Result<Plaintext<CurrentNetwork>> {
+        format!("[{}]", address.as_bytes().iter().map(|byte| format!("{byte}u8")).join(", ")).parse()
+    };
+
+    while ledger.latest_height() < activation - 2 {
+        let block = prepare(vec![], rng)?;
+        ledger.advance_to_next_block(&block)?;
+        replay.advance_to_next_block(&block)?;
+    }
+
+    assert!(ledger.check_transaction_basic(&p521_in_tx, None, rng).is_err());
+    let pre_activation = prepare(vec![p521_in_tx.clone()], rng)?;
+    assert!(pre_activation.transactions().is_empty());
+    assert_eq!(pre_activation.aborted_transaction_ids(), &[p521_in_tx.id()]);
+    verify_and_apply(&prepare(vec![], rng)?, rng)?;
+    assert!(ledger.get_program(credits_t).is_err());
+    assert!(!ledger.vm.finalize_store().contains_mapping_confirmed(&credits_t, &account)?);
+
+    let legacy_key = Plaintext::from(Literal::Address(address));
+    let legacy_balance = balance(&ledger, ProgramID::credits(), &legacy_key)?;
+    let duplicate = Transaction::from_builtin(SignedBuiltin::sign_legacy(p521_in, &private_key, rng)?)?;
+    assert_eq!(duplicate.id(), p521_in_tx.id());
+    assert_ne!(duplicate.to_bytes_le()?, p521_in_tx.to_bytes_le()?);
+    ledger.check_transaction_basic(&p521_in_tx, None, rng)?;
+    let activation_block = prepare(vec![p521_in_tx.clone(), duplicate, pq_in_tx.clone()], rng)?;
+    assert_eq!(activation_block.transactions().len(), 2);
+    assert!(activation_block.aborted_transaction_ids().is_empty());
+    let activation_operations = verify_and_apply(&activation_block, rng)?;
+    let initializers = activation_operations
+        .into_iter()
+        .filter(|op| matches!(op, FinalizeOperation::InitializeMapping(_)))
+        .collect::<Vec<_>>();
+    let schema = ledger.get_program(credits_t)?;
+    let expected_mappings =
+        ["account", "bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
+    assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
+    assert!(!ledger.vm.process().contains_program(&credits_t));
+    let expected_initializers = schema
+        .mappings()
+        .keys()
+        .map(|mapping| {
+            assert!(ledger.vm.finalize_store().contains_mapping_confirmed(&credits_t, mapping)?);
+            let mut preimage = credits_t.to_bits_le();
+            preimage.push(false);
+            mapping.write_bits_le(&mut preimage);
+            Ok(FinalizeOperation::InitializeMapping(CurrentNetwork::hash_bhp1024(&preimage)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(initializers, expected_initializers);
+    for transparent in [p521_first_address, pq_first_address] {
+        assert_eq!(balance(&ledger, credits_t, &transparent_key(transparent)?)?, 100 * CREDIT);
+    }
+    assert_eq!(ledger.get_confirmed_transaction(p521_in_tx.id())?.id(), p521_in_tx.id());
+
+    let p521_first_account = BuiltinAddress::Transparent(p521_first_address);
+    let p521_second_account = BuiltinAddress::Transparent(p521_second_address);
+    let pq_first_account = BuiltinAddress::Transparent(pq_first_address);
+    let pq_second_account = BuiltinAddress::Transparent(pq_second_address);
+    let p521_transfer = Transaction::from_builtin(SignedBuiltin::sign_p521(
+        body(p521_first_account, p521_second_account, 10 * CREDIT, 3)?,
+        &p521_first,
+    )?)?;
+    let pq_transfer = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+        body(pq_first_account, pq_second_account, 10 * CREDIT, 4)?,
+        &pq_first,
+    )?)?;
+    let p521_out = Transaction::from_builtin(SignedBuiltin::sign_p521(
+        body(p521_second_account, payout, CREDIT, 5)?,
+        &p521_second,
+    )?)?;
+    let pq_out = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+        body(pq_second_account, payout, CREDIT, 6)?,
+        &pq_second,
+    )?)?;
+    let self_transfer = Transaction::from_builtin(SignedBuiltin::sign_p521(
+        body(p521_second_account, p521_second_account, CREDIT, 7)?,
+        &p521_second,
+    )?)?;
+    let rejected = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+        body(pq_second_account, payout, 100 * CREDIT, 8)?,
+        &pq_second,
+    )?)?;
+    let unfunded = MlDsa65SigningKey::from_seed(&[9; 32]);
+    let unpayable_address = TAddress::from_ml_dsa_65_public_key(&unfunded.public_key())?;
+    let unpayable = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+        body(BuiltinAddress::Transparent(unpayable_address), payout, CREDIT, 9)?,
+        &unfunded,
+    )?)?;
+
+    assert!(ledger.check_transaction_basic(&p521_in_tx, None, rng).is_err());
+    let next_block = prepare(
+        vec![
+            p521_transfer.clone(),
+            pq_transfer.clone(),
+            p521_out.clone(),
+            pq_out.clone(),
+            self_transfer.clone(),
+            rejected.clone(),
+            unpayable.clone(),
+        ],
+        rng,
+    )?;
+    assert_eq!(next_block.height(), activation + 1);
+    assert_eq!(next_block.aborted_transaction_ids(), &[unpayable.id()]);
+    assert_eq!(next_block.transactions().len(), 6);
+    assert_eq!(next_block.transactions().get(&self_transfer.id()).context("Missing self-transfer")?.num_finalize(), 1);
+    let rejected_confirmed = next_block.transactions().get(&rejected.id()).context("Missing rejection")?;
+    assert!(rejected_confirmed.is_rejected());
+    assert_eq!(rejected_confirmed.num_finalize(), 1);
+    let operations = verify_and_apply(&next_block, rng)?;
+    assert!(!operations.iter().any(|op| matches!(op, FinalizeOperation::InitializeMapping(_))));
+    assert_eq!(replay.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
+    assert!(replay.vm.finalize_store().get_rejected_reason(&*rejected.id())?.is_some());
+    assert!(ledger.check_transaction_basic(&rejected, None, rng).is_err());
+
+    let mut expired_body = body(p521_first_account, payout, CREDIT, 10)?;
+    expired_body.expires_at = activation + 2;
+    let expired = Transaction::from_builtin(SignedBuiltin::sign_p521(expired_body, &p521_first)?)?;
+    assert!(ledger.check_transaction_basic(&expired, None, rng).is_err());
+    let mut wrong_chain_body = body(p521_first_account, payout, CREDIT, 11)?;
+    wrong_chain_body.genesis = genesis.previous_hash();
+    let wrong_chain = Transaction::from_builtin(SignedBuiltin::sign_p521(wrong_chain_body, &p521_first)?)?;
+    assert!(ledger.check_transaction_basic(&wrong_chain, None, rng).is_err());
+
+    let duplicate_block = prepare(vec![p521_in_tx.clone(), rejected.clone(), unpayable.clone()], rng)?;
+    assert!(duplicate_block.transactions().is_empty());
+    assert!(duplicate_block.aborted_transaction_ids().is_empty());
+    verify_and_apply(&duplicate_block, rng)?;
+
+    for ledger in [&ledger, &replay] {
+        assert_eq!(
+            balance(ledger, ProgramID::credits(), &legacy_key)?,
+            legacy_balance - 200 * CREDIT - fee(&p521_in_tx)? - fee(&pq_in_tx)?
+        );
+        let payout_key = Plaintext::from(Literal::Address(legacy_recipient));
+        assert_eq!(balance(ledger, ProgramID::credits(), &payout_key)?, 2 * CREDIT);
+        assert_eq!(
+            balance(ledger, credits_t, &transparent_key(p521_first_address)?)?,
+            90 * CREDIT - fee(&p521_transfer)?
+        );
+        assert_eq!(balance(ledger, credits_t, &transparent_key(pq_first_address)?)?, 90 * CREDIT - fee(&pq_transfer)?);
+        assert_eq!(
+            balance(ledger, credits_t, &transparent_key(p521_second_address)?)?,
+            9 * CREDIT - fee(&p521_out)? - fee(&self_transfer)?
+        );
+        assert_eq!(
+            balance(ledger, credits_t, &transparent_key(pq_second_address)?)?,
+            9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
+        );
+        assert_eq!(balance(ledger, credits_t, &transparent_key(unpayable_address)?)?, 0);
+    }
+    #[cfg(feature = "rocks")]
+    {
+        drop(replay);
+        let reopened = CurrentLedger::load(genesis, replay_storage)?;
+        assert_eq!(reopened.latest_state_root(), ledger.latest_state_root());
+        assert_eq!(reopened.get_program(credits_t)?, schema);
+        assert_eq!(reopened.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
+        assert_eq!(
+            balance(&reopened, credits_t, &transparent_key(pq_second_address)?)?,
+            9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
+        );
+    }
+    Ok(())
+}

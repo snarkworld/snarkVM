@@ -49,6 +49,8 @@ pub enum TransactionType {
     Execute,
     /// A transaction that is a fee.
     Fee,
+    /// A native built-in transaction.
+    Builtin,
 }
 
 /// A trait for transaction storage.
@@ -57,6 +59,8 @@ pub enum TransactionType {
 pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `transaction type`.
     type IDMap: for<'a> Map<'a, N::TransactionID, TransactionType>;
+    /// Built-in transactions keyed by their intent ID.
+    type BuiltinMap: for<'a> Map<'a, N::TransactionID, Transaction<N>>;
     /// The deployment storage.
     type DeploymentStorage: DeploymentStorage<N, FeeStorage = Self::FeeStorage>;
     /// The execution storage.
@@ -71,6 +75,8 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap;
+    /// Returns the signed built-in transactions.
+    fn builtin_map(&self) -> &Self::BuiltinMap;
     /// Returns the deployment store.
     fn deployment_store(&self) -> &DeploymentStore<N, Self::DeploymentStorage>;
     /// Returns the execution store.
@@ -92,6 +98,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.id_map().start_atomic();
+        self.builtin_map().start_atomic();
         self.deployment_store().start_atomic();
         self.execution_store().start_atomic();
         self.fee_store().start_atomic();
@@ -100,6 +107,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checks if an atomic batch is in progress.
     fn is_atomic_in_progress(&self) -> bool {
         self.id_map().is_atomic_in_progress()
+            || self.builtin_map().is_atomic_in_progress()
             || self.deployment_store().is_atomic_in_progress()
             || self.execution_store().is_atomic_in_progress()
             || self.fee_store().is_atomic_in_progress()
@@ -108,6 +116,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checkpoints the atomic batch.
     fn atomic_checkpoint(&self) {
         self.id_map().atomic_checkpoint();
+        self.builtin_map().atomic_checkpoint();
         self.deployment_store().atomic_checkpoint();
         self.execution_store().atomic_checkpoint();
         self.fee_store().atomic_checkpoint();
@@ -116,6 +125,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Clears the latest atomic batch checkpoint.
     fn clear_latest_checkpoint(&self) {
         self.id_map().clear_latest_checkpoint();
+        self.builtin_map().clear_latest_checkpoint();
         self.deployment_store().clear_latest_checkpoint();
         self.execution_store().clear_latest_checkpoint();
         self.fee_store().clear_latest_checkpoint();
@@ -124,6 +134,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Rewinds the atomic batch to the previous checkpoint.
     fn atomic_rewind(&self) {
         self.id_map().atomic_rewind();
+        self.builtin_map().atomic_rewind();
         self.deployment_store().atomic_rewind();
         self.execution_store().atomic_rewind();
         self.fee_store().atomic_rewind();
@@ -132,6 +143,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Aborts an atomic batch write operation.
     fn abort_atomic(&self) {
         self.id_map().abort_atomic();
+        self.builtin_map().abort_atomic();
         self.deployment_store().abort_atomic();
         self.execution_store().abort_atomic();
         self.fee_store().abort_atomic();
@@ -140,6 +152,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Finishes an atomic batch write operation.
     fn finish_atomic(&self) -> Result<()> {
         self.id_map().finish_atomic()?;
+        self.builtin_map().finish_atomic()?;
         self.deployment_store().finish_atomic()?;
         self.execution_store().finish_atomic()?;
         self.fee_store().finish_atomic()
@@ -149,6 +162,11 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
         atomic_batch_scope!(self, {
             match transaction {
+                Transaction::Builtin(id, _) => {
+                    ensure!(!self.id_map().contains_key_speculative(id)?, "Built-in intent '{id}' already stored");
+                    self.id_map().insert(*id, TransactionType::Builtin)?;
+                    self.builtin_map().insert(*id, transaction.clone())?;
+                }
                 Transaction::Deploy(..) => {
                     // Store the transaction type.
                     self.id_map().insert(transaction.id(), TransactionType::Deploy)?;
@@ -190,6 +208,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 TransactionType::Execute => self.execution_store().remove(transaction_id)?,
                 // Remove the fee transaction.
                 TransactionType::Fee => self.fee_store().remove(transaction_id)?,
+                TransactionType::Builtin => self.builtin_map().remove(transaction_id)?,
             }
             Ok(())
         })
@@ -262,6 +281,17 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
             // Return the execution transaction.
             TransactionType::Execute => self.execution_store().get_transaction(transaction_id),
             // Return the fee transaction.
+            TransactionType::Builtin => {
+                let tx = self
+                    .builtin_map()
+                    .get_confirmed(transaction_id)?
+                    .ok_or_else(|| anyhow!("Missing built-in transaction '{transaction_id}'"))?;
+                ensure!(
+                    matches!(tx.as_ref(), Transaction::Builtin(id, _) if id == transaction_id),
+                    "Corrupt built-in transaction '{transaction_id}'"
+                );
+                Ok(Some(tx.into_owned()))
+            }
             TransactionType::Fee => match self.fee_store().get_fee(transaction_id)? {
                 Some(fee) => Ok(Some(Transaction::Fee(*transaction_id, fee))),
                 None => bail!("Failed to get fee for transaction '{transaction_id}'"),
@@ -373,6 +403,7 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Throw an error.
             TransactionType::Execute => bail!("Tried to get a deployment for execution transaction '{transaction_id}'"),
             // Throw an error.
+            TransactionType::Builtin => bail!("Built-in transaction '{transaction_id}' has no deployment"),
             TransactionType::Fee => bail!("Tried to get a deployment for fee transaction '{transaction_id}'"),
         }
     }
@@ -390,6 +421,7 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Return the execution.
             TransactionType::Execute => self.storage.execution_store().get_execution(transaction_id),
             // Throw an error.
+            TransactionType::Builtin => bail!("Built-in transaction '{transaction_id}' has no execution"),
             TransactionType::Fee => bail!("Tried to get an execution for fee transaction '{transaction_id}'"),
         }
     }
@@ -411,7 +443,7 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Return 'None'.
             TransactionType::Execute => Ok(None),
             // Return 'None'.
-            TransactionType::Fee => Ok(None),
+            TransactionType::Fee | TransactionType::Builtin => Ok(None),
         }
     }
 
@@ -710,6 +742,108 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
 mod tests {
     use super::*;
     use crate::helpers::memory::{TransactionMemory, TransitionMemory};
+
+    fn builtin_transfer() -> Result<Transaction<console::network::TestnetV0>> {
+        use console::{
+            account::{Address, PrivateKey},
+            network::TestnetV0,
+            types::Field,
+        };
+        use snarkvm_ledger_block::{BuiltinAddress, BuiltinBody, SignedBuiltin};
+
+        let rng = &mut TestRng::default();
+        let key = PrivateKey::<TestnetV0>::new(rng)?;
+        let body = BuiltinBody::<TestnetV0> {
+            network: TestnetV0::ID,
+            genesis: Field::<TestnetV0>::from_u64(1).into(),
+            state_root: Field::<TestnetV0>::from_u64(2).into(),
+            salt: [7; 32],
+            expires_at: 200,
+            base_fee: 2_000,
+            priority_fee: 0,
+            amount: 100_000_000,
+            signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
+            recipient: BuiltinAddress::Transparent(
+                "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w".parse()?,
+            ),
+        };
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng)?)
+    }
+
+    #[test]
+    fn builtin_confirmation_preserves_intent() -> Result<()> {
+        use console::{network::TestnetV0, types::Field};
+        use snarkvm_ledger_block::ConfirmedTransaction;
+        use snarkvm_synthesizer_program::FinalizeOperation;
+
+        let transaction = builtin_transfer()?;
+        let write =
+            FinalizeOperation::UpdateKeyValue(Field::<TestnetV0>::from_u64(1), Field::from_u64(2), Field::from_u64(3));
+        let accepted = ConfirmedTransaction::accepted_builtin(5, transaction.clone(), vec![write])?;
+        let rejected = ConfirmedTransaction::rejected_builtin(5, transaction.clone(), vec![write])?;
+        for (tag, confirmed) in [(4, accepted), (5, rejected)] {
+            let bytes = confirmed.to_bytes_le()?;
+            assert_eq!(bytes[0], tag);
+            assert_eq!(confirmed.is_accepted(), tag == 4);
+            assert_eq!(ConfirmedTransaction::from_bytes_le(&bytes)?, confirmed);
+            assert_eq!(
+                serde_json::from_slice::<ConfirmedTransaction<TestnetV0>>(&serde_json::to_vec(&confirmed)?)?,
+                confirmed
+            );
+            assert_eq!(confirmed.to_unconfirmed_transaction_id()?, transaction.id());
+            assert_eq!(confirmed.to_unconfirmed_transaction()?, transaction);
+        }
+        assert!(ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![write, write]).is_err());
+        assert!(
+            ConfirmedTransaction::accepted_builtin(0, transaction, vec![FinalizeOperation::InitializeMapping(
+                Field::zero()
+            )])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_store_rollback_and_reinsert() -> Result<()> {
+        let transaction = builtin_transfer()?;
+        let id = transaction.id();
+        let transitions = TransitionStore::<_, TransitionMemory<_>>::open(StorageMode::new_test(None))?;
+        let store = TransactionStore::<_, TransactionMemory<_>>::open(transitions)?;
+        store.start_atomic();
+        store.insert(&transaction)?;
+        store.abort_atomic();
+        assert!(!store.contains_transaction_id(&id)?);
+        assert!(store.get_transaction(&id)?.is_none());
+        store.insert(&transaction)?;
+        assert!(store.insert(&transaction).is_err());
+        assert_eq!(store.get_transaction(&id)?, Some(transaction.clone()));
+        store.remove(&id)?;
+        assert!(store.get_transaction(&id)?.is_none());
+        store.insert(&transaction)?;
+        assert_eq!(store.get_transaction(&id)?, Some(transaction));
+        Ok(())
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn builtin_store_reopen() -> Result<()> {
+        use crate::helpers::rocksdb::{TransactionDB, TransitionDB};
+        use std::sync::Arc;
+
+        let transaction = builtin_transfer()?;
+        let mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+        let open = || {
+            let transitions = TransitionStore::<_, TransitionDB<_>>::open(mode.clone())?;
+            TransactionStore::<_, TransactionDB<_>>::open(transitions)
+        };
+        open()?.insert(&transaction)?;
+        let store = open()?;
+        assert_eq!(store.get_transaction(&transaction.id())?, Some(transaction.clone()));
+        store.remove(&transaction.id())?;
+        drop(store);
+        assert!(open()?.get_transaction(&transaction.id())?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn test_insert_get_remove() {

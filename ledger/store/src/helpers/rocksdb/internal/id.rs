@@ -221,6 +221,7 @@ pub enum TransitionOutputMap {
 #[non_exhaustive]
 pub enum TransactionMap {
     ID = DataID::TransactionIDMap as u16,
+    Builtin = DataID::BuiltinTransactionMap as u16,
 }
 
 /// The RocksDB map prefix for transition-related entries.
@@ -409,6 +410,8 @@ enum DataID {
     ProgramMappingHistoryMap,
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
+
+    BuiltinTransactionMap,
 
     // Testing
     #[cfg(test)]

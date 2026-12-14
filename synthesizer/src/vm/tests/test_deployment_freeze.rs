@@ -632,10 +632,7 @@ fn outcome(block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwo
     }
     for confirmed in block.transactions().iter() {
         if confirmed.to_unconfirmed_transaction_id().unwrap() == transaction.id() {
-            return match confirmed {
-                ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => "accepted",
-                ConfirmedTransaction::RejectedDeploy(..) | ConfirmedTransaction::RejectedExecute(..) => "rejected",
-            };
+            return if confirmed.is_accepted() { "accepted" } else { "rejected" };
         }
     }
     panic!("Transaction {} is not in block {}", transaction.id(), block.height());

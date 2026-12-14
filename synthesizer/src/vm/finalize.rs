@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{
+    builtin::{BuiltinOutcome, MAX_BUILTINS_PER_BLOCK},
+    *,
+};
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
@@ -192,10 +195,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let unordered_aborted_transaction_ids: IndexMap<N::TransactionID, &String> =
             verification_aborted_transaction_ids.chain(speculation_aborted_transaction_ids).collect();
 
-        // Filter and order the aborted transaction ids according to candidate_transactions
+        // A duplicate native transmission can share an ID with a confirmed intent.
+        let mut reported_builtins: HashSet<_> =
+            confirmed_transactions.iter().filter(|tx| tx.is_builtin()).map(|tx| tx.id()).collect();
+        let builtin_ids: HashSet<_> = verification_aborted_transactions
+            .iter()
+            .map(|(tx, _)| *tx)
+            .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
+            .filter(|tx| tx.is_builtin())
+            .map(Transaction::id)
+            .collect();
+        for id in &builtin_ids {
+            if self.block_store().contains_transaction_id(id)? {
+                reported_builtins.insert(*id);
+            }
+        }
+        // Filter and order the aborted transaction ids according to candidate_transactions.
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
             .filter_map(|tx_id| {
+                if builtin_ids.contains(&tx_id) && !reported_builtins.insert(tx_id) {
+                    return None;
+                }
                 unordered_aborted_transaction_ids.get(&tx_id).map(|error| {
                     warn!("Speculation safely aborted a transaction - {error} ({tx_id})");
                     tx_id
@@ -250,6 +271,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 transaction.id()
             );
         }
+
+        Self::ensure_builtin_limit(transactions)?;
 
         // Retrieve the transactions and their rejected IDs.
         let transactions_and_rejected_ids = cfg_iter!(transactions)
@@ -384,7 +407,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::finalize").entered();
 
         // Performs a **real-run** of finalize over the list of ratifications, solutions, and transactions.
-        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions)?;
+        self.check_builtins_for_finalize(state.block_height(), transactions)?;
+        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions, None)?;
 
         timing_event!("Finished real-run of finalize");
         drop(timer);
@@ -544,6 +568,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(e) => return Err(format!("Failed to initialize the deployment freeze mappings - {e}")),
             }
 
+            ratified_finalize_operations
+                .extend(self.initialize_credits_t_mappings(state.block_height()).map_err(|e| e.to_string())?);
+
             /* Perform the atomic finalize over the transactions. */
 
             // Acquire a guard on the contents of the process.
@@ -566,6 +593,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let mut counter = 0u32;
             // Accumulate per-block uniqueness checks.
             let mut candidate_transaction_details = CandidateTransactionDetails::<N>::default();
+            let mut builtin_ids = HashSet::new();
             // Accumulate per-block spend.
             let mut block_spend = 0u64;
             // Determine the transaction spend limit. These unwraps are safe, see tests in consensus_heights.rs
@@ -796,6 +824,40 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             }
                         }
                     }
+                    Transaction::Builtin(id, signed) => {
+                        let failure =
+                            if N::CREDITS_T_ACTIVATION_HEIGHT.is_none_or(|height| state.block_height() < height) {
+                                Some("Native transparent credits are inactive")
+                            } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())?
+                                || builtin_ids.contains(id)
+                            {
+                                Some("Duplicate built-in transaction ID")
+                            } else if builtin_ids.len() >= MAX_BUILTINS_PER_BLOCK {
+                                Some("Exceeds native transaction limit")
+                            } else {
+                                None
+                            };
+                        if let Some(reason) = failure {
+                            aborted.push((transaction, reason.to_string()));
+                            continue 'outer;
+                        }
+                        let confirmed = match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                            BuiltinOutcome::UnpayableFee => {
+                                aborted.push((transaction, "Insufficient public balance for built-in fee".to_string()));
+                                continue 'outer;
+                            }
+                            BuiltinOutcome::Accepted(operations) => {
+                                ConfirmedTransaction::accepted_builtin(counter, transaction.clone(), operations)
+                            }
+                            BuiltinOutcome::Rejected(fee_operation) => {
+                                ConfirmedTransaction::rejected_builtin(counter, transaction.clone(), vec![
+                                    fee_operation,
+                                ])
+                            }
+                        };
+                        builtin_ids.insert(*id);
+                        confirmed.map_err(|e| e.to_string())
+                    }
                     // There are no finalize operations here.
                     // Note: This will abort the entire atomic batch.
                     Transaction::Fee(..) => Err("Cannot speculate on a fee transaction".to_string()),
@@ -898,12 +960,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// Returns the finalize operations from pre-ratify and post-ratify.
     #[inline]
-    fn atomic_finalize(
+    pub(super) fn atomic_finalize(
         &self,
         state: FinalizeGlobalState,
         ratifications: &Ratifications<N>,
         solutions: &Solutions<N>,
         transactions: &Transactions<N>,
+        expected_finalize_root: Option<Field<N>>,
     ) -> Result<Vec<FinalizeOperation<N>>> {
         // The tests may run this method ad-hoc, outside of the context of add_next_block.
         #[cfg(not(test))]
@@ -947,6 +1010,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Note: This will abort the entire atomic batch.
                 Err(e) => return Err(format!("Failed to initialize the deployment freeze mappings - {e}")),
             }
+
+            ratified_finalize_operations
+                .extend(self.initialize_credits_t_mappings(state.block_height()).map_err(|e| e.to_string())?);
 
             /* Perform the atomic finalize over the transactions. */
 
@@ -1119,6 +1185,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                         Ok(())
                     }
+                    ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
+                        match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                            BuiltinOutcome::Accepted(operations) if &operations == finalize => Ok(()),
+                            _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
+                        match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                            BuiltinOutcome::Rejected(operation)
+                                if std::slice::from_ref(&operation) == finalize.as_slice() =>
+                            {
+                                let reason = Self::builtin_rejection_reason(signed).map_err(|e| e.to_string())?;
+                                store.insert_rejected_reason(**id, reason).map_err(|e| e.to_string())?;
+                                Ok(())
+                            }
+                            _ => Err("Mismatch in outcome or finalize operations for a rejected built-in".to_string()),
+                        }
+                    }
                     // Note: This will abort the entire atomic batch.
                     _ => return Err("Invalid confirmed transaction type".to_string()),
                 };
@@ -1150,6 +1234,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Ok(operations) => ratified_finalize_operations.extend(operations),
                 // Note: This will abort the entire atomic batch.
                 Err(e) => return Err(format!("Failed to post-ratify - {e}")),
+            }
+
+            if let Some(expected) = expected_finalize_root {
+                let actual =
+                    transactions.to_finalize_root(ratified_finalize_operations.clone()).map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err("Mismatch in the native transparent credits block finalize root".to_string());
+                }
             }
 
             /* Start the commit process. */
@@ -1203,6 +1295,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Ensure that the transaction is not a fee transaction.
         if let Transaction::Fee(..) = transaction {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
+        }
+
+        if let Err(error) = Self::ensure_credits_t_namespace(transaction) {
+            return ShouldAbortResult::Abort(error.to_string());
         }
 
         // Before the deployment freeze version, abort a transaction that uses the built-in freeze program,
@@ -1432,8 +1528,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_spend_limit =
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
+        let mut num_builtins = 0;
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
         for transaction in transactions.iter() {
+            if transaction.is_builtin() {
+                if num_builtins >= MAX_BUILTINS_PER_BLOCK {
+                    aborted_transactions.push((*transaction, "Exceeds native transaction limit".to_string()));
+                    continue;
+                }
+                num_builtins += 1;
+            }
+
             match self.should_abort_transaction(
                 transaction,
                 &candidate_transaction_details,

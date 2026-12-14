@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{bytes::FramedTransaction, *};
 
 impl<N: Network> Serialize for Transaction<N> {
     /// Serializes the transaction to a JSON-string or buffer.
@@ -46,6 +46,13 @@ impl<N: Network> Serialize for Transaction<N> {
                     transaction.serialize_field("type", "fee")?;
                     transaction.serialize_field("id", &id)?;
                     transaction.serialize_field("fee", &fee)?;
+                    transaction.end()
+                }
+                Self::Builtin(id, signed) => {
+                    let mut transaction = serializer.serialize_struct("Transaction", 3)?;
+                    transaction.serialize_field("type", "builtin")?;
+                    transaction.serialize_field("id", &id)?;
+                    transaction.serialize_field("builtin", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
             },
@@ -97,6 +104,13 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                     // Construct the transaction.
                     Transaction::from_fee(fee).map_err(de::Error::custom)?
                 }
+                Some("builtin") => {
+                    let signed = SignedBuiltin::from_json::<D>(DeserializeExt::take_from_value::<D>(
+                        &mut transaction,
+                        "builtin",
+                    )?)?;
+                    Transaction::from_builtin(signed).map_err(de::Error::custom)?
+                }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
             };
 
@@ -106,7 +120,11 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                 false => Err(de::Error::custom(error("Mismatching transaction ID, possible data corruption"))),
             }
         } else {
-            FromBytesUncheckedDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "transaction")
+            FromBytesUncheckedDeserializer::<FramedTransaction<N>>::deserialize_with_size_encoding(
+                deserializer,
+                "transaction",
+            )
+            .map(|frame| frame.0)
         }
     }
 }

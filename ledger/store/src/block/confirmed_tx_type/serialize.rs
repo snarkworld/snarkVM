@@ -19,34 +19,23 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
     #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
-            true => match self {
-                Self::AcceptedDeploy(index) => {
-                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "AcceptedDeploy")?;
-                    confirmed_tx_type.serialize_field("index", index)?;
-                    confirmed_tx_type.end()
+            true => {
+                let (kind, index, rejected) = match self {
+                    Self::AcceptedDeploy(index) => ("AcceptedDeploy", index, None),
+                    Self::AcceptedExecute(index) => ("AcceptedExecute", index, None),
+                    Self::RejectedDeploy(index, rejected) => ("RejectedDeploy", index, Some(rejected)),
+                    Self::RejectedExecute(index, rejected) => ("RejectedExecute", index, Some(rejected)),
+                    Self::AcceptedBuiltin(index) => ("AcceptedBuiltin", index, None),
+                    Self::RejectedBuiltin(index) => ("RejectedBuiltin", index, None),
+                };
+                let mut object = serializer.serialize_struct("ConfirmedTxType", 2 + usize::from(rejected.is_some()))?;
+                object.serialize_field("type", kind)?;
+                object.serialize_field("index", index)?;
+                if let Some(rejected) = rejected {
+                    object.serialize_field("rejected", rejected)?;
                 }
-                Self::AcceptedExecute(index) => {
-                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "AcceptedExecute")?;
-                    confirmed_tx_type.serialize_field("index", index)?;
-                    confirmed_tx_type.end()
-                }
-                Self::RejectedDeploy(index, rejected) => {
-                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 3)?;
-                    confirmed_tx_type.serialize_field("type", "RejectedDeploy")?;
-                    confirmed_tx_type.serialize_field("index", index)?;
-                    confirmed_tx_type.serialize_field("rejected", rejected)?;
-                    confirmed_tx_type.end()
-                }
-                Self::RejectedExecute(index, rejected) => {
-                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 3)?;
-                    confirmed_tx_type.serialize_field("type", "RejectedExecute")?;
-                    confirmed_tx_type.serialize_field("index", index)?;
-                    confirmed_tx_type.serialize_field("rejected", rejected)?;
-                    confirmed_tx_type.end()
-                }
-            },
+                object.end()
+            }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
         }
     }
@@ -70,6 +59,14 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),
+                    "AcceptedBuiltin" => Ok(Self::AcceptedBuiltin(DeserializeExt::take_from_value::<D>(
+                        &mut confirmed_tx_type,
+                        "index",
+                    )?)),
+                    "RejectedBuiltin" => Ok(Self::RejectedBuiltin(DeserializeExt::take_from_value::<D>(
+                        &mut confirmed_tx_type,
+                        "index",
+                    )?)),
                     "RejectedDeploy" => {
                         let index = DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?;

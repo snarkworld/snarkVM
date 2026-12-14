@@ -15,6 +15,7 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature as MlDsaSignature, SigningKey, VerifyingKey};
 pub use p521::ecdsa::SigningKey as P521SigningKey;
 use p521::ecdsa::{
     Signature as P521Signature,
@@ -54,6 +55,39 @@ const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 const P521: u8 = 0x02;
 const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 
+/// An ML-DSA-65 signing key derived from a FIPS 204 key-generation seed.
+pub struct MlDsa65SigningKey(SigningKey<MlDsa65>);
+
+impl MlDsa65SigningKey {
+    /// Derives a signing key from a 32-byte secret seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(SigningKey::from_seed(seed.into()))
+    }
+
+    /// Returns the canonical 1,952-byte FIPS 204 public key.
+    pub fn public_key(&self) -> [u8; 1952] {
+        self.0.as_ref().encode().into()
+    }
+}
+
+/// Signs the canonical unsigned body with pure ML-DSA-65 and the built-in-call context.
+pub fn sign_ml_dsa_65_builtin_call(key: &MlDsa65SigningKey, unsigned_body: &[u8]) -> Result<[u8; 3309]> {
+    let signature = key
+        .0
+        .expanded_key()
+        .sign_deterministic(unsigned_body, BUILTIN_CALL_DOMAIN)
+        .map_err(|_| anyhow!("Failed to sign the built-in call with ML-DSA-65"))?;
+    Ok(signature.encode().into())
+}
+
+/// Returns the canonical 67-byte compressed SEC1 public key.
+pub fn p521_builtin_public_key(key: &P521SigningKey) -> [u8; 67] {
+    let point = key.verifying_key().to_sec1_point(true);
+    let mut public_key = [0; 67];
+    public_key.copy_from_slice(point.as_bytes());
+    public_key
+}
+
 /// Signs the built-in-call domain followed by the canonical unsigned body with ECDSA P-521/SHA-512.
 /// The result is the fixed-width, big-endian concatenation of r and low-s (66 bytes each).
 pub fn sign_p521_builtin_call(key: &P521SigningKey, unsigned_body: &[u8]) -> Result<[u8; 132]> {
@@ -78,6 +112,23 @@ impl TAddress {
     pub fn from_ml_dsa_65_public_key(public_key: &[u8]) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
         Ok(Self::from_tagged_public_key(ML_DSA_65, public_key))
+    }
+
+    /// Verifies a pure ML-DSA-65 built-in-call signature against this account address.
+    pub fn verify_ml_dsa_65_builtin_call(
+        &self,
+        public_key: &[u8],
+        unsigned_body: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        ensure!(*self == Self::from_ml_dsa_65_public_key(public_key)?, "ML-DSA-65 key does not match the t-address");
+        let public_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
+        let signature = MlDsaSignature::<MlDsa65>::try_from(signature)
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 signature encoding"))?;
+        let key = VerifyingKey::decode(&public_key);
+        ensure!(key.verify_with_context(unsigned_body, BUILTIN_CALL_DOMAIN, &signature), "Invalid ML-DSA-65 signature");
+        Ok(())
     }
 
     /// Derives an account address from the canonical compressed SEC1 encoding of a P-521 public key.

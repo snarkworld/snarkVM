@@ -71,6 +71,12 @@ fn to_confirmed_tuple<N: Network>(
     confirmed: ConfirmedTransaction<N>,
 ) -> Result<(ConfirmedTxType<N>, Transaction<N>, Vec<FinalizeOperation<N>>)> {
     match confirmed {
+        ConfirmedTransaction::AcceptedBuiltin(index, tx, operations) => {
+            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, operations))
+        }
+        ConfirmedTransaction::RejectedBuiltin(index, tx, operations) => {
+            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, operations))
+        }
         ConfirmedTransaction::AcceptedDeploy(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::AcceptedDeploy(index), tx, finalize_operations))
@@ -96,6 +102,12 @@ fn to_confirmed_transaction<N: Network>(
     finalize_operations: Vec<FinalizeOperation<N>>,
 ) -> Result<ConfirmedTransaction<N>> {
     match confirmed_type {
+        ConfirmedTxType::AcceptedBuiltin(index) => {
+            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedBuiltin(index) => {
+            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+        }
         ConfirmedTxType::AcceptedDeploy(index) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::accepted_deploy(index, transaction, finalize_operations)

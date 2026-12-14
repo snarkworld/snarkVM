@@ -168,6 +168,9 @@ pub trait Network:
     /// The maximum number of solutions that can be included per block.
     const MAX_SOLUTIONS: usize = 1 << Self::MAX_SOLUTIONS_AS_POWER_OF_TWO; // 4 solutions
 
+    /// The activation height of native transparent credits on disposable development chains.
+    const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(120) } else { None };
+
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits
     /// The maximum supply of Aleo credits.

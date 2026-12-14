@@ -21,7 +21,7 @@ mod to_bits;
 use snarkvm_console_network::prelude::*;
 use snarkvm_console_types::Field;
 
-/// The Merkle leaf for a function or transition in the transaction.
+/// The Merkle leaf for a function, transition, or built-in intent in the transaction.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct TransactionLeaf<N: Network> {
     /// The variant of the Merkle leaf.
@@ -46,6 +46,11 @@ impl<N: Network> TransactionLeaf<N> {
     /// Initializes a new instance of `TransactionLeaf`.
     pub const fn new_fee(index: u16, id: Field<N>) -> Self {
         Self { variant: 1, index, id }
+    }
+
+    /// Initializes the single leaf of a built-in transaction.
+    pub const fn new_builtin(id: Field<N>) -> Self {
+        Self { variant: 3, index: 0, id }
     }
 
     /// Initializes a new instance of `TransactionLeaf`.

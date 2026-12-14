@@ -285,6 +285,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest edition for the given `program ID`.
     pub fn get_latest_edition_for_program(&self, program_id: &ProgramID<N>) -> Result<u16> {
+        if self.credits_t_program(program_id)?.is_some() {
+            return Ok(0);
+        }
         match self.vm.block_store().get_latest_edition_for_program(program_id)? {
             Some(edition) => Ok(edition),
             None => bail!("Missing latest edition for program ID {program_id}"),
@@ -293,6 +296,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest program for the given `program ID`.
     pub fn get_program(&self, program_id: ProgramID<N>) -> Result<Program<N>> {
+        if let Some(program) = self.credits_t_program(&program_id)? {
+            return Ok(program);
+        }
         match self.vm.block_store().get_latest_program(&program_id)? {
             Some(program) => Ok(program),
             None => bail!("Missing program for ID {program_id}"),
@@ -310,7 +316,21 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the program for the given `program ID` and `edition`,
     /// or `None` if no program of this ID and edition exists.
     pub fn try_get_program_for_edition(&self, program_id: &ProgramID<N>, edition: u16) -> Result<Option<Program<N>>> {
+        if edition == 0
+            && let Some(program) = self.credits_t_program(program_id)?
+        {
+            return Ok(Some(program));
+        }
         self.vm.block_store().get_program_for_edition(program_id, edition)
+    }
+
+    fn credits_t_program(&self, program_id: &ProgramID<N>) -> Result<Option<Program<N>>> {
+        if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+            && program_id == &ProgramID::from_str(snarkvm_synthesizer::CREDITS_T_PROGRAM_ID)?
+        {
+            return VM::<N, C>::credits_t_program_at(self.latest_height());
+        }
+        Ok(None)
     }
 
     /// Returns the block solutions for the given block height.

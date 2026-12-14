@@ -38,6 +38,10 @@ pub enum ConfirmedTransaction<N: Network> {
     /// The rejected execute transaction is composed of `(index, fee_transaction, rejected_execution, finalize_operations)`.
     /// The finalize operations can contain operations from the fee transition.
     RejectedExecute(u32, Transaction<N>, Rejected<N>, Vec<FinalizeOperation<N>>),
+    /// A built-in call whose fee and action both settled.
+    AcceptedBuiltin(u32, Transaction<N>, Vec<FinalizeOperation<N>>),
+    /// A built-in call whose fee settled and whose action reverted.
+    RejectedBuiltin(u32, Transaction<N>, Vec<FinalizeOperation<N>>),
 }
 
 impl<N: Network> ConfirmedTransaction<N> {
@@ -50,7 +54,7 @@ impl<N: Network> ConfirmedTransaction<N> {
         // Retrieve the program and fee from the deployment transaction, and ensure the transaction is a deploy transaction.
         let (program, fee) = match &transaction {
             Transaction::Deploy(_, _, _, deployment, fee) => (deployment.program(), fee),
-            Transaction::Execute(..) | Transaction::Fee(..) => {
+            Transaction::Execute(..) | Transaction::Fee(..) | Transaction::Builtin(..) => {
                 bail!("Transaction '{}' is not a deploy transaction", transaction.id())
             }
         };
@@ -135,6 +139,40 @@ impl<N: Network> ConfirmedTransaction<N> {
         }
     }
 
+    /// Confirms a built-in transfer and its balance writes.
+    pub fn accepted_builtin(
+        index: u32,
+        transaction: Transaction<N>,
+        operations: Vec<FinalizeOperation<N>>,
+    ) -> Result<Self> {
+        ensure!(matches!(transaction, Transaction::Builtin(..)), "Expected a built-in transaction");
+        ensure!(
+            (1..=3).contains(&operations.len()) && operations.iter().all(Self::is_balance_write),
+            "Invalid built-in transfer operations"
+        );
+        Ok(Self::AcceptedBuiltin(index, transaction, operations))
+    }
+
+    /// Records the original intent and its single fee debit after the transfer action fails.
+    pub fn rejected_builtin(
+        index: u32,
+        transaction: Transaction<N>,
+        operations: Vec<FinalizeOperation<N>>,
+    ) -> Result<Self> {
+        ensure!(matches!(transaction, Transaction::Builtin(..)), "Expected a built-in transaction");
+        ensure!(operations.len() == 1 && Self::is_balance_write(&operations[0]), "Expected one built-in fee debit");
+        Ok(Self::RejectedBuiltin(index, transaction, operations))
+    }
+
+    fn is_balance_write(operation: &FinalizeOperation<N>) -> bool {
+        matches!(
+            operation,
+            FinalizeOperation::InsertKeyValue(..)
+                | FinalizeOperation::UpdateKeyValue(..)
+                | FinalizeOperation::RemoveKeyValue(..)
+        )
+    }
+
     /// Returns a new instance of a rejected deploy transaction.
     pub fn rejected_deploy(
         index: u32,
@@ -206,8 +244,8 @@ impl<N: Network> ConfirmedTransaction<N> {
     /// Returns 'true' if the confirmed transaction is accepted.
     pub const fn is_accepted(&self) -> bool {
         match self {
-            Self::AcceptedDeploy(..) | Self::AcceptedExecute(..) => true,
-            Self::RejectedDeploy(..) | Self::RejectedExecute(..) => false,
+            Self::AcceptedDeploy(..) | Self::AcceptedExecute(..) | Self::AcceptedBuiltin(..) => true,
+            Self::RejectedDeploy(..) | Self::RejectedExecute(..) | Self::RejectedBuiltin(..) => false,
         }
     }
 
@@ -227,7 +265,9 @@ impl<N: Network> ConfirmedTransaction<N> {
     pub const fn index(&self) -> u32 {
         match self {
             Self::AcceptedDeploy(index, ..) => *index,
-            Self::AcceptedExecute(index, ..) => *index,
+            Self::AcceptedExecute(index, ..) | Self::AcceptedBuiltin(index, ..) | Self::RejectedBuiltin(index, ..) => {
+                *index
+            }
             Self::RejectedDeploy(index, ..) => *index,
             Self::RejectedExecute(index, ..) => *index,
         }
@@ -238,6 +278,8 @@ impl<N: Network> ConfirmedTransaction<N> {
         match self {
             Self::AcceptedDeploy(..) => "accepted deploy",
             Self::AcceptedExecute(..) => "accepted execute",
+            Self::AcceptedBuiltin(..) => "accepted builtin",
+            Self::RejectedBuiltin(..) => "rejected builtin",
             Self::RejectedDeploy(..) => "rejected deploy",
             Self::RejectedExecute(..) => "rejected execute",
         }
@@ -246,11 +288,13 @@ impl<N: Network> ConfirmedTransaction<N> {
     /// Returns the underlying transaction.
     ///
     /// For an accepted transaction, it is the original/unconfirmed transaction issued by the client.
-    /// For a rejected transaction, it is the fee transaction, not the original transaction.
+    /// Rejected deployments and executions carry a fee transaction. Built-ins preserve their signed intent.
     pub const fn transaction(&self) -> &Transaction<N> {
         match self {
             Self::AcceptedDeploy(_, transaction, _) => transaction,
-            Self::AcceptedExecute(_, transaction, _) => transaction,
+            Self::AcceptedExecute(_, transaction, _)
+            | Self::AcceptedBuiltin(_, transaction, _)
+            | Self::RejectedBuiltin(_, transaction, _) => transaction,
             Self::RejectedDeploy(_, transaction, _, _) => transaction,
             Self::RejectedExecute(_, transaction, _, _) => transaction,
         }
@@ -260,7 +304,9 @@ impl<N: Network> ConfirmedTransaction<N> {
     pub fn into_transaction(self) -> Transaction<N> {
         match self {
             Self::AcceptedDeploy(_, transaction, _) => transaction,
-            Self::AcceptedExecute(_, transaction, _) => transaction,
+            Self::AcceptedExecute(_, transaction, _)
+            | Self::AcceptedBuiltin(_, transaction, _)
+            | Self::RejectedBuiltin(_, transaction, _) => transaction,
             Self::RejectedDeploy(_, transaction, _, _) => transaction,
             Self::RejectedExecute(_, transaction, _, _) => transaction,
         }
@@ -270,7 +316,9 @@ impl<N: Network> ConfirmedTransaction<N> {
     pub fn num_finalize(&self) -> usize {
         match self {
             Self::AcceptedDeploy(_, _, finalize) => finalize.len(),
-            Self::AcceptedExecute(_, _, finalize) => finalize.len(),
+            Self::AcceptedExecute(_, _, finalize)
+            | Self::AcceptedBuiltin(_, _, finalize)
+            | Self::RejectedBuiltin(_, _, finalize) => finalize.len(),
             Self::RejectedDeploy(_, _, _, finalize) => finalize.len(),
             Self::RejectedExecute(_, _, _, finalize) => finalize.len(),
         }
@@ -280,7 +328,9 @@ impl<N: Network> ConfirmedTransaction<N> {
     pub const fn finalize_operations(&self) -> &Vec<FinalizeOperation<N>> {
         match self {
             Self::AcceptedDeploy(_, _, finalize) => finalize,
-            Self::AcceptedExecute(_, _, finalize) => finalize,
+            Self::AcceptedExecute(_, _, finalize)
+            | Self::AcceptedBuiltin(_, _, finalize)
+            | Self::RejectedBuiltin(_, _, finalize) => finalize,
             Self::RejectedDeploy(_, _, _, finalize) => finalize,
             Self::RejectedExecute(_, _, _, finalize) => finalize,
         }
@@ -296,31 +346,38 @@ impl<N: Network> ConfirmedTransaction<N> {
         Ok(*N::merkle_tree_bhp::<FINALIZE_ID_DEPTH>(&leaves)?.root())
     }
 
-    /// Returns the rejected ID, if the confirmed transaction is rejected.
+    /// Returns the ID of a rejected deployment or execution.
     pub fn to_rejected_id(&self) -> Result<Option<Field<N>>> {
         match self {
-            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(None),
+            ConfirmedTransaction::AcceptedDeploy(..)
+            | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..)
+            | ConfirmedTransaction::RejectedBuiltin(..) => Ok(None),
             ConfirmedTransaction::RejectedDeploy(_, _, rejected, _) => Ok(Some(rejected.to_id()?)),
             ConfirmedTransaction::RejectedExecute(_, _, rejected, _) => Ok(Some(rejected.to_id()?)),
         }
     }
 
-    /// Returns the rejected object, if the confirmed transaction is rejected.
+    /// Returns the rejected deployment or execution, if present.
     pub fn to_rejected(&self) -> Option<&Rejected<N>> {
         match self {
-            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => None,
+            ConfirmedTransaction::AcceptedDeploy(..)
+            | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..)
+            | ConfirmedTransaction::RejectedBuiltin(..) => None,
             ConfirmedTransaction::RejectedDeploy(_, _, rejected, _) => Some(rejected),
             ConfirmedTransaction::RejectedExecute(_, _, rejected, _) => Some(rejected),
         }
     }
 
     /// Returns the unconfirmed transaction ID, which is defined as the transaction ID prior to confirmation.
-    /// When a transaction is rejected, its fee transition is used to construct the confirmed transaction ID,
-    /// changing the original transaction ID.
+    /// Built-ins keep the same intent ID for both outcomes.
     pub fn to_unconfirmed_transaction_id(&self) -> Result<N::TransactionID> {
         match self {
             Self::AcceptedDeploy(_, transaction, _) => Ok(transaction.id()),
-            Self::AcceptedExecute(_, transaction, _) => Ok(transaction.id()),
+            Self::AcceptedExecute(_, transaction, _)
+            | Self::AcceptedBuiltin(_, transaction, _)
+            | Self::RejectedBuiltin(_, transaction, _) => Ok(transaction.id()),
             Self::RejectedDeploy(_, fee_transaction, rejected, _)
             | Self::RejectedExecute(_, fee_transaction, rejected, _) => {
                 Ok(rejected.to_unconfirmed_id(&fee_transaction.fee_transition())?.into())
@@ -329,12 +386,13 @@ impl<N: Network> ConfirmedTransaction<N> {
     }
 
     /// Returns the unconfirmed transaction, which is defined as the transaction prior to confirmation.
-    /// When a transaction is rejected, its fee transition is used to construct the confirmed transaction,
-    /// changing the original transaction.
+    /// Built-ins retain their signed intent for both outcomes.
     pub fn to_unconfirmed_transaction(&self) -> Result<Transaction<N>> {
         match self {
             Self::AcceptedDeploy(_, transaction, _) => Ok(transaction.clone()),
-            Self::AcceptedExecute(_, transaction, _) => Ok(transaction.clone()),
+            Self::AcceptedExecute(_, transaction, _)
+            | Self::AcceptedBuiltin(_, transaction, _)
+            | Self::RejectedBuiltin(_, transaction, _) => Ok(transaction.clone()),
             Self::RejectedDeploy(_, fee_transaction, rejected, _) => Transaction::from_deployment(
                 rejected
                     .program_owner()

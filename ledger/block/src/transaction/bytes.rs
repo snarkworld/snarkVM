@@ -16,7 +16,8 @@
 use super::*;
 
 impl<N: Network> FromBytes for Transaction<N> {
-    /// Reads the transaction from the buffer, recomputing the transaction ID unless `unchecked` is set.
+    /// Reads the transaction from the stream. Built-ins always verify their authorizations and IDs.
+    /// The `unchecked` flag allows other variants to trust their stored transaction IDs.
     #[inline]
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         // Read the version.
@@ -92,7 +93,13 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            3.. => return Err(error("Invalid transaction variant")),
+            3 => {
+                let id = N::TransactionID::read_le(&mut reader)?;
+                let signed = SignedBuiltin::read_unverified(&mut reader)?;
+                let transaction = Self::from_builtin(signed).map_err(|e| error(e.to_string()))?;
+                (id, transaction)
+            }
+            4.. => return Err(error("Invalid transaction variant")),
         };
 
         // Ensure the transaction ID matches.
@@ -109,10 +116,34 @@ impl<N: Network> FromBytes for Transaction<N> {
         Self::read_le_with_unchecked(reader, false)
     }
 
-    /// Reads the transaction from the buffer without checking the data, trusting the stored transaction ID.
+    /// Reads the transaction from trusted storage. Built-ins still verify their authorizations and IDs.
     #[inline]
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_with_unchecked(reader, true)
+    }
+
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedTransaction::read_le(bytes)?.0)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedTransaction::read_le_with_unchecked(bytes, true)?.0)
+    }
+}
+
+pub(super) struct FramedTransaction<N: Network>(pub(super) Transaction<N>);
+
+impl<N: Network> FromBytes for FramedTransaction<N> {
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        Self::read_le_with_unchecked(reader, false)
+    }
+
+    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
+        let transaction = Transaction::read_le_with_unchecked(&mut reader, unchecked)?;
+        if transaction.is_builtin() && reader.read(&mut [0])? != 0 {
+            return Err(error("Trailing bytes in built-in transaction"));
+        }
+        Ok(Self(transaction))
     }
 }
 
@@ -162,6 +193,11 @@ impl<N: Network> ToBytes for Transaction<N> {
                 id.write_le(&mut writer)?;
                 // Write the fee.
                 fee.write_le(&mut writer)
+            }
+            Self::Builtin(id, signed) => {
+                3u8.write_le(&mut writer)?;
+                id.write_le(&mut writer)?;
+                signed.write_le(&mut writer)
             }
         }
     }

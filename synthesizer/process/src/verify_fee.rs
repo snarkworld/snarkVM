@@ -327,6 +327,7 @@ mod tests {
                         .unwrap(),
                     false => process.verify_fee_public(VarunaVersion::V1, InclusionVersion::V0, &&fee).unwrap(),
                 },
+                Transaction::Builtin(..) => unreachable!("The fixtures contain only transactions with fee transitions"),
             }
         }
     }

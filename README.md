@@ -1,6 +1,6 @@
 # Aleo t-address V1
 
-This repository starts the transparent account implementation in snarkVM. Its baseline is the snarkVM commit pinned by snarkOS at `2cd0d7bd5`. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+This repository implements transparent accounts and public transfers for a local Aleo development ledger. Its baseline is the snarkVM commit pinned by snarkOS at `2cd0d7bd5`. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
 
 The account crate derives a 33-byte t-address as `scheme || SHA-256(scheme || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
 
@@ -21,7 +21,31 @@ The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expecte
 
 The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
 
-The next integration milestone is a legacy-funded `transfer_in` followed by a t-to-t transfer and a transfer back to legacy. That milestone needs signed built-in calls, fee handling, and activation of the transparent pool.
+## Public transfers on a development ledger
+
+A legacy account signs `transfer_in` with its Aleo key and pays the fee from its public balance. A transparent account signs `transfer` or `transfer_out` with ML-DSA-65 or P-521 and pays from its transparent balance. ML-DSA-65 uses the pure FIPS 204 signing interface with the context `aleo/builtin/v1` and the canonical unsigned body as its message.
+
+The `dev-network` build initializes the eight `credits_t.aleo` mappings at height 120. The development base-fee minimum is 1,000 microcredits plus the storage charge for the full signed transaction. The payer authorizes the amount, base fee, priority fee, network, genesis, state root, expiry and salt together. The transaction ID commits to this intent. A confirmed action failure keeps only the fee debit. Both confirmed outcomes keep the same intent ID. A failed admission can be resubmitted. If the ledger records an ID as aborted, the node's existing duplicate rules require a fresh salt and signature for another attempt.
+
+Run the canonical wire fixture and the local ledger test from this checkout. The ledger test exercises the activation boundary, both account schemes, replay and fee accounting. [100-credit transfer fixture](ledger/block/tests/fixtures/builtin_transfer_in_v1.json)
+
+```sh
+cargo test --locked -p snarkvm-ledger-block --test builtin_transfer
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network,rocks \
+  --lib test_builtin_public_transfers_on_local_ledger
+```
+
+The companion snarkOS branch provides the wallet commands and the REST acceptance test. Start a funded, disposable network-1 devnet from genesis with that build. Run the following test once the nodes reach height 121. A ledger that crossed height 120 with an older build needs replay from genesis to create the mappings. The legacy key file contains an Aleo private key. The P-521 and ML-DSA-65 files contain a hex-encoded 66-byte scalar and 32-byte seed respectively.
+
+```sh
+cargo build --locked --features dev-network
+python3 .ci/test_t_transfers.py --snarkos target/debug/snarkos \
+  --endpoint http://127.0.0.1:3030 --observer http://127.0.0.1:3031 \
+  --observer http://127.0.0.1:3032 --observer http://127.0.0.1:3033 --legacy-key legacy.key \
+  --p521-key p521.key --ml-dsa-key ml-dsa-65.key
+```
+
+The test funds each scheme with 100 credits, sends 10 to the other scheme, and returns 1 to legacy. It reconciles both rounds of payments and fees against the three account balances. Each observer must return the same confirmed transactions, block hashes, state roots and finalize roots at the recorded heights, including blocks 119, 120 and 121. Staking and validator signing are subsequent milestones.
 
 <p align="center">
     <img alt="snarkVM" width="1412" src=".resources/snarkVM-banner.png">

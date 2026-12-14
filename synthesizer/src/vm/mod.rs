@@ -17,6 +17,8 @@ mod helpers;
 pub use helpers::*;
 
 mod authorize;
+mod builtin;
+pub use builtin::CREDITS_T_PROGRAM_ID;
 mod deploy;
 mod deployment_freeze;
 mod execute;
@@ -159,6 +161,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_store = store.transaction_store();
         // Retrieve the block store.
         let block_store = store.block_store();
+
+        if let Some(program) = Self::credits_t_program_at(block_store.current_block_height())? {
+            for mapping in program.mappings().values() {
+                ensure!(
+                    store.finalize_store().contains_mapping_confirmed(program.id(), mapping.name())?,
+                    "Missing activated mapping '{}/{}' in the ledger",
+                    program.id(),
+                    mapping.name()
+                );
+            }
+        }
 
         let process = {
             // Determine the latest block height.
@@ -515,6 +528,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
+        self.check_builtins_for_finalize(block.height(), block.transactions())?;
+        let expected_finalize_root = (N::CREDITS_T_ACTIVATION_HEIGHT == Some(block.height())
+            || block.transactions().iter().any(|tx| tx.is_builtin()))
+        .then(|| block.finalize_root());
+
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
         self.block_store().pause_atomic_writes()?;
@@ -540,8 +558,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
 
         // Next, finalize the transactions.
-        let finalize_result =
-            self.finalize(state, block.ratifications(), block.solutions(), block.transactions()).and_then(|_| {
+        let finalize_result = self
+            .atomic_finalize(
+                state,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                expected_finalize_root,
+            )
+            .and_then(|_| {
                 // If the block advances to `ConsensusVersion::V8`, updated the VKs used for the credits program.
                 if N::CONSENSUS_HEIGHT(ConsensusVersion::V8).unwrap_or_default() == block.height() {
                     self.process.lock().update_credits_verifying_keys()?;

@@ -13,14 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use sha2::{Digest, Sha256};
+
 use snarkvm_console_account::{
     Address,
     FromBytes,
+    MlDsa65SigningKey,
     P521SigningKey,
     Result,
     TAddress,
     ToBytes,
     bech32,
+    p521_builtin_public_key,
+    sign_ml_dsa_65_builtin_call,
     sign_p521_builtin_call,
 };
 use snarkvm_console_network::MainnetV0;
@@ -30,6 +35,10 @@ const ADDRESS: &str = "aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchr
 
 #[test]
 fn nist_keygen_group_2_case_26() -> Result<()> {
+    let seed = <[u8; 32]>::try_from(hex::decode("89FA68C4FB91EF4B99881FEEC9C101B9B58387D20AC49067FCD0948EE63ABDF7")?)
+        .map_err(|_| snarkvm_console_account::anyhow!("Invalid NIST seed length"))?;
+    let key = MlDsa65SigningKey::from_seed(&seed);
+    assert_eq!(&key.public_key(), PUBLIC_KEY);
     let address = TAddress::from_ml_dsa_65_public_key(PUBLIC_KEY)?;
     assert_eq!(address.to_string(), ADDRESS);
     assert_eq!(ADDRESS.parse::<TAddress>()?, address);
@@ -38,6 +47,41 @@ fn nist_keygen_group_2_case_26() -> Result<()> {
     assert!("aleo1wvgwnqvy46qq0zemj0k6sfp3zv0mp77rw97khvwuhac05yuwscxqmfyhwf".parse::<TAddress>().is_err());
     assert!(TAddress::from_ml_dsa_65_public_key(&PUBLIC_KEY[..1951]).is_err());
     assert!(TAddress::from_ml_dsa_65_public_key(&[0; 1953]).is_err());
+    Ok(())
+}
+
+#[test]
+fn ml_dsa_65_builtin_call_authorization() -> Result<()> {
+    let key = MlDsa65SigningKey::from_seed(&[42; 32]);
+    let public_key = key.public_key();
+    let address = TAddress::from_ml_dsa_65_public_key(&public_key)?;
+    let body = b"t-address ML-DSA-65 account fixture 0";
+    let signature = sign_ml_dsa_65_builtin_call(&key, body)?;
+    // SHA-256 of the deterministic signature from @noble/post-quantum 0.8.0 with the built-in-call context.
+    assert_eq!(
+        hex::encode(Sha256::digest(signature)),
+        "fe930cab2bbbc9b03d7c2e5080144df4d86189e620db4f1498f368510bec6cbe"
+    );
+    address.verify_ml_dsa_65_builtin_call(&public_key, body, &signature)?;
+
+    let other_key = MlDsa65SigningKey::from_seed(&[43; 32]).public_key();
+    let other_address = TAddress::from_ml_dsa_65_public_key(&other_key)?;
+    assert!(other_address.verify_ml_dsa_65_builtin_call(&public_key, body, &signature).is_err());
+    assert!(address.verify_ml_dsa_65_builtin_call(&other_key, body, &signature).is_err());
+    assert!(address.verify_ml_dsa_65_builtin_call(&public_key, b"another body", &signature).is_err());
+    assert!(address.verify_ml_dsa_65_builtin_call(&public_key[1..], body, &signature).is_err());
+    assert!(address.verify_ml_dsa_65_builtin_call(&public_key, body, &signature[1..]).is_err());
+
+    let mut malformed = signature;
+    malformed[3308] = u8::MAX;
+    assert!(address.verify_ml_dsa_65_builtin_call(&public_key, body, &malformed).is_err());
+
+    let mut extended = signature.to_vec();
+    extended.push(0);
+    assert!(address.verify_ml_dsa_65_builtin_call(&public_key, body, &extended).is_err());
+
+    let p521_address: TAddress = P521_ADDRESS.parse()?;
+    assert!(p521_address.verify_ml_dsa_65_builtin_call(&public_key, body, &signature).is_err());
     Ok(())
 }
 
@@ -116,7 +160,7 @@ fn p521_interoperability() -> Result<()> {
     let mut scalar = [0u8; 66];
     scalar[65] = 1;
     let key = P521SigningKey::from_slice(&scalar)?;
-    assert_eq!(key.verifying_key().to_sec1_point(true).as_bytes(), public_key);
+    assert_eq!(p521_builtin_public_key(&key).as_slice(), public_key);
     let signed = sign_p521_builtin_call(&key, CALL_BODY)?;
     assert_eq!(hex::encode(signed), P521_SIG_HEX);
     address.verify_p521_builtin_call(&public_key, CALL_BODY, &signed)?;

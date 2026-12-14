@@ -29,6 +29,10 @@ pub enum ConfirmedTxType<N: Network> {
     RejectedDeploy(u32, Rejected<N>),
     /// An execute transaction that was rejected.
     RejectedExecute(u32, Rejected<N>),
+    /// An accepted built-in transaction.
+    AcceptedBuiltin(u32),
+    /// A built-in transaction whose action reverted after its fee debit.
+    RejectedBuiltin(u32),
 }
 
 #[cfg(test)]
@@ -79,6 +83,8 @@ pub mod test_helpers {
             sample_rejected_deploy(1, rng),
             sample_rejected_deploy(2, rng),
             sample_rejected_execute(rng),
+            ConfirmedTxType::AcceptedBuiltin(rng.random()),
+            ConfirmedTxType::RejectedBuiltin(rng.random()),
         ]
     }
 }

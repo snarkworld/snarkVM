@@ -19,97 +19,35 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
     /// Reads the confirmed transaction from a buffer, either with or without checking the data.
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         let variant = u8::read_le(&mut reader)?;
-        match variant {
-            0 => {
-                // Read the index.
-                let index = u32::read_le(&mut reader)?;
-                // Read the transaction.
-                let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the number of finalize operations.
-                let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
-                // Ensure the number of finalize operations is within bounds.
-                if num_finalize as usize > N::MAX_COMMANDS {
-                    return Err(error(format!(
-                        "ConfirmedTransaction (from 'read_le') has too many finalize operations ({} > {})",
-                        num_finalize,
-                        N::MAX_COMMANDS
-                    )));
-                }
-                // Read the finalize operations.
-                let finalize =
-                    (0..num_finalize).map(|_| FromBytes::read_le(&mut reader)).collect::<Result<Vec<_>, _>>()?;
-                // Return the confirmed transaction.
-                Self::accepted_deploy(index, transaction, finalize).map_err(error)
-            }
-            1 => {
-                // Read the index.
-                let index = u32::read_le(&mut reader)?;
-                // Read the transaction.
-                let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the number of finalize operations.
-                let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
-                // Ensure the number of finalize operations is within bounds.
-                if num_finalize as usize > N::MAX_COMMANDS {
-                    return Err(error(format!(
-                        "ConfirmedTransaction (from 'read_le') has too many finalize operations ({} > {})",
-                        num_finalize,
-                        N::MAX_COMMANDS
-                    )));
-                }
-                // Read the finalize operations.
-                let finalize =
-                    (0..num_finalize).map(|_| FromBytes::read_le(&mut reader)).collect::<Result<Vec<_>, _>>()?;
-                // Return the confirmed transaction.
-                Self::accepted_execute(index, transaction, finalize).map_err(error)
-            }
-            2 => {
-                // Read the index.
-                let index = u32::read_le(&mut reader)?;
-                // Read the transaction.
-                let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the rejected deployment.
-                let rejected = Rejected::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the number of finalize operations.
-                let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
-                // Ensure the number of finalize operations is within bounds.
-                if num_finalize as usize > N::MAX_COMMANDS {
-                    return Err(error(format!(
-                        "ConfirmedTransaction (from 'read_le') has too many finalize operations ({} > {})",
-                        num_finalize,
-                        N::MAX_COMMANDS
-                    )));
-                }
-                // Read the finalize operations.
-                let finalize =
-                    (0..num_finalize).map(|_| FromBytes::read_le(&mut reader)).collect::<Result<Vec<_>, _>>()?;
-                // Return the confirmed transaction.
-                Self::rejected_deploy(index, transaction, rejected, finalize).map_err(error)
-            }
-            3 => {
-                // Read the index.
-                let index = u32::read_le(&mut reader)?;
-                // Read the transaction.
-                let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the rejected execution.
-                let rejected = Rejected::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
-                // Read the number of finalize operations.
-                let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
-                // Ensure the number of finalize operations is within bounds.
-                if num_finalize as usize > N::MAX_COMMANDS {
-                    return Err(error(format!(
-                        "ConfirmedTransaction (from 'read_le') has too many finalize operations ({} > {})",
-                        num_finalize,
-                        N::MAX_COMMANDS
-                    )));
-                }
-                // Read the finalize operations.
-                let finalize =
-                    (0..num_finalize).map(|_| FromBytes::read_le(&mut reader)).collect::<Result<Vec<_>, _>>()?;
-                // Return the confirmed transaction.
-                Self::rejected_execute(index, transaction, rejected, finalize).map_err(error)
-            }
-            4.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
+        if variant > 5 {
+            return Err(error(format!("Failed to decode confirmed transaction variant {variant}")));
         }
+        let index = u32::read_le(&mut reader)?;
+        let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
+        let rejected = match variant {
+            2 | 3 => Some(Rejected::<N>::read_le_with_unchecked(&mut reader, unchecked)?),
+            _ => None,
+        };
+        let count = usize::from(NumFinalizeSize::read_le(&mut reader)?);
+        let limit = match variant {
+            4 => 3,
+            5 => 1,
+            _ => N::MAX_COMMANDS,
+        };
+        if count > limit {
+            return Err(error(format!("Too many confirmed transaction finalize operations ({count} > {limit})")));
+        }
+        let finalize = (0..count).map(|_| FromBytes::read_le(&mut reader)).collect::<IoResult<Vec<_>>>()?;
+        match (variant, rejected) {
+            (0, None) => Self::accepted_deploy(index, transaction, finalize),
+            (1, None) => Self::accepted_execute(index, transaction, finalize),
+            (2, Some(rejected)) => Self::rejected_deploy(index, transaction, rejected, finalize),
+            (3, Some(rejected)) => Self::rejected_execute(index, transaction, rejected, finalize),
+            (4, None) => Self::accepted_builtin(index, transaction, finalize),
+            (5, None) => Self::rejected_builtin(index, transaction, finalize),
+            _ => return Err(error("Invalid confirmed transaction payload")),
+        }
+        .map_err(error)
     }
 
     /// Reads the confirmed transaction from a buffer.
@@ -126,60 +64,22 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
 impl<N: Network> ToBytes for ConfirmedTransaction<N> {
     /// Writes the confirmed transaction to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::AcceptedDeploy(index, transaction, finalize) => {
-                // Write the variant.
-                0u8.write_le(&mut writer)?;
-                // Write the index.
-                index.write_le(&mut writer)?;
-                // Write the transaction.
-                transaction.write_le(&mut writer)?;
-                // Write the number of finalize operations.
-                NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
-                // Write the finalize operations.
-                finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
-            }
-            Self::AcceptedExecute(index, transaction, finalize) => {
-                // Write the variant.
-                1u8.write_le(&mut writer)?;
-                // Write the index.
-                index.write_le(&mut writer)?;
-                // Write the transaction.
-                transaction.write_le(&mut writer)?;
-                // Write the number of finalize operations.
-                NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
-                // Write the finalize operations.
-                finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
-            }
-            Self::RejectedDeploy(index, transaction, rejected, finalize) => {
-                // Write the variant.
-                2u8.write_le(&mut writer)?;
-                // Write the index.
-                index.write_le(&mut writer)?;
-                // Write the transaction.
-                transaction.write_le(&mut writer)?;
-                // Write the rejected deployment.
-                rejected.write_le(&mut writer)?;
-                // Write the number of finalize operations.
-                NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
-                // Write the finalize operations.
-                finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
-            }
-            Self::RejectedExecute(index, transaction, rejected, finalize) => {
-                // Write the variant.
-                3u8.write_le(&mut writer)?;
-                // Write the index.
-                index.write_le(&mut writer)?;
-                // Write the transaction.
-                transaction.write_le(&mut writer)?;
-                // Write the rejected execution.
-                rejected.write_le(&mut writer)?;
-                // Write the number of finalize operations.
-                NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
-                // Write the finalize operations.
-                finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
-            }
+        let variant = match self {
+            Self::AcceptedDeploy(..) => 0u8,
+            Self::AcceptedExecute(..) => 1,
+            Self::RejectedDeploy(..) => 2,
+            Self::RejectedExecute(..) => 3,
+            Self::AcceptedBuiltin(..) => 4,
+            Self::RejectedBuiltin(..) => 5,
+        };
+        variant.write_le(&mut writer)?;
+        self.index().write_le(&mut writer)?;
+        self.transaction().write_le(&mut writer)?;
+        if let Some(rejected) = self.to_rejected() {
+            rejected.write_le(&mut writer)?;
         }
+        NumFinalizeSize::try_from(self.num_finalize()).map_err(error)?.write_le(&mut writer)?;
+        self.finalize_operations().iter().try_for_each(|op| op.write_le(&mut writer))
     }
 }
 

@@ -23,6 +23,11 @@ features = [ "address", "boolean", "field", "group", "scalar" ]
 [dependencies.bs58]
 version = "0.5"
 
+[dependencies.ml-dsa]
+version = "0.1.3"
+default-features = false
+features = [ "alloc", "zeroize" ]
+
 [dependencies.p521]
 version = "0.14.1"
 default-features = false
