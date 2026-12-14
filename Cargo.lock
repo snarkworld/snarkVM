@@ -3066,6 +3066,7 @@ dependencies = [
  "bs58",
  "criterion",
  "serde_json",
+ "sha2",
  "snarkvm-console-network",
  "snarkvm-console-types",
  "tracing",

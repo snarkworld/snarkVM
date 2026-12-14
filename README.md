@@ -1,3 +1,19 @@
+# Aleo t-address V1
+
+This repository starts the transparent account implementation in snarkVM. Its baseline is the snarkVM commit pinned by snarkOS at `2cd0d7bd5`. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+
+The account crate exposes `TAddress::from_ml_dsa_65_public_key` for a 1,952-byte FIPS 204 public key. The 33-byte account key is `0x01 || SHA-256(0x01 || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
+
+Run the address conformance tests from the repository root.
+
+```sh
+cargo test --locked -p snarkvm-console-account --test t_address
+```
+
+The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrn6m0tjrx`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
+
+The next integration milestone is a legacy-funded `transfer_in` followed by a t-to-t transfer and a transfer back to legacy. That milestone needs signed built-in calls, fee handling, and activation of the transparent pool.
+
 <p align="center">
     <img alt="snarkVM" width="1412" src=".resources/snarkVM-banner.png">
 </p>

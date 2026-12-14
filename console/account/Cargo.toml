@@ -23,6 +23,9 @@ features = [ "address", "boolean", "field", "group", "scalar" ]
 [dependencies.bs58]
 version = "0.5"
 
+[dependencies.sha2]
+workspace = true
+
 [dependencies.tracing]
 workspace = true
 

@@ -24,6 +24,9 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 
 mod address;
 
+mod t_address;
+pub use t_address::TAddress;
+
 pub mod compute_key;
 pub use compute_key::*;
 
