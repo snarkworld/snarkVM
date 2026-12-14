@@ -1332,6 +1332,12 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
             return self.transaction_store().get_transaction(transaction_id);
         };
+        // A rejected built-in is stored under its original ID. Resolving it through its block would recurse.
+        if let Some(transaction @ Transaction::Builtin(..)) =
+            self.transaction_store().get_transaction(transaction_id)?
+        {
+            return Ok(Some(transaction));
+        }
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
         };

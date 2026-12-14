@@ -4143,6 +4143,8 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let operations = verify_and_apply(&next_block, rng)?;
     assert!(!operations.iter().any(|op| matches!(op, FinalizeOperation::InitializeMapping(_))));
     assert_eq!(replay.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
+    assert_eq!(replay.get_unconfirmed_transaction(&rejected.id())?, rejected);
+    assert_eq!(replay.get_block(next_block.height())?.transactions(), next_block.transactions());
     assert!(replay.vm.finalize_store().get_rejected_reason(&*rejected.id())?.is_some());
     assert!(ledger.check_transaction_basic(&rejected, None, rng).is_err());
 
