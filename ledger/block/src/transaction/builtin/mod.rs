@@ -146,7 +146,10 @@ impl<N: Network> BuiltinBody<N> {
             (Transfer { recipient: Legacy(_), .. }, Legacy(_)) => bail!("A built-in transfer requires a t-address"),
             (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
             (BondValidator { .. }, Transparent(address)) => {
-                ensure!(address.is_ml_dsa_65(), "Validator registration requires an ML-DSA-65 signer");
+                ensure!(
+                    address.is_ml_dsa_65() || (N::CREDITS_T_STAKING_HEIGHT.is_some() && address.is_p521()),
+                    "Unsupported validator signing scheme"
+                );
                 Ok(BuiltinFunction::BondValidator)
             }
             (BondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::BondPublic),

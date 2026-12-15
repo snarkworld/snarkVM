@@ -381,7 +381,7 @@ fn staking_arguments_and_authorization_are_canonical() -> Result<()> {
         for is_p521 in [false, true] {
             let signer = if is_p521 { withdrawal } else { validator };
             body.signer = BuiltinAddress::Transparent(signer);
-            if tag == 3 && is_p521 {
+            if tag == 3 && is_p521 && CurrentNetwork::CREDITS_T_STAKING_HEIGHT.is_none() {
                 assert!(SignedBuiltin::sign_p521(body.clone(), &p521).is_err());
                 continue;
             }

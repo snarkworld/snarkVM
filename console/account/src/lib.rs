@@ -46,6 +46,9 @@ pub use private_key::*;
 pub mod signature;
 pub use signature::*;
 
+mod validator;
+pub use validator::{ValidatorIdentity, ValidatorSignature, ValidatorSigningContext, ValidatorSigningKey};
+
 pub mod view_key;
 pub use view_key::*;
 

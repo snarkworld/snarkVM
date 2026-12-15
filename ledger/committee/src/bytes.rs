@@ -149,17 +149,27 @@ mod tests {
 
     #[test]
     fn test_transparent_committee_history() -> Result<()> {
-        use console::{account::MlDsa65SigningKey, network::TestnetV0};
+        use console::{
+            account::{MlDsa65SigningKey, P521SigningKey, ValidatorIdentity, p521_builtin_public_key},
+            network::TestnetV0,
+        };
         let t = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[42; 32]).public_key())?;
         let alias = Committee::<TestnetV0>::t_member_alias(&t)?;
+        let mut scalar = [0; 66];
+        scalar[65] = 3;
+        let p521 = P521SigningKey::from_slice(&scalar)?;
+        let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521))?;
+        let p521_alias = ValidatorIdentity::<TestnetV0>::Transparent(p521).committee_address()?;
+        assert_eq!(p521_alias, Committee::<TestnetV0>::t_member_alias(&p521)?);
         let mut members = IndexMap::new();
         let rng = &mut TestRng::fixed(717);
         for _ in 0..4 {
             members.insert(Address::<TestnetV0>::new(rng.random()), (MIN_VALIDATOR_STAKE, true, 0));
         }
         members.insert(alias, (MIN_VALIDATOR_STAKE, false, 0));
+        members.insert(p521_alias, (MIN_VALIDATOR_STAKE, true, 1));
         let legacy = Committee::new(2, members.clone())?;
-        let typed = Committee::new_with_t_members(2, members.clone(), IndexMap::from([(alias, t)]));
+        let typed = Committee::new_with_t_members(2, members.clone(), IndexMap::from([(alias, t), (p521_alias, p521)]));
         assert_eq!(legacy.to_bytes_le()?[0], 1);
         if TestnetV0::CREDITS_T_STAKING_HEIGHT.is_none() {
             assert!(typed.is_err());
@@ -170,6 +180,12 @@ mod tests {
         assert_eq!(typed.to_id()?, typed.id());
         assert!(typed.is_committee_member(alias));
         assert!(!typed.is_legacy_signer(alias));
+        assert!(typed.contains_validator_identity(&ValidatorIdentity::Transparent(t))?);
+        assert!(typed.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
+        assert!(!typed.contains_validator_identity(&ValidatorIdentity::Legacy(alias))?);
+        assert!(!typed.contains_validator_identity(&ValidatorIdentity::Legacy(p521_alias))?);
+        assert!(legacy.contains_validator_identity(&ValidatorIdentity::Legacy(p521_alias))?);
+        assert!(!legacy.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
         let bytes = typed.to_bytes_le()?;
         assert_eq!(bytes[0], 2);
         assert_eq!(typed, Committee::read_le(&bytes[..])?);
@@ -179,6 +195,7 @@ mod tests {
         malformed[last] ^= 1;
         assert!(Committee::<TestnetV0>::read_le(&malformed[..]).is_err());
         let different_key = Address::<TestnetV0>::new(rng.random());
+        assert!(Committee::new_with_t_members(2, members.clone(), IndexMap::from([(alias, p521)])).is_err());
         assert!(Committee::new_with_t_members(2, members, IndexMap::from([(different_key, t)])).is_err());
         Ok(())
     }

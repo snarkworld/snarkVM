@@ -403,7 +403,11 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         commission: u8,
         balance_after_fee: u64,
     ) -> Result<bool> {
-        if !validator.is_ml_dsa_65() || validator == withdrawal || amount < MIN_BOND_CALL || commission > 100 {
+        if !(validator.is_ml_dsa_65() || validator.is_p521())
+            || validator == withdrawal
+            || amount < MIN_BOND_CALL
+            || commission > 100
+        {
             return Ok(false);
         }
         let key = t_key(&validator);
@@ -458,7 +462,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         amount: u64,
         balance_after_fee: u64,
     ) -> Result<bool> {
-        if staker == validator || amount < MIN_BOND_CALL || !validator.is_ml_dsa_65() {
+        if staker == validator || amount < MIN_BOND_CALL || !(validator.is_ml_dsa_65() || validator.is_p521()) {
             return Ok(false);
         }
         let staker_key = t_key(&staker);
@@ -917,7 +921,7 @@ mod tests {
             amount: MIN_VALIDATOR_SELF_STAKE,
             commission: 12,
         };
-        assert!(staker.sign(height, register).is_err());
+        decline(&vm, height, &staker, register)?;
         decline(&vm, height, &validator, BuiltinAction::BondValidator {
             withdrawal: validator_address,
             amount: MIN_VALIDATOR_SELF_STAKE,
@@ -980,8 +984,8 @@ mod tests {
     #[test]
     fn test_native_staking_partial_unbond_and_combined_caps() -> Result<()> {
         let (vm, height) = staking_vm()?;
-        let validator = TestSigner::ml_dsa(3);
-        let staker = TestSigner::p521(4)?;
+        let validator = TestSigner::p521(4)?;
+        let staker = TestSigner::ml_dsa(3);
         let third_party = TestSigner::p521(5)?;
         let validator_address = validator.address()?;
         let staker_address = staker.address()?;
@@ -1006,6 +1010,8 @@ mod tests {
         let initial_bond = MIN_VALIDATOR_STAKE + 4 * MIN_DELEGATOR_STAKE;
         let register =
             BuiltinAction::BondValidator { withdrawal: third_party.address()?, amount: initial_bond, commission: 4 };
+        assert!(execute(&vm, height - 1, &validator, register).is_err());
+        assert_eq!(state.amount("account", &t_key(&validator_address))?, Some(2 * MIN_VALIDATOR_STAKE));
         decline(&vm, height, &validator, register)?;
         store.remove_key_value(legacy, "committee".parse()?, &legacy_keys[0])?;
         let alias = Plaintext::from(Literal::Address(Committee::<CurrentNetwork>::t_member_alias(&validator_address)?));

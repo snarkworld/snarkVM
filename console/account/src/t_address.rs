@@ -72,11 +72,19 @@ impl MlDsa65SigningKey {
 
 /// Signs the canonical unsigned body with pure ML-DSA-65 and the built-in-call context.
 pub fn sign_ml_dsa_65_builtin_call(key: &MlDsa65SigningKey, unsigned_body: &[u8]) -> Result<[u8; 3309]> {
+    sign_ml_dsa_65_with_context(key, unsigned_body, BUILTIN_CALL_DOMAIN)
+}
+
+pub(super) fn sign_ml_dsa_65_with_context(
+    key: &MlDsa65SigningKey,
+    message: &[u8],
+    context: &[u8],
+) -> Result<[u8; 3309]> {
     let signature = key
         .0
         .expanded_key()
-        .sign_deterministic(unsigned_body, BUILTIN_CALL_DOMAIN)
-        .map_err(|_| anyhow!("Failed to sign the built-in call with ML-DSA-65"))?;
+        .sign_deterministic(message, context)
+        .map_err(|_| anyhow!("Failed to sign with ML-DSA-65"))?;
     Ok(signature.encode().into())
 }
 
@@ -91,16 +99,34 @@ pub fn p521_builtin_public_key(key: &P521SigningKey) -> [u8; 67] {
 /// Signs the built-in-call domain followed by the canonical unsigned body with ECDSA P-521/SHA-512.
 /// The result is the fixed-width, big-endian concatenation of r and low-s (66 bytes each).
 pub fn sign_p521_builtin_call(key: &P521SigningKey, unsigned_body: &[u8]) -> Result<[u8; 132]> {
-    let signature: P521Signature = key.try_multipart_sign(&[BUILTIN_CALL_DOMAIN, unsigned_body])?;
+    sign_p521_with_domain(key, unsigned_body, BUILTIN_CALL_DOMAIN)
+}
+
+pub(super) fn sign_p521_with_domain(key: &P521SigningKey, message: &[u8], domain: &[u8]) -> Result<[u8; 132]> {
+    let signature: P521Signature = key.try_multipart_sign(&[domain, message])?;
     Ok(signature.normalize_s().to_bytes().into())
 }
 
-fn parse_p521_public_key(public_key: &[u8]) -> Result<P521VerifyingKey> {
+pub(super) fn parse_p521_public_key(public_key: &[u8]) -> Result<P521VerifyingKey> {
     ensure!(
         public_key.len() == 67 && matches!(public_key[0], 0x02 | 0x03),
         "Expected a compressed 67-byte P-521 public key"
     );
     Ok(P521VerifyingKey::from_sec1_bytes(public_key)?)
+}
+
+pub(super) fn parse_p521_signature(signature: &[u8]) -> Result<P521Signature> {
+    let signature = P521Signature::from_slice(signature)?;
+    ensure!(signature == signature.normalize_s(), "Expected a low-s P-521 signature");
+    Ok(signature)
+}
+
+pub(super) fn parse_ml_dsa_65_signature(signature: &[u8]) -> Result<MlDsaSignature<MlDsa65>> {
+    MlDsaSignature::try_from(signature).map_err(|_| anyhow!("Invalid ML-DSA-65 signature encoding"))
+}
+
+fn verify_p521_signature(key: &P521VerifyingKey, message: &[u8], domain: &[u8], signature: &[u8]) -> Result<()> {
+    Ok(key.multipart_verify(&[domain, message], &parse_p521_signature(signature)?)?)
 }
 
 /// A V1 transparent address. Its 33 bytes contain the signature scheme and the digest of its tagged public key.
@@ -121,13 +147,22 @@ impl TAddress {
         unsigned_body: &[u8],
         signature: &[u8],
     ) -> Result<()> {
+        self.verify_ml_dsa_65_with_context(public_key, unsigned_body, BUILTIN_CALL_DOMAIN, signature)
+    }
+
+    pub(super) fn verify_ml_dsa_65_with_context(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        context: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
         ensure!(*self == Self::from_ml_dsa_65_public_key(public_key)?, "ML-DSA-65 key does not match the t-address");
         let public_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
             .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
-        let signature = MlDsaSignature::<MlDsa65>::try_from(signature)
-            .map_err(|_| anyhow!("Invalid ML-DSA-65 signature encoding"))?;
+        let signature = parse_ml_dsa_65_signature(signature)?;
         let key = VerifyingKey::decode(&public_key);
-        ensure!(key.verify_with_context(unsigned_body, BUILTIN_CALL_DOMAIN, &signature), "Invalid ML-DSA-65 signature");
+        ensure!(key.verify_with_context(message, context, &signature), "Invalid ML-DSA-65 signature");
         Ok(())
     }
 
@@ -142,9 +177,18 @@ impl TAddress {
     pub fn verify_p521_builtin_call(&self, public_key: &[u8], unsigned_body: &[u8], signature: &[u8]) -> Result<()> {
         let key = parse_p521_public_key(public_key)?;
         ensure!(*self == Self::from_tagged_public_key(P521, public_key), "P-521 key does not match the t-address");
-        let signature = P521Signature::from_slice(signature)?;
-        ensure!(signature == signature.normalize_s(), "Expected a low-s P-521 signature");
-        Ok(key.multipart_verify(&[BUILTIN_CALL_DOMAIN, unsigned_body], &signature)?)
+        verify_p521_signature(&key, unsigned_body, BUILTIN_CALL_DOMAIN, signature)
+    }
+
+    pub(super) fn verify_p521_signer(
+        public_key: &[u8],
+        message: &[u8],
+        domain: &[u8],
+        signature: &[u8],
+    ) -> Result<Self> {
+        let key = parse_p521_public_key(public_key)?;
+        verify_p521_signature(&key, message, domain, signature)?;
+        Ok(Self::from_tagged_public_key(P521, public_key))
     }
 
     fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
@@ -158,6 +202,11 @@ impl TAddress {
     /// Returns whether this address commits to an ML-DSA-65 public key.
     pub const fn is_ml_dsa_65(&self) -> bool {
         self.0[0] == ML_DSA_65
+    }
+
+    /// Returns whether this address commits to a P-521 public key.
+    pub const fn is_p521(&self) -> bool {
+        self.0[0] == P521
     }
 
     /// Returns the canonical binary address used as the transparent account key.

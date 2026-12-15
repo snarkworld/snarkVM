@@ -28,7 +28,7 @@ mod to_id;
 pub mod prop_tests;
 
 use console::{
-    account::TAddress,
+    account::{TAddress, ValidatorIdentity},
     prelude::*,
     program::{Literal, LiteralType},
     types::{Address, Field},
@@ -85,9 +85,7 @@ impl<N: Network> Committee<N> {
 
     /// Derives the committee and staking index for a transparent account.
     pub fn t_member_alias(address: &TAddress) -> Result<Address<N>> {
-        let mut input = b"aleo/credits_t/roster/v1".to_vec();
-        input.extend_from_slice(address.as_bytes());
-        Ok(Address::new(N::hash_to_group_bhp512(&input.to_bits_le())?))
+        ValidatorIdentity::<N>::Transparent(*address).committee_address()
     }
 
     /// Creates a historical roster and verifies the origin of each synthetic address.
@@ -117,7 +115,7 @@ impl<N: Network> Committee<N> {
         if !t_members.is_empty() {
             ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some() && starting_round > 0, "Mixed committee is not enabled");
             for (alias, origin) in &t_members {
-                ensure!(origin.is_ml_dsa_65(), "A transparent validator must use ML-DSA-65");
+                ensure!(origin.is_ml_dsa_65() || origin.is_p521(), "Unsupported transparent validator scheme");
                 ensure!(
                     members.contains_key(alias) && Self::t_member_alias(origin)? == *alias,
                     "Invalid committee alias"
@@ -160,6 +158,16 @@ impl<N: Network> Committee<N> {
     /// Returns whether the address can sign with legacy Schnorr authority in this committee.
     pub fn is_legacy_signer(&self, address: Address<N>) -> bool {
         self.is_committee_member(address) && !self.t_members.contains_key(&address)
+    }
+
+    /// Checks whether the historical roster registers this validator's signing identity.
+    pub fn contains_validator_identity(&self, identity: &ValidatorIdentity<N>) -> Result<bool> {
+        Ok(match identity {
+            ValidatorIdentity::Legacy(address) => self.is_legacy_signer(*address),
+            ValidatorIdentity::Transparent(address) => {
+                self.t_members.get(&identity.committee_address()?) == Some(address)
+            }
+        })
     }
 
     /// Returns the number of validators in the committee.
