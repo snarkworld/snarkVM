@@ -528,6 +528,7 @@ mod tests {
         account::{MlDsa65SigningKey, P521SigningKey, ValidatorIdentity, ValidatorSigningKey},
         network::TestnetV0,
     };
+    use indexmap::IndexSet;
     use snarkvm_ledger_committee::MIN_VALIDATOR_STAKE;
     use snarkvm_ledger_store::helpers::memory::ConsensusMemory;
 
