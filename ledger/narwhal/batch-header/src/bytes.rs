@@ -15,14 +15,36 @@
 
 use super::*;
 
+/// Reads a batch from a frame whose length is known to the enclosing format.
+pub struct BatchFrame<T>(pub T);
+
+impl<T: FromBytes> FromBytes for BatchFrame<T> {
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        Self::read_le_with_unchecked(reader, false)
+    }
+
+    fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
+        Self::read_le_with_unchecked(reader, true)
+    }
+
+    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
+        let version = [u8::read_le(&mut reader)?];
+        let batch = T::read_le_with_unchecked(version.as_slice().chain(&mut reader), unchecked)?;
+        if version == [2] && reader.read(&mut [0])? != 0 {
+            return Err(error("Trailing bytes in batch frame"));
+        }
+        Ok(Self(batch))
+    }
+}
+
 impl<N: Network> BatchHeader<N> {
     /// Reads the batch header either with or without checks on the data, decoding the
     /// signature's compute key only if `cache` holds no earlier decode of the same bytes.
     pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
         let batch = Self::read_le_with_cache_uncounted(reader, unchecked, cache)?;
         // Count the verified signature in the cache.
-        if !unchecked {
-            cache.count_verification(&batch.signature.compute_key());
+        if !unchecked && let Some(signature) = batch.signature() {
+            cache.count_verification(&signature.compute_key());
         }
         Ok(batch)
     }
@@ -39,9 +61,11 @@ impl<N: Network> BatchHeader<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
-            return Err(error("Invalid batch header version"));
-        }
+        let genesis = match version {
+            1 => None,
+            2 if N::CREDITS_T_STAKING_HEIGHT.is_some() => Some(N::BlockHash::read_le(&mut reader)?),
+            _ => return Err(error("Invalid batch header version")),
+        };
 
         // Read the batch ID.
         let batch_id = Field::read_le(&mut reader)?;
@@ -96,33 +120,45 @@ impl<N: Network> BatchHeader<N> {
             return Err(error("Duplicate previous certificate ID in batch header"));
         }
 
-        // Read the signature.
-        let signature = Signature::read_le_with_cache(&mut reader, unchecked, cache)?;
-
-        // Construct the batch.
-        let batch = if unchecked {
-            Self::from_unchecked(
+        let batch = if let Some(genesis) = genesis {
+            let signature = ValidatorSignature::read_le(&mut reader)?;
+            Self::from_transparent(
                 author,
-                batch_id,
+                genesis,
                 round,
                 timestamp,
                 committee_id,
                 transmission_ids,
                 previous_certificate_ids,
                 signature,
-            )
-        } else {
-            Self::from_internal(
-                author,
-                round,
-                timestamp,
-                committee_id,
-                transmission_ids,
-                previous_certificate_ids,
-                signature,
-                Some(cache),
             )
             .map_err(io_error)?
+        } else {
+            let signature = Signature::read_le_with_cache(&mut reader, unchecked, cache)?;
+            if unchecked {
+                Self::from_unchecked(
+                    author,
+                    batch_id,
+                    round,
+                    timestamp,
+                    committee_id,
+                    transmission_ids,
+                    previous_certificate_ids,
+                    signature,
+                )
+            } else {
+                Self::from_internal(
+                    author,
+                    round,
+                    timestamp,
+                    committee_id,
+                    transmission_ids,
+                    previous_certificate_ids,
+                    signature,
+                    Some(cache),
+                )
+                .map_err(io_error)?
+            }
         };
 
         // Ensure the batch ID matches.
@@ -134,6 +170,14 @@ impl<N: Network> BatchHeader<N> {
 }
 
 impl<N: Network> FromBytes for BatchHeader<N> {
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        Ok(BatchFrame::read_le(bytes)?.0)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Ok(BatchFrame::read_le_unchecked(bytes)?.0)
+    }
+
     /// Read the batch header either with or without checks on the data.
     fn read_le_with_unchecked<R: Read>(reader: R, unchecked: bool) -> IoResult<Self> {
         Self::read_le_with_cache(reader, unchecked, &mut ComputeKeyCache::default())
@@ -155,7 +199,12 @@ impl<N: Network> ToBytes for BatchHeader<N> {
     /// Writes the batch header to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        if let Some(genesis) = self.genesis_hash() {
+            2u8.write_le(&mut writer)?;
+            genesis.write_le(&mut writer)?;
+        } else {
+            1u8.write_le(&mut writer)?;
+        }
         // Write the batch ID.
         self.batch_id.write_le(&mut writer)?;
         // Write the author.
@@ -181,7 +230,10 @@ impl<N: Network> ToBytes for BatchHeader<N> {
             certificate_id.write_le(&mut writer)?;
         }
         // Write the signature.
-        self.signature.write_le(&mut writer)
+        match self.signature() {
+            Some(signature) => signature.write_le(&mut writer),
+            None => self.signature.write_le(&mut writer),
+        }
     }
 }
 

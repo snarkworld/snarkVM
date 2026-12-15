@@ -20,7 +20,12 @@ impl<N: Network> Serialize for BatchHeader<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut header = serializer.serialize_struct("BatchHeader", 8)?;
+                let genesis = self.genesis_hash();
+                let mut header = serializer.serialize_struct("BatchHeader", if genesis.is_some() { 10 } else { 8 })?;
+                if let Some(genesis) = genesis {
+                    header.serialize_field("version", &2u8)?;
+                    header.serialize_field("genesis", &genesis)?;
+                }
                 header.serialize_field("batch_id", &self.batch_id)?;
                 header.serialize_field("author", &self.author)?;
                 header.serialize_field("round", &self.round)?;
@@ -28,7 +33,12 @@ impl<N: Network> Serialize for BatchHeader<N> {
                 header.serialize_field("committee_id", &self.committee_id)?;
                 header.serialize_field("transmission_ids", &self.transmission_ids)?;
                 header.serialize_field("previous_certificate_ids", &self.previous_certificate_ids)?;
-                header.serialize_field("signature", &self.signature)?;
+                if let Some(signature) = self.signature() {
+                    header.serialize_field("signature", signature)?;
+                } else {
+                    let bytes = self.signature.to_bytes_le().map_err(ser::Error::custom)?;
+                    header.serialize_field("signature", &bytes)?;
+                }
                 header.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -44,16 +54,52 @@ impl<'de, N: Network> Deserialize<'de> for BatchHeader<N> {
                 let mut header = serde_json::Value::deserialize(deserializer)?;
                 let batch_id: Field<N> = DeserializeExt::take_from_value::<D>(&mut header, "batch_id")?;
 
-                // Recover the header.
-                let batch_header = Self::from(
-                    DeserializeExt::take_from_value::<D>(&mut header, "author")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "round")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "timestamp")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "committee_id")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "transmission_ids")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "previous_certificate_ids")?,
-                    DeserializeExt::take_from_value::<D>(&mut header, "signature")?,
-                )
+                let author = DeserializeExt::take_from_value::<D>(&mut header, "author")?;
+                let round = DeserializeExt::take_from_value::<D>(&mut header, "round")?;
+                let timestamp = DeserializeExt::take_from_value::<D>(&mut header, "timestamp")?;
+                let committee_id = DeserializeExt::take_from_value::<D>(&mut header, "committee_id")?;
+                let batch_header = if header.get("version").is_some() {
+                    let version: u8 = DeserializeExt::take_from_value::<D>(&mut header, "version")?;
+                    if version != 2 || N::CREDITS_T_STAKING_HEIGHT.is_none() {
+                        return Err(de::Error::custom("Invalid batch header version"));
+                    }
+                    let genesis = DeserializeExt::take_from_value::<D>(&mut header, "genesis")?;
+                    let transmissions: Vec<_> = DeserializeExt::take_from_value::<D>(&mut header, "transmission_ids")?;
+                    let parents: Vec<_> =
+                        DeserializeExt::take_from_value::<D>(&mut header, "previous_certificate_ids")?;
+                    let (num_transmissions, num_parents) = (transmissions.len(), parents.len());
+                    let transmissions: IndexSet<_> = transmissions.into_iter().collect();
+                    let parents: IndexSet<_> = parents.into_iter().collect();
+                    if transmissions.len() != num_transmissions || parents.len() != num_parents {
+                        return Err(de::Error::custom("Duplicate ID in batch header"));
+                    }
+                    let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut header, "signature")?;
+                    let mut bytes = bytes.as_slice();
+                    let signature = ValidatorSignature::read_le(&mut bytes).map_err(de::Error::custom)?;
+                    if !bytes.is_empty() {
+                        return Err(de::Error::custom("Trailing bytes in batch author signature"));
+                    }
+                    Self::from_transparent(
+                        author,
+                        genesis,
+                        round,
+                        timestamp,
+                        committee_id,
+                        transmissions,
+                        parents,
+                        signature,
+                    )
+                } else {
+                    Self::from(
+                        author,
+                        round,
+                        timestamp,
+                        committee_id,
+                        DeserializeExt::take_from_value::<D>(&mut header, "transmission_ids")?,
+                        DeserializeExt::take_from_value::<D>(&mut header, "previous_certificate_ids")?,
+                        DeserializeExt::take_from_value::<D>(&mut header, "signature")?,
+                    )
+                }
                 .map_err(de::Error::custom)?;
 
                 // Ensure that the batch ID matches the recovered header.
@@ -65,9 +111,11 @@ impl<'de, N: Network> Deserialize<'de> for BatchHeader<N> {
                     )))),
                 }
             }
-            false => {
-                FromBytesUncheckedDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "batch header")
-            }
+            false => FromBytesUncheckedDeserializer::<BatchFrame<Self>>::deserialize_with_size_encoding(
+                deserializer,
+                "batch header",
+            )
+            .map(|frame| frame.0),
         }
     }
 }

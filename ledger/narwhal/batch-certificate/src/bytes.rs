@@ -30,26 +30,44 @@ impl<N: Network> BatchCertificate<N> {
     ) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
-        // Ensure the version is valid.
-        if version != 1 {
-            return Err(error("Invalid batch certificate version"));
-        }
+        let genesis = match version {
+            1 => None,
+            2 if N::CREDITS_T_STAKING_HEIGHT.is_some() => Some(N::BlockHash::read_le(&mut reader)?),
+            _ => return Err(error("Invalid batch certificate version")),
+        };
 
-        // Read the batch header and signatures.
+        // The checked v2 path also checks a legacy header if it is enclosed.
+        let unchecked = unchecked && genesis.is_none();
         let batch_header = match cache.as_deref_mut() {
             Some(cache) => BatchHeader::read_le_with_cache_uncounted(&mut reader, unchecked, cache)?,
             None => BatchHeader::read_le_with_unchecked(&mut reader, unchecked)?,
         };
-        let signatures = Self::read_signatures(&mut reader, unchecked, cache.as_deref_mut())?;
+        let certificate = if let Some(genesis) = genesis {
+            let num_signatures = Self::read_signature_count(&mut reader)?;
+            let mut signatures = IndexSet::with_capacity(num_signatures as usize);
+            for _ in 0..num_signatures {
+                let signature = match cache.as_deref_mut() {
+                    Some(cache) => ValidatorSignature::read_le_with_cache(&mut reader, false, cache)?,
+                    None => ValidatorSignature::read_le(&mut reader)?,
+                };
+                if !signatures.insert(signature) {
+                    return Err(error("Duplicate signature in batch certificate"));
+                }
+            }
 
-        // Return the batch certificate, performing the additional checks only if `unchecked` is false.
-        if unchecked {
-            return Self::from_unchecked(batch_header, signatures).map_err(error);
-        }
-        let certificate = Self::from_internal(batch_header, signatures, cache.as_deref()).map_err(error)?;
+            Self::from_transparent(batch_header, genesis, signatures, cache.as_deref()).map_err(error)?
+        } else {
+            let signatures = Self::read_signatures(&mut reader, unchecked, cache.as_deref_mut())?;
+            if unchecked {
+                return Self::from_unchecked(batch_header, signatures).map_err(error);
+            }
+            Self::from_internal(batch_header, signatures, cache.as_deref()).map_err(error)?
+        };
         // Count the verified signatures in the cache.
         if let Some(cache) = cache {
-            cache.count_verification(&certificate.batch_header().signature().compute_key());
+            if let Some(signature) = certificate.batch_header().signature() {
+                cache.count_verification(&signature.compute_key());
+            }
             for signature in certificate.signatures() {
                 cache.count_verification(&signature.compute_key());
             }
@@ -63,15 +81,7 @@ impl<N: Network> BatchCertificate<N> {
         unchecked: bool,
         cache: Option<&mut ComputeKeyCache<N>>,
     ) -> IoResult<IndexSet<Signature<N>>> {
-        // Read the number of signatures.
-        let num_signatures = u16::read_le(&mut reader)?;
-        // Ensure the number of signatures is within bounds.
-        if num_signatures > Self::max_signatures() {
-            return Err(error(format!(
-                "Number of signatures ({num_signatures}) exceeds the maximum ({})",
-                Self::max_signatures()
-            )));
-        }
+        let num_signatures = Self::read_signature_count(&mut reader)?;
         // Read the signature bytes.
         let mut signature_bytes = vec![0u8; num_signatures as usize * Signature::<N>::size_in_bytes()];
         reader.read_exact(&mut signature_bytes)?;
@@ -96,9 +106,30 @@ impl<N: Network> BatchCertificate<N> {
         }
         Ok(signatures)
     }
+
+    fn read_signature_count<R: Read>(mut reader: R) -> IoResult<u16> {
+        // Read the number of signatures.
+        let num_signatures = u16::read_le(&mut reader)?;
+        // Ensure the number of signatures is within bounds.
+        if num_signatures > Self::max_signatures() {
+            return Err(error(format!(
+                "Number of signatures ({num_signatures}) exceeds the maximum ({})",
+                Self::max_signatures()
+            )));
+        }
+        Ok(num_signatures)
+    }
 }
 
 impl<N: Network> FromBytes for BatchCertificate<N> {
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        Ok(BatchFrame::read_le(bytes)?.0)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Ok(BatchFrame::read_le_unchecked(bytes)?.0)
+    }
+
     /// Reads the batch certificate from the buffer.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_internal(reader, false, None)
@@ -114,15 +145,25 @@ impl<N: Network> ToBytes for BatchCertificate<N> {
     /// Writes the batch certificate to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        if let Some(genesis) = self.genesis_hash() {
+            2u8.write_le(&mut writer)?;
+            genesis.write_le(&mut writer)?;
+        } else {
+            1u8.write_le(&mut writer)?;
+        }
         // Write the batch header.
         self.batch_header.write_le(&mut writer)?;
         // Write the number of signatures.
         u16::try_from(self.signatures.len()).map_err(error)?.write_le(&mut writer)?;
         // Write the signatures.
-        for signature in self.signatures.iter() {
-            // Write the signature.
-            signature.write_le(&mut writer)?;
+        if self.genesis_hash().is_some() {
+            for signature in self.validator_signatures() {
+                signature.write_le(&mut writer)?;
+            }
+        } else {
+            for signature in self.signatures() {
+                signature.write_le(&mut writer)?;
+            }
         }
         Ok(())
     }
@@ -153,7 +194,10 @@ mod tests {
 
     /// Returns the `Debug` output of every compute key in `certificate`, which shows `sk_prf`.
     fn compute_key_debug(certificate: &BatchCertificate<CurrentNetwork>) -> Vec<String> {
-        std::iter::once(certificate.batch_header().signature())
+        certificate
+            .batch_header()
+            .signature()
+            .into_iter()
             .chain(certificate.signatures())
             .map(|signature| format!("{:?}", signature.compute_key()))
             .collect()
@@ -232,7 +276,9 @@ mod tests {
             assert!(!cache.has_pk_sig_table(&signature.compute_key()));
         }
         // The header passes its own checks on every read.
-        assert!(!cache.has_pk_sig_table(&certificate.batch_header().signature().compute_key()));
+        assert!(
+            !cache.has_pk_sig_table(&certificate.batch_header().signature().expect("legacy signature").compute_key())
+        );
     }
 
     #[test]

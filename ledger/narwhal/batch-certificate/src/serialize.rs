@@ -20,9 +20,25 @@ impl<N: Network> Serialize for BatchCertificate<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut state = serializer.serialize_struct("BatchCertificate", 2)?;
+                let genesis = self.genesis_hash();
+                let mut state =
+                    serializer.serialize_struct("BatchCertificate", if genesis.is_some() { 4 } else { 2 })?;
+                if let Some(genesis) = genesis {
+                    state.serialize_field("version", &2u8)?;
+                    state.serialize_field("genesis", &genesis)?;
+                }
                 state.serialize_field("batch_header", &self.batch_header)?;
-                state.serialize_field("signatures", &self.signatures)?;
+                if genesis.is_some() {
+                    let signatures = self
+                        .validator_signatures()
+                        .map(ToBytes::to_bytes_le)
+                        .collect::<Result<Vec<_>>>()
+                        .map_err(ser::Error::custom)?;
+                    state.serialize_field("signatures", &signatures)?;
+                } else {
+                    let signatures = self.signatures().collect::<Vec<_>>();
+                    state.serialize_field("signatures", &signatures)?;
+                }
                 state.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -35,13 +51,42 @@ impl<'de, N: Network> Deserialize<'de> for BatchCertificate<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
             let mut value = serde_json::Value::deserialize(deserializer)?;
-            Self::from(
-                DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?,
-                DeserializeExt::take_from_value::<D>(&mut value, "signatures")?,
-            )
+            if value.get("version").is_some() {
+                let version: u8 = DeserializeExt::take_from_value::<D>(&mut value, "version")?;
+                if version != 2 || N::CREDITS_T_STAKING_HEIGHT.is_none() {
+                    return Err(de::Error::custom("Invalid batch certificate version"));
+                }
+                let header = DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?;
+                let genesis = DeserializeExt::take_from_value::<D>(&mut value, "genesis")?;
+                let signatures: Vec<Vec<u8>> = DeserializeExt::take_from_value::<D>(&mut value, "signatures")?;
+                if signatures.len() > Self::max_signatures() as usize {
+                    return Err(de::Error::custom("Invalid number of signatures"));
+                }
+                let mut endorsements = IndexSet::with_capacity(signatures.len());
+                for bytes in &signatures {
+                    let mut bytes = bytes.as_slice();
+                    let signature = ValidatorSignature::read_le(&mut bytes).map_err(de::Error::custom)?;
+                    if !bytes.is_empty() {
+                        return Err(de::Error::custom("Trailing bytes in batch certificate signature"));
+                    }
+                    if !endorsements.insert(signature) {
+                        return Err(de::Error::custom("Duplicate signature in batch certificate"));
+                    }
+                }
+                Self::from_transparent(header, genesis, endorsements, None)
+            } else {
+                Self::from(
+                    DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?,
+                    DeserializeExt::take_from_value::<D>(&mut value, "signatures")?,
+                )
+            }
             .map_err(de::Error::custom)
         } else {
-            FromBytesUncheckedDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "batch certificate")
+            FromBytesUncheckedDeserializer::<BatchFrame<Self>>::deserialize_with_size_encoding(
+                deserializer,
+                "batch certificate",
+            )
+            .map(|frame| frame.0)
         }
     }
 }
