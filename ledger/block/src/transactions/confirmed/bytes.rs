@@ -30,7 +30,7 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
         };
         let count = usize::from(NumFinalizeSize::read_le(&mut reader)?);
         let limit = match variant {
-            4 => 3,
+            4 => *Self::accepted_builtin_operation_count(&transaction).map_err(error)?.end(),
             5 => 1,
             _ => N::MAX_COMMANDS,
         };

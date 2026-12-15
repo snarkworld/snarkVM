@@ -212,6 +212,40 @@ fn golden_legacy_transfer_in() -> Result<()> {
 }
 
 #[test]
+fn confirmed_builtin_receipts_round_trip_at_each_action_limit() -> Result<()> {
+    let (mut body, _) = golden_body()?;
+    let key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let signer = TAddress::from_ml_dsa_65_public_key(&key.public_key())?;
+    let withdrawal = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[8; 32]).public_key())?;
+    body.signer = BuiltinAddress::Transparent(signer);
+    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
+    for (action, minimum, maximum) in [
+        (BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(withdrawal), amount: 1 }, 1, 3),
+        (BuiltinAction::BondValidator { withdrawal, amount: 100_000_000, commission: 0 }, 5, 7),
+        (BuiltinAction::BondPublic { validator: withdrawal, withdrawal: signer, amount: 10_000_000_000 }, 4, 6),
+        (BuiltinAction::UnbondPublic { staker: signer, amount: 10_000_000_000 }, 4, 10),
+        (BuiltinAction::ClaimUnbondPublic { staker: signer }, 3, 4),
+        (BuiltinAction::SetValidatorState { is_open: true }, 2, 2),
+    ] {
+        body.action = action;
+        body.base_fee = body.minimum_base_fee()?;
+        let tx = CurrentTransaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(body.clone(), &key)?)?;
+        for count in [minimum, maximum] {
+            let receipt = ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; count])?;
+            let bytes = receipt.to_bytes_le()?;
+            assert_eq!(ConfirmedTransaction::read_le(&bytes[..])?, receipt);
+            assert_eq!(ConfirmedTransaction::read_le_unchecked(&bytes[..])?, receipt);
+        }
+        assert!(ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; maximum + 1]).is_err());
+        assert!(ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; minimum - 1]).is_err());
+        let rejected = ConfirmedTransaction::rejected_builtin(0, tx.clone(), vec![write])?;
+        assert_eq!(ConfirmedTransaction::read_le(&rejected.to_bytes_le()?[..])?, rejected);
+        assert!(ConfirmedTransaction::rejected_builtin(0, tx, vec![write; 2]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let (mut body, _) = golden_body()?;
     let legacy = body.signer;
