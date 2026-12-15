@@ -393,11 +393,18 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 // Append the certificate author.
                 signers.insert(certificate.author());
 
-                ensure!(
-                    !signers.iter().any(|signer| committee_lookback.t_members().contains_key(signer)),
-                    "Legacy certificate '{}' includes a transparent validator in round {round}",
-                    certificate.id()
-                );
+                if !committee_lookback.t_members().is_empty() {
+                    ensure!(
+                        certificate.committee_id() == committee_lookback.id(),
+                        "Certificate '{}' does not name the mixed committee for round {round}",
+                        certificate.id()
+                    );
+                    ensure!(
+                        signers.iter().all(|signer| committee_lookback.is_legacy_signer(*signer)),
+                        "Certificate '{}' includes an ineligible legacy signer in round {round}",
+                        certificate.id()
+                    );
+                }
                 // Ensure that the signers of the certificate reach the quorum threshold.
                 ensure!(
                     committee_lookback.is_quorum_threshold_reached(&signers),
