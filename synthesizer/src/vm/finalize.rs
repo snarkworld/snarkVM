@@ -2759,7 +2759,10 @@ finalize transfer_public:
     #[cfg(all(feature = "dev-network", not(feature = "rocks")))]
     #[test]
     fn test_mixed_staking_caps_follow_candidate_order() -> Result<()> {
-        use console::account::{MlDsa65SigningKey, TAddress};
+        use console::{
+            account::{MlDsa65SigningKey, TAddress},
+            types::U32,
+        };
         use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
 
         let rng = &mut TestRng::fixed(240);
