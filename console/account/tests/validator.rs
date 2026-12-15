@@ -124,6 +124,12 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
         assert!(endorsement_sig.verify(&author).is_err());
         assert!(peer_sig.verify(&author).is_err());
         assert!(author_sig.verify(&peer).is_err());
+        let mut substituted = author_sig.to_bytes_le()?;
+        // The first public-key byte is the SEC1 point parity or the first ML-DSA matrix seed byte.
+        substituted[1] ^= 1;
+        let substituted = ValidatorSignature::<N>::from_bytes_le(&substituted)?;
+        assert_ne!(substituted.identity()?, identity);
+        assert!(substituted.verify(&author).is_err());
 
         for tampered in [
             BatchAuthor { genesis: other_genesis, committee_id, round, batch_id, batch_preimage },
@@ -137,6 +143,7 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
                 batch_id,
                 batch_preimage: b"changed unsigned body and same batch ID",
             },
+            BatchAuthor { genesis, committee_id, round, batch_id, batch_preimage: b"" },
         ] {
             assert!(author_sig.verify(&tampered).is_err());
         }
