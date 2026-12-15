@@ -2756,6 +2756,168 @@ finalize transfer_public:
         );
     }
 
+    #[cfg(all(feature = "dev-network", not(feature = "rocks")))]
+    #[test]
+    fn test_mixed_staking_caps_follow_candidate_order() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, TAddress};
+        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+
+        let rng = &mut TestRng::fixed(240);
+        let height = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing dev staking height")?;
+        let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing dev transfer height")?;
+        let cap = consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, height).context("Missing committee cap")?;
+        let legacy = ProgramID::credits();
+        let native = CREDITS_T_PROGRAM_ID.parse()?;
+        let metadata = "metadata".parse()?;
+        let committee = "committee".parse()?;
+        let account = "account".parse()?;
+        let legacy_delegators: Plaintext<CurrentNetwork> = LEGACY_DELEGATOR_COUNT_KEY.parse()?;
+        let native_delegators = Plaintext::from(Literal::U8(U8::new(TRANSPARENT_DELEGATOR_COUNT_KEY)));
+        let legacy_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let legacy_address = Address::try_from(&legacy_key)?;
+        let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+        let native_key = MlDsa65SigningKey::from_seed(&[43; 32]);
+        let native_address = TAddress::from_ml_dsa_65_public_key(&native_key.public_key())?;
+        let native_target = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[44; 32]).public_key())?;
+
+        for delegation in [false, true] {
+            let prepare_vm = |rng: &mut TestRng| -> Result<VM<CurrentNetwork, LedgerType>> {
+                let vm = test_helpers::sample_vm_with_genesis_block();
+                vm.initialize_credits_t_mappings(transfers)?;
+                let store = vm.finalize_store();
+                let balance = Value::from(Plaintext::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE))));
+                store.update_key_value(
+                    legacy,
+                    account,
+                    Plaintext::from(Literal::Address(legacy_address)),
+                    balance.clone(),
+                )?;
+                store.update_key_value(native, account, transparent_staker_key(native_address), balance)?;
+                if delegation {
+                    let count = Value::from(Plaintext::from(Literal::U32(U32::new(MAX_DELEGATORS - 1))));
+                    store.update_key_value(legacy, metadata, legacy_delegators.clone(), count)?;
+                } else {
+                    let member =
+                        Value::from("{ is_open: true, commission: 0u8 }".parse::<Plaintext<CurrentNetwork>>()?);
+                    let occupied = store.get_mapping_confirmed(legacy, committee)?.len();
+                    for _ in occupied..usize::from(cap - 1) {
+                        let address = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+                        store.update_key_value(
+                            legacy,
+                            committee,
+                            Plaintext::from(Literal::Address(address)),
+                            member.clone(),
+                        )?;
+                    }
+                    let key = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3ljyzc".parse()?;
+                    let count = Value::from(Plaintext::from(Literal::U32(U32::new(u32::from(cap - 1)))));
+                    store.update_key_value(legacy, metadata, key, count)?;
+                }
+                Ok(vm)
+            };
+            let vm = prepare_vm(rng)?;
+            let (function, inputs, action) = if delegation {
+                let legacy_committee = vm.finalize_store().get_mapping_confirmed(legacy, committee)?;
+                let (validator, _) = legacy_committee.first().context("Missing open genesis validator")?;
+                (
+                    "bond_public",
+                    [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")],
+                    BuiltinAction::BondPublic {
+                        validator: native_target,
+                        withdrawal: native_address,
+                        amount: MIN_DELEGATOR_STAKE,
+                    },
+                )
+            } else {
+                (
+                    "bond_validator",
+                    [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()],
+                    BuiltinAction::BondValidator {
+                        withdrawal: native_target,
+                        amount: MIN_VALIDATOR_STAKE,
+                        commission: 0,
+                    },
+                )
+            };
+            let inputs = inputs.iter().map(|value| value.parse()).collect::<Result<Vec<Value<CurrentNetwork>>>>()?;
+            let legacy_tx = vm.execute(&legacy_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
+            let mut body = BuiltinBody {
+                network: CurrentNetwork::ID,
+                genesis: vm.block_store().get_block_hash(0)?.context("Missing genesis")?,
+                state_root: vm.block_store().current_state_root(),
+                expires_at: height + 1,
+                base_fee: 0,
+                priority_fee: 1,
+                salt: [u8::from(delegation); 32],
+                signer: BuiltinAddress::Transparent(native_address),
+                action,
+            };
+            body.base_fee = body.minimum_base_fee()?;
+            let signed = SignedBuiltin::sign_ml_dsa_65(body, &native_key)?;
+            let native_tx = Transaction::from_builtin(signed.clone())?;
+
+            for (vm, native_first) in [(vm, false), (prepare_vm(rng)?, true)] {
+                vm.check_transaction(&legacy_tx, None, rng)?;
+                vm.check_builtin_at(&native_tx, &signed, height)?;
+                let (first, second) = if native_first { (&native_tx, &legacy_tx) } else { (&legacy_tx, &native_tx) };
+                let state = sample_finalize_state(height);
+                let solutions = Solutions::from(None);
+                let (ratifications, confirmed, aborted, ratified_ops) = vm.atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    solutions.clone(),
+                    vec![first.clone(), second.clone()],
+                    false,
+                )?;
+                assert!(aborted.is_empty());
+                let [accepted, rejected] = confirmed.as_slice() else {
+                    bail!("Expected both candidates to be confirmed")
+                };
+                assert!(accepted.is_accepted());
+                assert_eq!(accepted.id(), first.id());
+                assert!(rejected.is_rejected());
+                assert_eq!(rejected.to_unconfirmed_transaction_id()?, second.id());
+                assert_eq!(rejected.num_finalize(), 1);
+
+                let transactions = confirmed.into_iter().collect();
+                assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
+                let store = vm.finalize_store();
+                let (legacy_count, native_count) = if delegation {
+                    let count = |program, key| -> Result<u32> {
+                        match store.get_value_confirmed(program, metadata, key)? {
+                            Some(Value::Plaintext(Plaintext::Literal(Literal::U32(value), _))) => Ok(*value),
+                            None => Ok(0),
+                            _ => bail!("Invalid delegator count in test state"),
+                        }
+                    };
+                    (count(legacy, &legacy_delegators)?, count(native, &native_delegators)?)
+                } else {
+                    (
+                        u32::try_from(store.get_mapping_confirmed(legacy, committee)?.len())?,
+                        u32::try_from(store.get_mapping_confirmed(native, committee)?.len())?,
+                    )
+                };
+                assert_eq!(native_count, u32::from(native_first));
+                assert_eq!(legacy_count + native_count, if delegation { MAX_DELEGATORS } else { u32::from(cap) });
+                if native_first {
+                    let error = vm
+                        .prepare_for_execution(
+                            state,
+                            store,
+                            legacy_tx.execution().context("Expected legacy execution")?,
+                        )
+                        .expect_err("The accepted native call filled the shared cap");
+                    let expected =
+                        if delegation { "exceeds the delegator limit" } else { "exceeds the committee size" };
+                    assert!(error.to_string().contains(expected), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "slow"]
     fn test_genesis_num_validators_does_not_exceed_maximum_before_v3() {
