@@ -18,10 +18,11 @@
 use console::{
     account::{Address, TAddress},
     network::Network,
-    prelude::{cfg_into_iter, cfg_iter, cfg_reduce},
+    prelude::{FromBytes, ToBytes, cfg_into_iter, cfg_iter, cfg_reduce},
     program::{Identifier, Literal, Plaintext, ProgramID, Value},
     types::{Boolean, U8, U64},
 };
+use snarkvm_ledger_block::BuiltinAddress;
 use snarkvm_ledger_committee::Committee;
 use snarkvm_ledger_store::{FinalizeStorage, FinalizeStore};
 
@@ -323,6 +324,7 @@ pub fn to_next_withdraw_map<N: Network>(
 
 type StakingMapping<N> = Vec<(Plaintext<N>, Value<N>)>;
 
+#[derive(Clone)]
 pub(crate) struct StakingMappings<N: Network> {
     pub committee: StakingMapping<N>,
     pub bonded: StakingMapping<N>,
@@ -337,49 +339,87 @@ impl<N: Network> Default for StakingMappings<N> {
 
 pub(crate) struct TransparentStakes<N: Network> {
     pub members: IndexMap<Address<N>, (u64, bool, u8)>,
+    /// Native bonds keyed by legacy owner addresses or transparent staking aliases.
     stakers: IndexMap<Address<N>, (Address<N>, u64)>,
     pub aliases: IndexMap<Address<N>, TAddress>,
 }
 
 pub(crate) fn transparent_staker_key<N: Network>(address: TAddress) -> Plaintext<N> {
-    let bytes = address.as_bytes().iter().map(|&byte| Plaintext::from(Literal::U8(U8::new(byte)))).collect();
+    staking_address_key(address.as_bytes())
+}
+
+/// Encodes a native staking identity as a tagged 33-byte mapping key.
+pub(crate) fn mixed_staker_key<N: Network>(address: BuiltinAddress<N>) -> Result<Plaintext<N>> {
+    match address {
+        BuiltinAddress::Transparent(address) => Ok(transparent_staker_key(address)),
+        BuiltinAddress::Legacy(address) => {
+            let mut bytes = [0; 33];
+            let mut payload = &mut bytes[1..];
+            address.write_le(&mut payload)?;
+            ensure!(payload.is_empty(), "Invalid legacy staking address length");
+            Ok(staking_address_key(&bytes))
+        }
+    }
+}
+
+fn staking_address_key<N: Network>(bytes: &[u8; 33]) -> Plaintext<N> {
+    let bytes = bytes.iter().map(|&byte| Plaintext::from(Literal::U8(U8::new(byte)))).collect();
     Plaintext::Array(bytes, Default::default())
 }
 
-fn transparent_staker_address<N: Network>(key: &Plaintext<N>) -> Result<TAddress> {
+/// Decodes a canonical native staking identity.
+pub(crate) fn mixed_staker_address<N: Network>(key: &Plaintext<N>) -> Result<BuiltinAddress<N>> {
+    let bytes = staking_address_bytes(key)?;
+    if bytes[0] != 0 {
+        return Ok(BuiltinAddress::Transparent(TAddress::try_from(bytes)?));
+    }
+
+    let payload = &bytes[1..];
+    let address = Address::<N>::read_le(payload)?;
+    ensure!(address.to_bytes_le()?.as_slice() == payload, "Noncanonical legacy staking address");
+    Ok(BuiltinAddress::Legacy(address))
+}
+
+fn staking_address_bytes<N: Network>(key: &Plaintext<N>) -> Result<[u8; 33]> {
     let Plaintext::Array(elements, _) = key else {
-        bail!("Transparent staking address must be a byte array");
+        bail!("Native staking address must be a byte array");
     };
     let elements = <&[Plaintext<N>; 33]>::try_from(elements.as_slice())?;
     let mut bytes = [0; 33];
     for (byte, element) in bytes.iter_mut().zip(elements) {
         let Plaintext::Literal(Literal::U8(value), _) = element else {
-            bail!("Transparent staking address contains a non-byte value");
+            bail!("Native staking address contains a non-byte value");
         };
         *byte = **value;
     }
-    TAddress::try_from(bytes)
+    Ok(bytes)
+}
+
+fn transparent_staker_address<N: Network>(key: &Plaintext<N>) -> Result<TAddress> {
+    TAddress::try_from(staking_address_bytes(key)?)
 }
 
 impl<N: Network> TransparentStakes<N> {
-    pub(crate) fn read<F: FinalizeStorage<N>>(store: &FinalizeStore<N, F>) -> Result<Self> {
+    pub(crate) fn read<F: FinalizeStorage<N>>(store: &FinalizeStore<N, F>, allow_legacy_stakers: bool) -> Result<Self> {
         let program = super::super::builtin::CREDITS_T_PROGRAM_ID.parse()?;
-        Self::from_mappings(StakingMappings {
-            committee: store.get_mapping_speculative(program, "committee".parse()?)?,
-            bonded: store.get_mapping_speculative(program, "bonded".parse()?)?,
-            delegated: store.get_mapping_speculative(program, "delegated".parse()?)?,
-        })
+        Self::from_mappings(
+            StakingMappings {
+                committee: store.get_mapping_speculative(program, "committee".parse()?)?,
+                bonded: store.get_mapping_speculative(program, "bonded".parse()?)?,
+                delegated: store.get_mapping_speculative(program, "delegated".parse()?)?,
+            },
+            allow_legacy_stakers,
+        )
     }
 
-    fn from_mappings(mappings: StakingMappings<N>) -> Result<Self> {
+    fn from_mappings(mappings: StakingMappings<N>, allow_legacy_stakers: bool) -> Result<Self> {
         let validator_identifier = Identifier::from_str("validator")?;
         let microcredits_identifier = Identifier::from_str("microcredits")?;
         let is_open_identifier = Identifier::from_str("is_open")?;
         let commission_identifier = Identifier::from_str("commission")?;
         let mut aliases = IndexMap::new();
         let mut typed_addresses = HashMap::new();
-        let mut decode = |key: &Plaintext<N>| -> Result<Address<N>> {
-            let address = transparent_staker_address(key)?;
+        let mut alias_for = |address: TAddress| -> Result<Address<N>> {
             if let Some(&alias) = typed_addresses.get(&address) {
                 return Ok(alias);
             }
@@ -394,7 +434,7 @@ impl<N: Network> TransparentStakes<N> {
 
         let mut delegated = IndexMap::with_capacity(mappings.delegated.len());
         for (key, value) in mappings.delegated {
-            let validator = decode(&key)?;
+            let validator = alias_for(transparent_staker_address(&key)?)?;
             let Value::Plaintext(Plaintext::Literal(Literal::U64(stake), _)) = value else {
                 bail!("Invalid transparent delegated stake");
             };
@@ -403,13 +443,21 @@ impl<N: Network> TransparentStakes<N> {
 
         let mut stakers = IndexMap::with_capacity(mappings.bonded.len());
         let mut bonded_totals = IndexMap::<Address<N>, u64>::new();
+        let mut legacy_stakers = Vec::new();
         for (key, value) in mappings.bonded {
-            let staker = decode(&key)?;
+            let staker = match mixed_staker_address(&key)? {
+                BuiltinAddress::Transparent(address) => alias_for(address)?,
+                BuiltinAddress::Legacy(address) => {
+                    ensure!(allow_legacy_stakers, "Legacy delegation to a transparent validator is inactive");
+                    legacy_stakers.push(address);
+                    address
+                }
+            };
             let Value::Plaintext(Plaintext::Struct(state, _)) = value else {
                 bail!("Invalid transparent bond state");
             };
-            let validator =
-                decode(state.get(&validator_identifier).ok_or_else(|| anyhow::anyhow!("Missing validator"))?)?;
+            let validator = state.get(&validator_identifier).ok_or_else(|| anyhow::anyhow!("Missing validator"))?;
+            let validator = alias_for(transparent_staker_address(validator)?)?;
             let Some(Plaintext::Literal(Literal::U64(stake), _)) = state.get(&microcredits_identifier) else {
                 bail!("Invalid transparent bonded stake");
             };
@@ -427,7 +475,7 @@ impl<N: Network> TransparentStakes<N> {
 
         let mut members = IndexMap::with_capacity(mappings.committee.len());
         for (key, value) in mappings.committee {
-            let validator = decode(&key)?;
+            let validator = alias_for(transparent_staker_address(&key)?)?;
             let Value::Plaintext(Plaintext::Struct(state, _)) = value else {
                 bail!("Invalid transparent committee state");
             };
@@ -444,9 +492,20 @@ impl<N: Network> TransparentStakes<N> {
                 "Duplicate transparent validator"
             );
         }
+        ensure!(
+            legacy_stakers.iter().all(|address| !aliases.contains_key(address)),
+            "Legacy and transparent staking identities collide"
+        );
         members.sort_by_cached_key(|alias, _| aliases[alias]);
-        stakers.sort_by_cached_key(|alias, _| aliases[alias]);
+        stakers.sort_by_cached_key(|address, _| match aliases.get(address) {
+            Some(transparent) => (Some(*transparent), None),
+            None => (None, Some(address.to_x_coordinate())),
+        });
         Ok(Self { members, stakers, aliases })
+    }
+
+    pub(crate) fn has_reward_state(&self, allow_legacy_stakers: bool) -> bool {
+        !self.members.is_empty() || (allow_legacy_stakers && !self.stakers.is_empty())
     }
 
     pub(crate) fn union_committee(
@@ -467,7 +526,9 @@ impl<N: Network> TransparentStakes<N> {
     ) -> Result<IndexMap<Address<N>, (Address<N>, u64)>> {
         self.ensure_disjoint(legacy.keys().chain(legacy.values().map(|(validator, _)| validator)))?;
         legacy.sort_by_cached_key(|address, _| address.to_x_coordinate());
-        legacy.extend(self.stakers.iter().map(|(alias, staker)| (*alias, *staker)));
+        for (&address, &bond) in &self.stakers {
+            ensure!(legacy.insert(address, bond).is_none(), "Legacy staker '{address}' has bonds in both pools");
+        }
         Ok(legacy)
     }
 
@@ -483,7 +544,7 @@ impl<N: Network> TransparentStakes<N> {
 pub(crate) fn transparent_stake_aliases<N: Network, F: FinalizeStorage<N>>(
     store: &FinalizeStore<N, F>,
 ) -> Result<IndexMap<Address<N>, TAddress>> {
-    Ok(TransparentStakes::read(store)?.aliases)
+    Ok(TransparentStakes::read(store, true)?.aliases)
 }
 
 pub(crate) fn legacy_stake_contains_alias<N: Network, F: FinalizeStorage<N>>(
@@ -493,6 +554,20 @@ pub(crate) fn legacy_stake_contains_alias<N: Network, F: FinalizeStorage<N>>(
     let key = Plaintext::from(Literal::Address(*alias));
     for mapping in ["committee", "bonded", "delegated"] {
         if store.get_value_speculative(ProgramID::credits(), mapping.parse()?, &key)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn mixed_legacy_stake_exists<N: Network, F: FinalizeStorage<N>>(
+    store: &FinalizeStore<N, F>,
+    address: Address<N>,
+) -> Result<bool> {
+    let program = super::super::builtin::CREDITS_T_PROGRAM_ID.parse()?;
+    let key = mixed_staker_key(BuiltinAddress::Legacy(address))?;
+    for mapping in ["bonded", "withdraw", "unbonding"] {
+        if store.get_value_speculative(program, mapping.parse()?, &key)?.is_some() {
             return Ok(true);
         }
     }
@@ -532,7 +607,12 @@ pub(crate) fn split_mixed_staking_mappings<N: Network>(
             (Some(staker), Some(validator)) => {
                 (&mut transparent, transparent_staker_key(*staker), transparent_staker_key(*validator))
             }
-            _ => bail!("Staker and validator occupy different staking pools"),
+            (None, Some(validator)) => (
+                &mut transparent,
+                mixed_staker_key(BuiltinAddress::Legacy(*staker))?,
+                transparent_staker_key(*validator),
+            ),
+            (Some(_), None) => bail!("Transparent staker belongs to a legacy validator"),
         };
         let state = indexmap! {
             validator_identifier => validator_key,
@@ -800,7 +880,7 @@ mod tests {
                 (transparent_staker_key(transparent(6)?), credits(0)),
             ],
         };
-        let transparent = TransparentStakes::from_mappings(raw)?;
+        let transparent = TransparentStakes::from_mappings(raw, false)?;
         let legacy_members = indexmap! {
             legacy_b => (MIN_VALIDATOR_STAKE, true, 0),
             legacy_a => (MIN_VALIDATOR_STAKE, true, 0),
@@ -828,7 +908,7 @@ mod tests {
         let (legacy, transparent_maps) =
             split_mixed_staking_mappings(&next_committee, &rewarded, &next_delegated, &transparent.aliases)?;
         assert_eq!(bonded_map_into_stakers(legacy.bonded)?.len(), 2);
-        let reparsed = TransparentStakes::from_mappings(transparent_maps)?;
+        let reparsed = TransparentStakes::from_mappings(transparent_maps, false)?;
         assert_eq!(reparsed.stakers[&waiting], (future, MIN_DELEGATOR_STAKE));
         assert_eq!(reparsed.stakers[&staker], (validator, delegated + 89_999_100));
         assert_eq!(reparsed.members[&validator], (MIN_VALIDATOR_STAKE + 100_000_000, true, 10));
@@ -836,6 +916,142 @@ mod tests {
 
         assert!(transparent.union_stakers(indexmap! { staker => (legacy_a, MIN_DELEGATOR_STAKE) }).is_err());
         assert!(transparent.union_stakers(indexmap! { legacy_a => (future, MIN_DELEGATOR_STAKE) }).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn test_legacy_delegator_earns_commission_adjusted_transparent_rewards() -> Result<()> {
+        use crate::vm::{staking_rewards, staking_rewards_historical_mapping};
+        use rand::RngExt;
+        use snarkvm_ledger_committee::MIN_VALIDATOR_STAKE;
+
+        type N = console::network::MainnetV0;
+        let rng = &mut TestRng::fixed(1200);
+        let legacy_staker = Address::<N>::new(rng.random());
+        let t_validator = TAddress::try_from([1; 33])?;
+        let t_staker = TAddress::try_from([2; 33])?;
+        let validator = Committee::<N>::t_member_alias(&t_validator)?;
+        let staker = Committee::<N>::t_member_alias(&t_staker)?;
+        let self_stake = MIN_VALIDATOR_STAKE / 2;
+        let delegation = MIN_VALIDATOR_STAKE / 4;
+        let validator_key = transparent_staker_key(t_validator);
+        let legacy_key = mixed_staker_key(BuiltinAddress::Legacy(legacy_staker))?;
+        let bond = |amount| -> Result<Value<N>> {
+            Ok(Value::from(Plaintext::Struct(
+                indexmap! {
+                    "validator".parse()? => validator_key.clone(),
+                    "microcredits".parse()? => Plaintext::from(Literal::U64(U64::new(amount))),
+                },
+                Default::default(),
+            )))
+        };
+        let mut raw = StakingMappings {
+            committee: vec![(validator_key.clone(), "{ is_open: true, commission: 20u8 }".parse()?)],
+            bonded: vec![
+                (validator_key.clone(), bond(self_stake)?),
+                (legacy_key.clone(), bond(delegation)?),
+                (transparent_staker_key(t_staker), bond(delegation)?),
+            ],
+            delegated: vec![(validator_key.clone(), Value::from(Literal::U64(U64::new(MIN_VALIDATOR_STAKE))))],
+        };
+        let transparent = TransparentStakes::from_mappings(raw.clone(), true)?;
+        assert!(TransparentStakes::from_mappings(raw.clone(), false).is_err());
+        raw.bonded.reverse();
+        let reversed = TransparentStakes::from_mappings(raw.clone(), true)?;
+        assert!(transparent.stakers.keys().eq(reversed.stakers.keys()));
+        assert_eq!(transparent.stakers, reversed.stakers);
+
+        let legacy_members: IndexMap<_, _> =
+            (0..3).map(|_| (Address::new(rng.random()), (MIN_VALIDATOR_STAKE, true, 0))).collect();
+        let legacy_stakers: IndexMap<_, _> =
+            legacy_members.keys().map(|address| (*address, (*address, MIN_VALIDATOR_STAKE))).collect();
+        assert!(transparent.union_stakers(indexmap! { legacy_staker => (legacy_staker, delegation) }).is_err());
+        let mut collision = raw.clone();
+        let colliding_key = mixed_staker_key(BuiltinAddress::Legacy(validator))?;
+        for (key, _) in &mut collision.bonded {
+            if *key == legacy_key {
+                *key = colliding_key;
+                break;
+            }
+        }
+        assert!(TransparentStakes::from_mappings(collision, true).is_err());
+
+        let committee = transparent.union_committee(10, legacy_members.clone())?;
+        assert_eq!(committee.total_stake(), 4 * MIN_VALIDATOR_STAKE);
+        let current_stakers = transparent.union_stakers(legacy_stakers.clone())?;
+        assert_eq!(current_stakers.len(), 6);
+        ensure_stakers_matches(&committee, &current_stakers)?;
+
+        let rewarded = staking_rewards(&current_stakers, &committee, 400_000_000);
+        let rewards = staking_rewards_historical_mapping(&current_stakers, &rewarded);
+        assert_eq!(rewards[&legacy_staker], (validator, 20_000_000));
+        assert_eq!(rewards[&staker], (validator, 20_000_000));
+        assert_eq!(rewards[&validator], (validator, 60_000_000));
+        let next_delegated = to_next_delegated(&rewarded);
+        let next_committee = to_next_committee(&committee, 12, &next_delegated)?;
+        let (legacy, native) =
+            split_mixed_staking_mappings(&next_committee, &rewarded, &next_delegated, &transparent.aliases)?;
+        assert_eq!(bonded_map_into_stakers(legacy.bonded)?.len(), 3);
+        assert!(native.bonded.contains(&(legacy_key.clone(), bond(delegation + 20_000_000)?)));
+        assert_eq!(
+            TransparentStakes::from_mappings(native, true)?.members[&validator].0,
+            MIN_VALIDATOR_STAKE + 100_000_000
+        );
+
+        raw.committee.clear();
+        raw.bonded.retain(|(key, _)| key != &transparent_staker_key(t_validator));
+        raw.delegated[0].1 = Value::from(Literal::U64(U64::new(2 * delegation)));
+        let orphaned = TransparentStakes::from_mappings(raw.clone(), true)?;
+        assert!(orphaned.has_reward_state(true));
+        assert!(!orphaned.has_reward_state(false));
+        let committee = orphaned.union_committee(14, legacy_members)?;
+        let current_stakers = orphaned.union_stakers(legacy_stakers)?;
+        ensure_stakers_matches(&committee, &current_stakers)?;
+        let rewarded = staking_rewards(&current_stakers, &committee, 400_000_000);
+        let next_delegated = to_next_delegated(&rewarded);
+        let next_committee = to_next_committee(&committee, 16, &next_delegated)?;
+        let (_, native) = split_mixed_staking_mappings(&next_committee, &rewarded, &next_delegated, &orphaned.aliases)?;
+        assert!(native.committee.is_empty());
+        assert_eq!(native.bonded.len(), raw.bonded.len());
+        assert!(raw.bonded.iter().all(|bond| native.bonded.contains(bond)));
+        assert_eq!(native.delegated, raw.delegated);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mixed_staker_key_is_canonical() -> Result<()> {
+        use rand::RngExt;
+
+        type N = console::network::MainnetV0;
+        let address = Address::<N>::new(TestRng::fixed(33).random());
+        let legacy = BuiltinAddress::Legacy(address);
+        let key = mixed_staker_key(legacy)?;
+        let mut bytes = [0u8; 33];
+        bytes[1..].copy_from_slice(&address.to_bytes_le()?);
+        assert_eq!(staking_address_bytes(&key)?, bytes);
+        assert_eq!(mixed_staker_address(&key)?, legacy);
+
+        for tag in [1, 2] {
+            let transparent = TAddress::try_from([tag; 33])?;
+            assert_eq!(
+                mixed_staker_key::<N>(BuiltinAddress::Transparent(transparent))?,
+                transparent_staker_key(transparent)
+            );
+            assert_eq!(
+                mixed_staker_address(&transparent_staker_key::<N>(transparent))?,
+                BuiltinAddress::Transparent(transparent)
+            );
+        }
+        assert!(mixed_staker_address(&staking_address_key::<N>(&[u8::MAX; 33])).is_err());
+        assert!(mixed_staker_address(&Plaintext::<N>::from(Literal::Address(address))).is_err());
+        bytes[1..].fill(u8::MAX);
+        assert!(mixed_staker_address(&staking_address_key::<N>(&bytes)).is_err());
+        let Plaintext::Array(mut elements, cache) = key else { bail!("Expected array key") };
+        elements[7] = Plaintext::from(Literal::U64(U64::new(0)));
+        assert!(mixed_staker_address(&Plaintext::Array(elements.clone(), cache.clone())).is_err());
+        elements.truncate(32);
+        assert!(mixed_staker_address(&Plaintext::Array(elements, cache)).is_err());
         Ok(())
     }
 

@@ -187,12 +187,20 @@ fn golden_legacy_transfer_in() -> Result<()> {
     assert_eq!(transaction.transitions().next_back(), None);
     assert_eq!(transaction.fee_transition(), None);
     assert_eq!(*transaction.fee_amount()?, 1_396);
-    let included =
-        ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![FinalizeOperation::UpdateKeyValue(
-            CurrentField::one(),
-            CurrentField::one(),
-            CurrentField::one(),
-        )])?;
+    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
+    let included = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![write])?;
+    let receipt_wire = [&[4, 0, 0, 0, 0][..], &wire, &[1, 0], &write.to_bytes_le()?].concat();
+    assert_eq!(included.to_bytes_le()?, receipt_wire);
+    assert_eq!(ConfirmedTransaction::read_le(&receipt_wire[..])?, included);
+    let receipt_json = json!({
+        "status": "accepted",
+        "type": "builtin",
+        "index": 0,
+        "transaction": transaction,
+        "finalize": [write],
+    });
+    assert_eq!(included.to_string(), receipt_json.to_string());
+    assert_eq!(serde_json::from_value::<ConfirmedTransaction<CurrentNetwork>>(receipt_json)?, included);
     let transactions = Transactions::from(&[included]);
     assert!(CurrentNetwork::verify_merkle_path_bhp(
         &transactions.to_path(id)?,
@@ -310,7 +318,7 @@ fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
     assert!(CurrentTransaction::from_bytes_le_unchecked(&bad_signature).is_err());
 
     assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
-    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 8), (195, 2), (228, 1)] {
+    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 11), (195, 2), (228, 1)] {
         let mut bad_wire = wire.clone();
         bad_wire[offset] = byte;
         assert!(CurrentTransaction::from_bytes_le(&bad_wire).is_err(), "Accepted byte {byte} at {offset}");
@@ -489,5 +497,305 @@ fn staking_rejects_duplicate_arguments_and_noncanonical_booleans() -> Result<()>
     let mut invalid = serde_json::to_value(&transaction)?;
     invalid["ignored"] = Value::Null;
     assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_delegation_encoding_and_signer_directions() -> Result<()> {
+    let (mut body, legacy_key) = golden_body()?;
+    let BuiltinAddress::Legacy(legacy) = body.signer else { bail!("Expected a legacy signer") };
+    let mut scalar = [0; 66];
+    scalar[65] = 1;
+    let p521 = P521SigningKey::from_slice(&scalar)?;
+    let p521_address = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521))?;
+    let ml_dsa = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let validator = TAddress::from_ml_dsa_65_public_key(&ml_dsa.public_key())?;
+    let amount = 100_000_000u64;
+    let legacy_bytes = legacy.to_bytes_le()?;
+    let amount_bytes = amount.to_le_bytes();
+
+    for (tag, name, action, arguments, json_arguments) in [
+        (
+            8,
+            "bond_legacy",
+            BuiltinAction::BondLegacy { validator, withdrawal: BuiltinAddress::Legacy(legacy), amount },
+            [validator.as_bytes().as_slice(), &[0], &legacy_bytes, &amount_bytes].concat(),
+            json!({ "validator": validator, "withdrawal": legacy, "amount": amount }),
+        ),
+        (
+            8,
+            "bond_legacy",
+            BuiltinAction::BondLegacy { validator, withdrawal: BuiltinAddress::Transparent(p521_address), amount },
+            [validator.as_bytes().as_slice(), &[1], p521_address.as_bytes(), &amount_bytes].concat(),
+            json!({ "validator": validator, "withdrawal": p521_address, "amount": amount }),
+        ),
+        (
+            9,
+            "unbond_legacy",
+            BuiltinAction::UnbondLegacy { staker: legacy, amount },
+            [legacy_bytes.as_slice(), &amount_bytes].concat(),
+            json!({ "staker": legacy, "amount": amount }),
+        ),
+        (
+            10,
+            "claim_legacy",
+            BuiltinAction::ClaimLegacy { staker: legacy },
+            legacy_bytes.clone(),
+            json!({ "staker": legacy }),
+        ),
+    ] {
+        body.action = action;
+        for (signer, signer_kind, signer_bytes, auth_size) in [
+            (BuiltinAddress::Legacy(legacy), 0, legacy_bytes.as_slice(), 161),
+            (BuiltinAddress::Transparent(p521_address), 1, p521_address.as_bytes(), 200),
+            (BuiltinAddress::Transparent(validator), 1, validator.as_bytes(), 5262),
+        ] {
+            body.signer = signer;
+            let sign = |body| match signer {
+                BuiltinAddress::Legacy(_) => SignedBuiltin::sign_legacy(body, &legacy_key, &mut TestRng::from_seed(1)),
+                BuiltinAddress::Transparent(address) if address.is_p521() => SignedBuiltin::sign_p521(body, &p521),
+                BuiltinAddress::Transparent(_) => SignedBuiltin::sign_ml_dsa_65(body, &ml_dsa),
+            };
+            let body_len = 121 + arguments.len() + signer_bytes.len();
+            let wire_len = 34 + body_len + auth_size;
+            let size = u64::try_from(wire_len)?;
+            body.base_fee = 1_000
+                + if size <= CurrentNetwork::EXECUTION_STORAGE_PENALTY_THRESHOLD {
+                    size
+                } else {
+                    size * size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
+                };
+            let expected_body = [
+                &[1, 1, 0][..],
+                &body.genesis.to_bytes_le()?,
+                &[tag],
+                &arguments,
+                &body.salt,
+                &body.state_root.to_bytes_le()?,
+                &body.expires_at.to_le_bytes(),
+                &body.base_fee.to_le_bytes(),
+                &body.priority_fee.to_le_bytes(),
+                &[signer_kind],
+                signer_bytes,
+            ]
+            .concat();
+            let enabled = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some();
+            if !enabled || (tag == 8 && signer_kind == 1) {
+                assert!(body.function_name().is_err());
+                assert!(body.to_bytes_le().is_err());
+                assert!(sign(body.clone()).is_err());
+                assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&expected_body).is_err());
+                let signer = match signer {
+                    BuiltinAddress::Legacy(address) => address.to_string(),
+                    BuiltinAddress::Transparent(address) => address.to_string(),
+                };
+                let mut json_body = json!({
+                    "function": name,
+                    "network": body.network,
+                    "genesis": body.genesis,
+                    "state_root": body.state_root,
+                    "expires_at": body.expires_at,
+                    "base_fee": body.base_fee,
+                    "priority_fee": body.priority_fee,
+                    "salt": body.salt,
+                    "signer": signer,
+                });
+                let fields = json_arguments.as_object().ok_or_else(|| anyhow!("Expected argument object"))?;
+                for (field, value) in fields {
+                    json_body[field] = value.clone();
+                }
+                let id: <CurrentNetwork as Network>::TransactionID = CurrentField::zero().into();
+                let json = json!({
+                    "type": "builtin",
+                    "id": id,
+                    "builtin": { "body": json_body, "authorization": [] },
+                });
+                let error = serde_json::from_value::<CurrentTransaction>(json)
+                    .expect_err("The parser must reject the action before checking authorization");
+                let expected = if enabled { "requires a legacy bond signer" } else { "disabled on this network" };
+                assert!(error.to_string().contains(expected));
+                continue;
+            }
+
+            assert_eq!(body.function_name()?, name);
+            assert_eq!(body.to_bytes_le()?, expected_body);
+            assert_eq!(body.minimum_base_fee()?, body.base_fee);
+            assert_eq!(BuiltinBody::from_bytes_le(&expected_body)?, body);
+            let mut extra_body_byte = expected_body.clone();
+            extra_body_byte.push(0);
+            assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le_unchecked(&extra_body_byte).is_err());
+            let transaction = CurrentTransaction::from_builtin(sign(body.clone())?)?;
+            let wire = transaction.to_bytes_le()?;
+            assert_eq!(wire.len(), wire_len);
+            assert_eq!(wire[69], tag);
+            assert_eq!(&wire[34..34 + body_len], expected_body);
+            assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
+            assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
+            assert_eq!(bincode::deserialize::<CurrentTransaction>(&bincode::serialize(&transaction)?)?, transaction);
+            assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
+            assert!(CurrentTransaction::from_bytes_le_unchecked(&[wire.as_slice(), &[0]].concat()).is_err());
+
+            let json = serde_json::to_value(&transaction)?;
+            assert_eq!(json["builtin"]["body"]["function"], name);
+            for (field, expected) in json_arguments.as_object().ok_or_else(|| anyhow!("Expected argument object"))? {
+                assert_eq!(&json["builtin"]["body"][field], expected);
+            }
+            assert_eq!(serde_json::from_value::<CurrentTransaction>(json.clone())?, transaction);
+            let mut invalid = json.clone();
+            invalid["builtin"]["body"]["recipient"] = Value::Null;
+            assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+            let mut invalid = json.clone();
+            let address_field = if tag == 8 { "validator" } else { "staker" };
+            let wrong_address = if tag == 8 { legacy.to_string() } else { validator.to_string() };
+            invalid["builtin"]["body"][address_field] = json!(wrong_address);
+            assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+            let mut invalid = json;
+            let uppercase = invalid["builtin"]["body"][address_field]
+                .as_str()
+                .ok_or_else(|| anyhow!("Expected address"))?
+                .to_uppercase();
+            invalid["builtin"]["body"][address_field] = json!(uppercase);
+            assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+
+            let json = transaction.to_string();
+            let duplicate = json.replacen(r#""network":1"#, r#""network":1,"network":1"#, 1);
+            assert_ne!(duplicate, json);
+            assert!(serde_json::from_str::<CurrentTransaction>(&duplicate).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_delegation_destination_is_typed_and_bound_to_the_intent() -> Result<()> {
+    if CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_none() {
+        return Ok(());
+    }
+
+    let (mut body, key) = golden_body()?;
+    let BuiltinAddress::Legacy(signer) = body.signer else { bail!("Expected a legacy signer") };
+    let validator: TAddress = GOLDEN_RECIPIENT.parse()?;
+    let transparent = BuiltinAddress::Transparent(validator);
+    let legacy = BuiltinAddress::Legacy(signer);
+    body.action = BuiltinAction::BondLegacy { validator, withdrawal: legacy, amount: 123 };
+    let sign = |body| SignedBuiltin::sign_legacy(body, &key, &mut TestRng::from_seed(1));
+    let mut signed = sign(body.clone())?;
+    let original = CurrentTransaction::from_builtin(signed.clone())?;
+    let original_body = body.to_bytes_le()?;
+    assert_eq!(original_body[69], 0);
+    let mut invalid_kind = original_body;
+    invalid_kind[69] = 2;
+    assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&invalid_kind).is_err());
+
+    signed.body.action = BuiltinAction::BondLegacy { validator, withdrawal: transparent, amount: 123 };
+    assert_eq!(signed.body.to_bytes_le()?[69], 1);
+    assert_ne!(signed.body.intent_field()?, body.intent_field()?);
+    assert!(signed.verify().is_err());
+    let other = CurrentTransaction::from_builtin(sign(signed.body.clone())?)?;
+    assert_ne!(other.id(), original.id());
+
+    let mut invalid = serde_json::to_value(&original)?;
+    invalid["builtin"]["body"]["withdrawal"] = json!(validator);
+    assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+    let mut invalid = serde_json::to_value(&other)?;
+    invalid["builtin"]["body"]["withdrawal"] = json!(validator.to_string().to_uppercase());
+    assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+
+    let unbond = BuiltinAction::UnbondLegacy { staker: signer, amount: 123 };
+    let claim = BuiltinAction::ClaimLegacy { staker: signer };
+    body.action = unbond;
+    let mut signed = sign(body.clone())?;
+    signed.body.action = claim;
+    assert!(signed.verify().is_err());
+    signed.body.action = BuiltinAction::UnbondLegacy { staker: signer, amount: 124 };
+    assert!(signed.verify().is_err());
+    let other_staker = Address::try_from(&PrivateKey::try_from(CurrentField::from_u64(4))?)?;
+    signed.body.action = BuiltinAction::UnbondLegacy { staker: other_staker, amount: 123 };
+    assert!(signed.verify().is_err());
+    body.action = claim;
+    let mut signed = sign(body)?;
+    signed.body.action = BuiltinAction::ClaimLegacy { staker: other_staker };
+    assert!(signed.verify().is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_delegation_receipts_enforce_action_limits() -> Result<()> {
+    if CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_none() {
+        return Ok(());
+    }
+
+    let (mut body, key) = golden_body()?;
+    let BuiltinAddress::Legacy(staker) = body.signer else { bail!("Expected a legacy signer") };
+    let validator = GOLDEN_RECIPIENT.parse()?;
+    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
+    for (action, minimum, maximum) in [
+        (BuiltinAction::BondLegacy { validator, withdrawal: body.signer, amount: 1 }, 4, 6),
+        (BuiltinAction::UnbondLegacy { staker, amount: 1 }, 4, 10),
+        (BuiltinAction::ClaimLegacy { staker }, 3, 4),
+    ] {
+        body.action = action;
+        let signed = SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1))?;
+        let tx = CurrentTransaction::from_builtin(signed)?;
+        let tx_bytes = tx.to_bytes_le()?;
+        for count in [minimum, maximum] {
+            let receipt = ConfirmedTransaction::accepted_builtin(7, tx.clone(), vec![write; count])?;
+            let bytes = receipt.to_bytes_le()?;
+            let count_bytes = u16::try_from(count)?.to_le_bytes();
+            assert_eq!(&bytes[..5], &[4, 7, 0, 0, 0]);
+            assert_eq!(&bytes[5..5 + tx_bytes.len()], tx_bytes);
+            assert_eq!(&bytes[5 + tx_bytes.len()..7 + tx_bytes.len()], &count_bytes);
+            assert_eq!(ConfirmedTransaction::read_le(bytes.as_slice())?, receipt);
+            assert_eq!(ConfirmedTransaction::read_le_unchecked(bytes.as_slice())?, receipt);
+            assert_eq!(
+                bincode::deserialize::<ConfirmedTransaction<CurrentNetwork>>(&bincode::serialize(&receipt)?)?,
+                receipt
+            );
+            let extra_byte = [bytes.as_slice(), &[0]].concat();
+            assert!(ConfirmedTransaction::<CurrentNetwork>::from_bytes_le(&extra_byte).is_err());
+            assert!(ConfirmedTransaction::<CurrentNetwork>::from_bytes_le_unchecked(&extra_byte).is_err());
+            assert!(
+                bincode::deserialize::<ConfirmedTransaction<CurrentNetwork>>(&bincode::serialize(&extra_byte)?)
+                    .is_err()
+            );
+            let mut stream = extra_byte.as_slice();
+            assert_eq!(ConfirmedTransaction::read_le(&mut stream)?, receipt);
+            assert_eq!(stream, &[0]);
+            let json = receipt.to_string();
+            assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&json)?, receipt);
+            let duplicate = json.replacen(r#""network":1"#, r#""network":1,"network":1"#, 1);
+            assert_ne!(duplicate, json);
+            assert!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&duplicate).is_err());
+            let mut invalid = serde_json::to_value(&receipt)?;
+            invalid["rejected"] = Value::Null;
+            assert!(serde_json::from_value::<ConfirmedTransaction<CurrentNetwork>>(invalid).is_err());
+        }
+        for count in [minimum - 1, maximum + 1] {
+            assert!(ConfirmedTransaction::accepted_builtin(7, tx.clone(), vec![write; count]).is_err());
+            let invalid = ConfirmedTransaction::AcceptedBuiltin(7, tx.clone(), vec![write; count]);
+            let bytes = invalid.to_bytes_le()?;
+            assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(bytes.as_slice()).is_err());
+            assert!(ConfirmedTransaction::<CurrentNetwork>::read_le_unchecked(bytes.as_slice()).is_err());
+            if count > maximum {
+                let error = ConfirmedTransaction::<CurrentNetwork>::read_le(&bytes[..7 + tx_bytes.len()])
+                    .expect_err("The count must be rejected before reading any finalize operations");
+                assert!(error.to_string().contains("Too many confirmed transaction finalize operations"));
+            }
+            assert!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&invalid.to_string()).is_err());
+        }
+        let rejected = ConfirmedTransaction::rejected_builtin(7, tx.clone(), vec![write])?;
+        let bytes = rejected.to_bytes_le()?;
+        assert_eq!(bytes[0], 5);
+        assert_eq!(ConfirmedTransaction::read_le(bytes.as_slice())?, rejected);
+        assert_eq!(ConfirmedTransaction::read_le_unchecked(bytes.as_slice())?, rejected);
+        assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&rejected.to_string())?, rejected);
+        for count in [0, 2] {
+            assert!(ConfirmedTransaction::rejected_builtin(7, tx.clone(), vec![write; count]).is_err());
+            let invalid = ConfirmedTransaction::RejectedBuiltin(7, tx.clone(), vec![write; count]);
+            let bytes = invalid.to_bytes_le()?;
+            assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(bytes.as_slice()).is_err());
+            assert!(ConfirmedTransaction::<CurrentNetwork>::read_le_unchecked(bytes.as_slice()).is_err());
+        }
+    }
     Ok(())
 }

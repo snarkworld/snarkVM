@@ -182,13 +182,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         body.total_fee()
     }
 
-    fn builtin_account(address: &BuiltinAddress<N>) -> Result<(ProgramID<N>, Plaintext<N>)> {
-        match address {
-            BuiltinAddress::Legacy(address) => Ok((ProgramID::credits(), Plaintext::from(Literal::Address(*address)))),
-            BuiltinAddress::Transparent(address) => Ok((ProgramID::from_str(CREDITS_T_PROGRAM_ID)?, t_key(address))),
-        }
-    }
-
     fn builtin_balance(&self, program: ProgramID<N>, account: Identifier<N>, key: &Plaintext<N>) -> Result<u64> {
         match self.finalize_store().get_value_speculative(program, account, key)? {
             None => Ok(0),
@@ -204,6 +197,19 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         match signed.body.action {
             BuiltinAction::Transfer { .. } => (),
+            BuiltinAction::BondLegacy { .. }
+            | BuiltinAction::UnbondLegacy { .. }
+            | BuiltinAction::ClaimLegacy { .. } => {
+                ensure!(
+                    legacy_delegation_active::<N>(height),
+                    "Legacy delegation to transparent validators is inactive at height {height}"
+                );
+                ensure!(
+                    !matches!(signed.body.action, BuiltinAction::BondLegacy { .. })
+                        || matches!(signed.body.signer, BuiltinAddress::Legacy(_)),
+                    "Legacy delegation requires a legacy fee payer"
+                );
+            }
             _ => {
                 ensure!(
                     N::CREDITS_T_STAKING_HEIGHT.is_some_and(|activation| height >= activation),
@@ -231,7 +237,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         let body = &signed.body;
         let account = Identifier::from_str("account")?;
-        let (payer_program, payer_key) = Self::builtin_account(&body.signer)?;
+        let (payer_program, payer_key) = builtin_account(&body.signer)?;
         let payer_balance = self.builtin_balance(payer_program, account, &payer_key)?;
         let Some(balance_after_fee) = payer_balance.checked_sub(Self::builtin_fee(signed)?) else {
             return Ok(BuiltinOutcome::UnpayableFee);
@@ -256,10 +262,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 *amount,
             ),
             action => StakingFinalize::new(store, height).and_then(|mut staking| {
-                let BuiltinAddress::Transparent(signer) = body.signer else {
-                    bail!("Native staking requires a transparent signer");
-                };
-                Ok(staking.apply(signer, action, balance_after_fee)?.then_some(staking.operations))
+                Ok(staking.apply(body.signer, action, balance_after_fee)?.then_some(staking.operations))
             }),
         };
         match action {
@@ -292,7 +295,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let Some(debit) = balance_after_fee.checked_sub(amount) else {
             return Ok(None);
         };
-        let (recipient_program, recipient_key) = Self::builtin_account(recipient)?;
+        let (recipient_program, recipient_key) = builtin_account(recipient)?;
         if payer_program == recipient_program && payer_key == recipient_key {
             return Ok(Some(Vec::new()));
         }
@@ -305,6 +308,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             store.update_key_value(payer_program, account, payer_key, Value::from(amount_value(debit)))?,
             store.update_key_value(recipient_program, account, recipient_key, Value::from(amount_value(credit)))?,
         ]))
+    }
+}
+
+fn legacy_delegation_active<N: Network>(height: u32) -> bool {
+    N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|activation| height >= activation)
+}
+
+fn builtin_account<N: Network>(address: &BuiltinAddress<N>) -> Result<(ProgramID<N>, Plaintext<N>)> {
+    match address {
+        BuiltinAddress::Legacy(address) => Ok((ProgramID::credits(), Plaintext::from(Literal::Address(*address)))),
+        BuiltinAddress::Transparent(address) => Ok((ProgramID::from_str(CREDITS_T_PROGRAM_ID)?, t_key(address))),
     }
 }
 
@@ -380,18 +394,28 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         Ok(Self { store, program: CREDITS_T_PROGRAM_ID.parse()?, height, operations: Vec::new() })
     }
 
-    fn apply(&mut self, signer: TAddress, action: &BuiltinAction<N>, balance_after_fee: u64) -> Result<bool> {
-        match *action {
-            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
+    fn apply(&mut self, signer: BuiltinAddress<N>, action: &BuiltinAction<N>, balance_after_fee: u64) -> Result<bool> {
+        use BuiltinAction::*;
+        use BuiltinAddress::{Legacy, Transparent};
+
+        match (*action, signer) {
+            (BondValidator { withdrawal, amount, commission }, Transparent(signer)) => {
                 self.bond_validator(signer, withdrawal, amount, commission, balance_after_fee)
             }
-            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+            (BondPublic { validator, withdrawal, amount }, Transparent(signer)) => {
                 self.bond_public(signer, validator, withdrawal, amount, balance_after_fee)
             }
-            BuiltinAction::UnbondPublic { staker, amount } => self.unbond_public(signer, staker, amount),
-            BuiltinAction::ClaimUnbondPublic { staker } => self.claim_unbond_public(staker),
-            BuiltinAction::SetValidatorState { is_open } => self.set_validator_state(signer, is_open),
-            BuiltinAction::Transfer { .. } => bail!("A transfer cannot execute as a staking action"),
+            (UnbondPublic { staker, amount }, Transparent(_)) => {
+                self.unbond_public(signer, Transparent(staker), amount)
+            }
+            (ClaimUnbondPublic { staker }, Transparent(_)) => self.claim_unbond_public(Transparent(staker)),
+            (SetValidatorState { is_open }, Transparent(signer)) => self.set_validator_state(signer, is_open),
+            (BondLegacy { validator, withdrawal, amount }, Legacy(staker)) => {
+                self.bond_legacy(staker, validator, withdrawal, amount, balance_after_fee)
+            }
+            (UnbondLegacy { staker, amount }, _) => self.unbond_public(signer, Legacy(staker), amount),
+            (ClaimLegacy { staker }, _) => self.claim_unbond_public(Legacy(staker)),
+            _ => bail!("Invalid signer or action for native staking"),
         }
     }
 
@@ -479,12 +503,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
             if self.validator(&validator_key)?.is_some_and(|state| !state.is_open) {
                 return Ok(false);
             }
-            let legacy_count = self.count(ProgramID::credits(), &LEGACY_DELEGATOR_COUNT_KEY.parse()?)?;
-            let count = self.count(self.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?;
-            let next_count = stake_value!(count.checked_add(1));
-            if legacy_count.saturating_add(next_count) > MAX_DELEGATORS {
-                return Ok(false);
-            }
+            let next_count = stake_value!(self.next_delegator_count()?);
             self.write_count(TRANSPARENT_DELEGATOR_COUNT_KEY, next_count)?;
         }
 
@@ -507,18 +526,72 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         Ok(true)
     }
 
-    fn unbond_public(&mut self, caller: TAddress, staker: TAddress, requested: u64) -> Result<bool> {
+    fn bond_legacy(
+        &mut self,
+        staker: Address<N>,
+        validator: TAddress,
+        withdrawal: BuiltinAddress<N>,
+        amount: u64,
+        balance_after_fee: u64,
+    ) -> Result<bool> {
+        if amount < MIN_BOND_CALL {
+            return Ok(false);
+        }
+        let validator_key = t_key(&validator);
+        let validator_state = stake_value!(self.validator(&validator_key)?);
+        if self.unbond(&validator_key)?.is_some() {
+            return Ok(false);
+        }
+        let owner = BuiltinAddress::Legacy(staker);
+        let (program, account) = builtin_account(&owner)?;
+        for mapping in ["bonded", "unbonding", "withdraw"] {
+            if self.store.contains_key_speculative(program, mapping.parse()?, &account)? {
+                return Ok(false);
+            }
+        }
+        let staker_key = mixed_staker_key(owner)?;
+        if self.withdrawal_for_staker(&staker_key, owner)?.is_some_and(|existing| existing != withdrawal) {
+            return Ok(false);
+        }
+        let old_bond = self.bond(&staker_key)?;
+        let bond = old_bond.unwrap_or(NativeBond { validator, amount: 0 });
+        if bond.validator != validator {
+            return Ok(false);
+        }
+        let bonded = stake_value!(bond.amount.checked_add(amount));
+        if bonded < MIN_DELEGATOR_STAKE {
+            return Ok(false);
+        }
+        let balance = stake_value!(balance_after_fee.checked_sub(amount));
+        let delegated = stake_value!(self.amount("delegated", &validator_key)?);
+        let delegated = stake_value!(delegated.checked_add(amount));
+
+        if old_bond.is_none() {
+            if !validator_state.is_open || transparent_stake_aliases(self.store)?.contains_key(&staker) {
+                return Ok(false);
+            }
+            let next_count = stake_value!(self.next_delegator_count()?);
+            self.write("withdraw", &staker_key, mixed_staker_key(withdrawal)?)?;
+            self.write_count(TRANSPARENT_DELEGATOR_COUNT_KEY, next_count)?;
+        }
+        self.write_bond(&staker_key, NativeBond { validator, amount: bonded })?;
+        self.write_at(program, "account", &account, amount_value(balance))?;
+        self.write("delegated", &validator_key, amount_value(delegated))?;
+        Ok(true)
+    }
+
+    fn unbond_public(&mut self, caller: BuiltinAddress<N>, staker: BuiltinAddress<N>, requested: u64) -> Result<bool> {
         let maturity = stake_value!(self.height.checked_add(UNBONDING_DELAY));
-        let staker_key = t_key(&staker);
+        let staker_key = mixed_staker_key(staker)?;
         let bond = stake_value!(self.bond(&staker_key)?);
-        let withdrawal = stake_value!(self.withdrawal(&staker_key)?);
+        let withdrawal = stake_value!(self.withdrawal_for_staker(&staker_key, staker)?);
         let validator_key = t_key(&bond.validator);
-        let forced = self.withdrawal(&validator_key)? == Some(caller);
+        let forced = self.withdrawal(&validator_key)?.map(BuiltinAddress::Transparent) == Some(caller);
         if !forced && caller != withdrawal {
             return Ok(false);
         }
 
-        if staker != bond.validator {
+        if staker != BuiltinAddress::Transparent(bond.validator) {
             let remaining = stake_value!(bond.amount.checked_sub(requested));
             let remove_bond = forced || remaining < MIN_DELEGATOR_STAKE;
             let amount = if remove_bond { bond.amount } else { requested };
@@ -579,17 +652,17 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         Ok(true)
     }
 
-    fn claim_unbond_public(&mut self, staker: TAddress) -> Result<bool> {
-        let staker_key = t_key(&staker);
+    fn claim_unbond_public(&mut self, staker: BuiltinAddress<N>) -> Result<bool> {
+        let staker_key = mixed_staker_key(staker)?;
         let unbond = stake_value!(self.unbond(&staker_key)?);
         if self.height < unbond.maturity {
             return Ok(false);
         }
-        let withdrawal = stake_value!(self.withdrawal(&staker_key)?);
-        let withdrawal_key = t_key(&withdrawal);
-        let balance = self.amount("account", &withdrawal_key)?.unwrap_or_default();
+        let withdrawal = stake_value!(self.withdrawal_for_staker(&staker_key, staker)?);
+        let (program, withdrawal_key) = builtin_account(&withdrawal)?;
+        let balance = self.amount_at(program, "account", &withdrawal_key)?.unwrap_or_default();
         let balance = stake_value!(balance.checked_add(unbond.amount));
-        self.write("account", &withdrawal_key, amount_value(balance))?;
+        self.write_at(program, "account", &withdrawal_key, amount_value(balance))?;
         self.remove("unbonding", &staker_key)?;
         if self.bond(&staker_key)?.is_none() {
             self.remove("withdraw", &staker_key)?;
@@ -610,6 +683,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
             let alias = Committee::<N>::t_member_alias(address)?;
             if aliases.insert(alias, *address).is_some_and(|existing| existing != *address)
                 || legacy_stake_contains_alias(self.store, &alias)?
+                || (legacy_delegation_active::<N>(self.height) && mixed_legacy_stake_exists(self.store, alias)?)
             {
                 return Ok(false);
             }
@@ -626,10 +700,14 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
     }
 
     fn amount(&self, mapping: &str, key: &Plaintext<N>) -> Result<Option<u64>> {
-        match self.plaintext(self.program, mapping, key)? {
+        self.amount_at(self.program, mapping, key)
+    }
+
+    fn amount_at(&self, program: ProgramID<N>, mapping: &str, key: &Plaintext<N>) -> Result<Option<u64>> {
+        match self.plaintext(program, mapping, key)? {
             None => Ok(None),
             Some(Plaintext::Literal(Literal::U64(amount), _)) => Ok(Some(*amount)),
-            Some(_) => bail!("Invalid staking amount in '{}/{mapping}'", self.program),
+            Some(_) => bail!("Invalid staking amount in '{program}/{mapping}'"),
         }
     }
 
@@ -641,8 +719,27 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
         }
     }
 
+    fn next_delegator_count(&self) -> Result<Option<u32>> {
+        let legacy_count = self.count(ProgramID::credits(), &LEGACY_DELEGATOR_COUNT_KEY.parse()?)?;
+        let count = self.count(self.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?;
+        Ok(count.checked_add(1).filter(|count| legacy_count.saturating_add(*count) <= MAX_DELEGATORS))
+    }
+
     fn withdrawal(&self, key: &Plaintext<N>) -> Result<Option<TAddress>> {
         self.plaintext(self.program, "withdraw", key)?.map(read_address).transpose()
+    }
+
+    fn withdrawal_for_staker(
+        &self,
+        key: &Plaintext<N>,
+        staker: BuiltinAddress<N>,
+    ) -> Result<Option<BuiltinAddress<N>>> {
+        match staker {
+            BuiltinAddress::Legacy(_) => {
+                self.plaintext(self.program, "withdraw", key)?.as_ref().map(mixed_staker_address).transpose()
+            }
+            BuiltinAddress::Transparent(_) => Ok(self.withdrawal(key)?.map(BuiltinAddress::Transparent)),
+        }
     }
 
     fn pair(
@@ -699,7 +796,17 @@ impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
     }
 
     fn write(&mut self, mapping: &str, key: &Plaintext<N>, value: Plaintext<N>) -> Result<()> {
-        let operation = self.store.update_key_value(self.program, mapping.parse()?, key.clone(), Value::from(value))?;
+        self.write_at(self.program, mapping, key, value)
+    }
+
+    fn write_at(
+        &mut self,
+        program: ProgramID<N>,
+        mapping: &str,
+        key: &Plaintext<N>,
+        value: Plaintext<N>,
+    ) -> Result<()> {
+        let operation = self.store.update_key_value(program, mapping.parse()?, key.clone(), Value::from(value))?;
         self.operations.push(operation);
         Ok(())
     }
@@ -762,6 +869,7 @@ mod tests {
     enum TestSigner {
         MlDsa(Box<MlDsa65SigningKey>),
         P521(Box<P521SigningKey>),
+        Legacy(PrivateKey<CurrentNetwork>),
     }
 
     impl TestSigner {
@@ -775,10 +883,29 @@ mod tests {
             Ok(Self::P521(Box::new(P521SigningKey::from_slice(&key)?)))
         }
 
+        fn legacy(seed: u64) -> Result<Self> {
+            Ok(Self::Legacy(PrivateKey::new(&mut TestRng::fixed(seed))?))
+        }
+
         fn address(&self) -> Result<TAddress> {
             match self {
                 Self::MlDsa(key) => TAddress::from_ml_dsa_65_public_key(&key.public_key()),
                 Self::P521(key) => TAddress::from_p521_public_key(&p521_builtin_public_key(key)),
+                Self::Legacy(_) => bail!("Expected a transparent test signer"),
+            }
+        }
+
+        fn legacy_address(&self) -> Result<Address<CurrentNetwork>> {
+            match self {
+                Self::Legacy(key) => Address::try_from(key),
+                _ => bail!("Expected a legacy test signer"),
+            }
+        }
+
+        fn builtin_address(&self) -> Result<BuiltinAddress<CurrentNetwork>> {
+            match self {
+                Self::Legacy(_) => Ok(BuiltinAddress::Legacy(self.legacy_address()?)),
+                _ => Ok(BuiltinAddress::Transparent(self.address()?)),
             }
         }
 
@@ -791,13 +918,14 @@ mod tests {
                 base_fee: 0,
                 priority_fee: 7,
                 salt: [0; 32],
-                signer: BuiltinAddress::Transparent(self.address()?),
+                signer: self.builtin_address()?,
                 action,
             };
             body.base_fee = body.minimum_base_fee()?;
             match self {
                 Self::MlDsa(key) => SignedBuiltin::sign_ml_dsa_65(body, key),
                 Self::P521(key) => SignedBuiltin::sign_p521(body, key),
+                Self::Legacy(key) => SignedBuiltin::sign_legacy(body, key, &mut TestRng::fixed(height.into())),
             }
         }
     }
@@ -811,13 +939,18 @@ mod tests {
     }
 
     fn fund(vm: &TestVm, signer: &TestSigner) -> Result<()> {
-        vm.finalize_store().update_key_value(
-            CREDITS_T_PROGRAM_ID.parse()?,
-            "account".parse()?,
-            t_key(&signer.address()?),
-            Value::from(amount_value(2 * MIN_VALIDATOR_STAKE)),
-        )?;
+        set_balance(vm, signer.builtin_address()?, 2 * MIN_VALIDATOR_STAKE)
+    }
+
+    fn set_balance(vm: &TestVm, address: BuiltinAddress<CurrentNetwork>, amount: u64) -> Result<()> {
+        let (program, key) = builtin_account(&address)?;
+        vm.finalize_store().update_key_value(program, "account".parse()?, key, Value::from(amount_value(amount)))?;
         Ok(())
+    }
+
+    fn balance(vm: &TestVm, address: BuiltinAddress<CurrentNetwork>) -> Result<u64> {
+        let (program, key) = builtin_account(&address)?;
+        vm.builtin_balance(program, "account".parse()?, &key)
     }
 
     fn execute(
@@ -828,7 +961,21 @@ mod tests {
     ) -> Result<(u64, BuiltinOutcome<CurrentNetwork>)> {
         let signed = signer.sign(height, action)?;
         signed.verify()?;
-        let outcome = atomic_batch_scope!(vm.finalize_store(), { vm.finalize_builtin(&signed, height) })?;
+        let outcome = atomic_batch_scope!(vm.finalize_store(), {
+            let outcome = vm.finalize_builtin(&signed, height)?;
+            match &outcome {
+                BuiltinOutcome::UnpayableFee => (),
+                BuiltinOutcome::Accepted(operations) => {
+                    let transaction = Transaction::from_builtin(signed.clone())?;
+                    ConfirmedTransaction::accepted_builtin(0, transaction, operations.clone())?;
+                }
+                BuiltinOutcome::Rejected(operation) => {
+                    let transaction = Transaction::from_builtin(signed.clone())?;
+                    ConfirmedTransaction::rejected_builtin(0, transaction, vec![*operation])?;
+                }
+            }
+            Ok(outcome)
+        })?;
         Ok((signed.body.total_fee()?, outcome))
     }
 
@@ -845,12 +992,316 @@ mod tests {
     }
 
     fn decline(vm: &TestVm, height: u32, signer: &TestSigner, action: BuiltinAction<CurrentNetwork>) -> Result<()> {
-        let key = t_key(&signer.address()?);
-        let state = TestStake::new(vm.finalize_store(), height)?;
-        let old = state.amount("account", &key)?.context("Missing payer balance")?;
+        let payer = signer.builtin_address()?;
+        let old = balance(vm, payer)?;
         let (fee, outcome) = execute(vm, height, signer, action)?;
         assert!(matches!(outcome, BuiltinOutcome::Rejected(FinalizeOperation::UpdateKeyValue(..))));
-        assert_eq!(state.amount("account", &key)?, Some(old - fee));
+        assert_eq!(balance(vm, payer)?, old - fee);
+        Ok(())
+    }
+
+    fn legacy_delegation_vm() -> Result<(TestVm, u32, TestSigner, TestSigner)> {
+        let (vm, _) = staking_vm()?;
+        let height = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.context("Missing legacy delegation height")?;
+        let validator = TestSigner::p521(41)?;
+        let validator_withdrawal = TestSigner::ml_dsa(41);
+        for signer in [&validator, &validator_withdrawal] {
+            fund(&vm, signer)?;
+        }
+        Ok((vm, height, validator, validator_withdrawal))
+    }
+
+    fn register(vm: &TestVm, height: u32, validator: &TestSigner, withdrawal: &TestSigner, amount: u64) -> Result<()> {
+        accept(vm, height, validator, BuiltinAction::BondValidator {
+            amount,
+            withdrawal: withdrawal.address()?,
+            commission: 12,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_activation_and_registration() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        let staker = TestSigner::legacy(401)?;
+        fund(&vm, &staker)?;
+        let owner = staker.builtin_address()?;
+        let staker_key = mixed_staker_key(owner)?;
+        let validator_address = validator.address()?;
+        let validator_key = t_key(&validator_address);
+        let state = TestStake::new(vm.finalize_store(), height)?;
+        let deposit =
+            BuiltinAction::BondLegacy { validator: validator_address, withdrawal: owner, amount: MIN_DELEGATOR_STAKE };
+
+        assert_eq!(height, 1200);
+        let opening_balance = balance(&vm, owner)?;
+        assert!(execute(&vm, height - 1, &staker, deposit).is_err());
+        assert_eq!(balance(&vm, owner)?, opening_balance);
+        decline(&vm, height, &staker, deposit)?;
+        assert!(state.withdrawal_for_staker(&staker_key, owner)?.is_none());
+        assert!(state.amount("delegated", &validator_key)?.is_none());
+
+        register(&vm, height, &validator, &validator_withdrawal, MIN_VALIDATOR_STAKE)?;
+        let opening_balance = balance(&vm, owner)?;
+        let (fee, outcome) = execute(&vm, height, &staker, deposit)?;
+        assert!(matches!(outcome, BuiltinOutcome::Accepted(operations) if operations.len() == 6));
+        assert_eq!(balance(&vm, owner)?, opening_balance - fee - MIN_DELEGATOR_STAKE);
+        assert!(state.amount("account", &staker_key)?.is_none());
+        assert_eq!(state.bond(&staker_key)?.context("Missing legacy bond")?.validator, validator_address);
+        assert_eq!(state.bond(&staker_key)?.context("Missing legacy bond")?.amount, MIN_DELEGATOR_STAKE);
+        assert_eq!(state.amount("delegated", &validator_key)?, Some(MIN_VALIDATOR_STAKE + MIN_DELEGATOR_STAKE));
+        assert_eq!(state.count(state.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?, 1);
+        assert_eq!(state.withdrawal_for_staker(&staker_key, owner)?, Some(owner));
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_ordinary_exits_and_legacy_payout() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        register(&vm, height, &validator, &validator_withdrawal, MIN_VALIDATOR_STAKE)?;
+        let staker = TestSigner::legacy(402)?;
+        let recipient = TestSigner::legacy(403)?;
+        let claimer = TestSigner::p521(42)?;
+        for signer in [&staker, &recipient, &claimer] {
+            fund(&vm, signer)?;
+        }
+        let owner = staker.builtin_address()?;
+        let destination = recipient.builtin_address()?;
+        let staker_key = mixed_staker_key(owner)?;
+        let staker_address = staker.legacy_address()?;
+        let state = TestStake::new(vm.finalize_store(), height)?;
+        let deposit = BuiltinAction::BondLegacy {
+            validator: validator.address()?,
+            withdrawal: destination,
+            amount: 2 * MIN_DELEGATOR_STAKE,
+        };
+        accept(&vm, height, &staker, deposit)?;
+
+        let partial = BuiltinAction::UnbondLegacy { staker: staker_address, amount: MIN_DELEGATOR_STAKE };
+        decline(&vm, height, &staker, partial)?;
+        decline(&vm, height, &recipient, BuiltinAction::UnbondLegacy { staker: staker_address, amount: u64::MAX })?;
+        assert!(state.unbond(&staker_key)?.is_none());
+        accept(&vm, height, &recipient, partial)?;
+        assert_eq!(state.bond(&staker_key)?.context("Missing residual bond")?.amount, MIN_DELEGATOR_STAKE);
+        let claim = BuiltinAction::ClaimLegacy { staker: staker_address };
+        let payout_height = height + UNBONDING_DELAY;
+        decline(&vm, payout_height - 1, &claimer, claim)?;
+        let opening = balance(&vm, destination)?;
+        let staker_balance = balance(&vm, owner)?;
+        accept(&vm, payout_height, &claimer, claim)?;
+        assert_eq!(balance(&vm, destination)?, opening + MIN_DELEGATOR_STAKE);
+        assert_eq!(balance(&vm, owner)?, staker_balance);
+        assert_eq!(state.withdrawal_for_staker(&staker_key, owner)?, Some(destination));
+        decline(&vm, payout_height, &claimer, claim)?;
+        assert_eq!(balance(&vm, destination)?, opening + MIN_DELEGATOR_STAKE);
+
+        accept(&vm, payout_height, &recipient, BuiltinAction::UnbondLegacy { staker: staker_address, amount: 1 })?;
+        assert!(state.bond(&staker_key)?.is_none());
+        assert_eq!(state.unbond(&staker_key)?.context("Missing final unbond")?.amount, MIN_DELEGATOR_STAKE);
+        assert_eq!(state.count(state.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?, 0);
+        decline(&vm, payout_height, &staker, BuiltinAction::BondLegacy {
+            validator: validator.address()?,
+            withdrawal: claimer.builtin_address()?,
+            amount: MIN_DELEGATOR_STAKE,
+        })?;
+        let opening = balance(&vm, destination)?;
+        accept(&vm, payout_height + UNBONDING_DELAY, &claimer, claim)?;
+        assert_eq!(balance(&vm, destination)?, opening + MIN_DELEGATOR_STAKE);
+        assert!(state.withdrawal_for_staker(&staker_key, owner)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_forced_exit_and_transparent_payout() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        let staker = TestSigner::legacy(404)?;
+        let transparent_staker = TestSigner::p521(43)?;
+        let recipient = TestSigner::ml_dsa(42).builtin_address()?;
+        let validator_address = validator.address()?;
+        for signer in [&staker, &transparent_staker] {
+            fund(&vm, signer)?;
+        }
+        accept(&vm, height, &transparent_staker, BuiltinAction::BondPublic {
+            validator: validator_address,
+            withdrawal: transparent_staker.address()?,
+            amount: 2 * MIN_DELEGATOR_STAKE,
+        })?;
+        let self_bond = MIN_VALIDATOR_STAKE - 2 * MIN_DELEGATOR_STAKE;
+        register(&vm, height, &validator, &validator_withdrawal, self_bond)?;
+        accept(&vm, height, &staker, BuiltinAction::BondLegacy {
+            validator: validator_address,
+            withdrawal: recipient,
+            amount: MIN_DELEGATOR_STAKE,
+        })?;
+        accept(&vm, height, &validator_withdrawal, BuiltinAction::UnbondPublic {
+            staker: validator_address,
+            amount: MIN_BOND_CALL,
+        })?;
+
+        let mut state = TestStake::new(vm.finalize_store(), height)?;
+        let owner = staker.builtin_address()?;
+        let staker_key = mixed_staker_key(owner)?;
+        let validator_key = t_key(&validator_address);
+        assert!(state.validator(&validator_key)?.is_some());
+        let exit = BuiltinAction::UnbondLegacy { staker: staker.legacy_address()?, amount: 0 };
+        decline(&vm, height, &validator, exit)?;
+        let validator_pending = state.unbond(&validator_key)?.context("Missing partial validator unbond")?;
+        state.write_unbond(&validator_key, NativeUnbond { amount: u64::MAX, ..validator_pending })?;
+        decline(&vm, height + 1, &validator_withdrawal, exit)?;
+        assert!(state.validator(&validator_key)?.is_some());
+        assert_eq!(state.bond(&staker_key)?.context("Missing legacy bond")?.amount, MIN_DELEGATOR_STAKE);
+        assert!(state.unbond(&staker_key)?.is_none());
+        assert_eq!(
+            state.amount("delegated", &validator_key)?,
+            Some(MIN_VALIDATOR_STAKE + MIN_DELEGATOR_STAKE - MIN_BOND_CALL)
+        );
+        assert_eq!(state.count(state.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?, 2);
+        assert_eq!(state.count(state.program, &count_key(COMMITTEE_COUNT))?, 1);
+        state.write_unbond(&validator_key, validator_pending)?;
+        assert_eq!(accept(&vm, height + 1, &validator_withdrawal, exit)?.len(), 10);
+        assert!(state.bond(&staker_key)?.is_none());
+        assert!(state.validator(&validator_key)?.is_none());
+        assert_eq!(state.amount("delegated", &validator_key)?, Some(2 * MIN_DELEGATOR_STAKE));
+        assert_eq!(state.count(state.program, &count_key(COMMITTEE_COUNT))?, 0);
+        assert_eq!(state.count(state.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?, 1);
+        let pending = state.unbond(&validator_key)?.context("Missing validator exit")?;
+        assert_eq!(pending.amount, self_bond);
+        assert_eq!(pending.maturity, height + 1 + UNBONDING_DELAY);
+        let claim = BuiltinAction::ClaimLegacy { staker: staker.legacy_address()? };
+        let payer_balance = balance(&vm, owner)?;
+        let (fee, outcome) = execute(&vm, pending.maturity, &staker, claim)?;
+        assert!(matches!(outcome, BuiltinOutcome::Accepted(operations) if operations.len() == 4));
+        assert_eq!(balance(&vm, recipient)?, MIN_DELEGATOR_STAKE);
+        assert_eq!(balance(&vm, owner)?, payer_balance - fee);
+        decline(&vm, pending.maturity + 1, &staker, claim)?;
+        assert_eq!(balance(&vm, recipient)?, MIN_DELEGATOR_STAKE);
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_conflicting_positions_and_aliases() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        register(&vm, height, &validator, &validator_withdrawal, MIN_VALIDATOR_STAKE)?;
+        let staker = TestSigner::legacy(405)?;
+        fund(&vm, &staker)?;
+        let owner = staker.builtin_address()?;
+        let key = mixed_staker_key(owner)?;
+        let old_key = Plaintext::from(Literal::Address(staker.legacy_address()?));
+        let mut state = TestStake::new(vm.finalize_store(), height)?;
+        let validator_address = validator.address()?;
+        let deposit =
+            BuiltinAction::BondLegacy { validator: validator_address, withdrawal: owner, amount: MIN_DELEGATOR_STAKE };
+        let credits = ProgramID::credits();
+        let store = vm.finalize_store();
+        for mapping in ["bonded", "unbonding", "withdraw"] {
+            let mapping = mapping.parse()?;
+            store.update_key_value(credits, mapping, old_key.clone(), Value::from(old_key.clone()))?;
+            decline(&vm, height, &staker, deposit)?;
+            assert!(state.bond(&key)?.is_none());
+            assert!(state.withdrawal_for_staker(&key, owner)?.is_none());
+            store.remove_key_value(credits, mapping, &old_key)?;
+        }
+
+        let alias = BuiltinAddress::Legacy(Committee::<CurrentNetwork>::t_member_alias(&validator_address)?);
+        assert!(!state.apply(alias, &deposit, 2 * MIN_VALIDATOR_STAKE)?);
+        assert!(state.operations.is_empty());
+        let newcomer = TestSigner::p521(44)?;
+        fund(&vm, &newcomer)?;
+        let newcomer_alias = BuiltinAddress::Legacy(Committee::<CurrentNetwork>::t_member_alias(&newcomer.address()?)?);
+        state.write("withdraw", &mixed_staker_key(newcomer_alias)?, mixed_staker_key(owner)?)?;
+        decline(&vm, height, &newcomer, BuiltinAction::BondPublic {
+            validator: validator_address,
+            withdrawal: newcomer.address()?,
+            amount: MIN_DELEGATOR_STAKE,
+        })?;
+        assert!(state.bond(&t_key(&newcomer.address()?))?.is_none());
+        accept(&vm, height, &staker, deposit)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_minimums_and_shared_cap() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        register(&vm, height, &validator, &validator_withdrawal, MIN_VALIDATOR_STAKE)?;
+        let staker = TestSigner::legacy(406)?;
+        let newcomer = TestSigner::legacy(407)?;
+        for signer in [&staker, &newcomer] {
+            fund(&vm, signer)?;
+        }
+        let owner = staker.builtin_address()?;
+        let key = mixed_staker_key(owner)?;
+        let state = TestStake::new(vm.finalize_store(), height)?;
+        let validator_address = validator.address()?;
+        let deposit =
+            |withdrawal, amount| BuiltinAction::BondLegacy { validator: validator_address, withdrawal, amount };
+        decline(&vm, height, &staker, deposit(owner, MIN_DELEGATOR_STAKE - 1))?;
+        decline(&vm, height, &staker, deposit(owner, 2 * MIN_VALIDATOR_STAKE))?;
+        assert!(state.withdrawal_for_staker(&key, owner)?.is_none());
+
+        vm.finalize_store().update_key_value(
+            ProgramID::credits(),
+            "metadata".parse()?,
+            LEGACY_DELEGATOR_COUNT_KEY.parse()?,
+            Value::from(Literal::U32(U32::new(MAX_DELEGATORS - 1))),
+        )?;
+        accept(&vm, height, &staker, deposit(owner, MIN_DELEGATOR_STAKE))?;
+        let newcomer_address = newcomer.builtin_address()?;
+        decline(&vm, height, &newcomer, deposit(newcomer_address, MIN_DELEGATOR_STAKE))?;
+        accept(&vm, height, &validator, BuiltinAction::SetValidatorState { is_open: false })?;
+        decline(&vm, height, &staker, deposit(owner, MIN_BOND_CALL - 1))?;
+        decline(&vm, height, &staker, deposit(newcomer_address, MIN_BOND_CALL))?;
+        accept(&vm, height, &staker, deposit(owner, MIN_BOND_CALL))?;
+        assert_eq!(state.bond(&key)?.context("Missing topped-up bond")?.amount, MIN_DELEGATOR_STAKE + MIN_BOND_CALL);
+        assert_eq!(state.count(state.program, &count_key(TRANSPARENT_DELEGATOR_COUNT_KEY))?, 1);
+
+        accept(&vm, height, &staker, BuiltinAction::UnbondLegacy {
+            staker: staker.legacy_address()?,
+            amount: MIN_DELEGATOR_STAKE + MIN_BOND_CALL,
+        })?;
+        decline(&vm, height, &newcomer, deposit(newcomer_address, MIN_DELEGATOR_STAKE))?;
+        assert!(state.withdrawal_for_staker(&mixed_staker_key(newcomer_address)?, newcomer_address)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_delegation_fee_checkpoint_and_claim_overflow() -> Result<()> {
+        let (vm, height, validator, validator_withdrawal) = legacy_delegation_vm()?;
+        register(&vm, height, &validator, &validator_withdrawal, MIN_VALIDATOR_STAKE)?;
+        let staker = TestSigner::legacy(408)?;
+        let claimer = TestSigner::legacy(409)?;
+        let owner = staker.builtin_address()?;
+        let destination = claimer.builtin_address()?;
+        let staker_key = mixed_staker_key(owner)?;
+        let state = TestStake::new(vm.finalize_store(), height)?;
+        let staker_address = staker.legacy_address()?;
+        let deposit = BuiltinAction::BondLegacy {
+            validator: validator.address()?,
+            withdrawal: destination,
+            amount: MIN_DELEGATOR_STAKE,
+        };
+        assert!(matches!(execute(&vm, height, &staker, deposit)?.1, BuiltinOutcome::UnpayableFee));
+        assert!(state.withdrawal_for_staker(&staker_key, owner)?.is_none());
+        fund(&vm, &staker)?;
+        fund(&vm, &claimer)?;
+        accept(&vm, height, &staker, deposit)?;
+        accept(&vm, height, &claimer, BuiltinAction::UnbondLegacy {
+            staker: staker_address,
+            amount: MIN_DELEGATOR_STAKE,
+        })?;
+
+        let claim = BuiltinAction::ClaimLegacy { staker: staker_address };
+        let maturity = height + UNBONDING_DELAY;
+        set_balance(&vm, destination, u64::MAX)?;
+        decline(&vm, maturity, &claimer, claim)?;
+        assert_eq!(state.unbond(&staker_key)?.context("Missing pending withdrawal")?.amount, MIN_DELEGATOR_STAKE);
+        assert_eq!(state.withdrawal_for_staker(&staker_key, owner)?, Some(destination));
+        let payer_opening = 2 * MIN_VALIDATOR_STAKE;
+        set_balance(&vm, destination, payer_opening)?;
+        let (fee, outcome) = execute(&vm, maturity, &claimer, claim)?;
+        assert!(matches!(outcome, BuiltinOutcome::Accepted(operations) if operations.len() == 4));
+        assert_eq!(balance(&vm, destination)?, payer_opening - fee + MIN_DELEGATOR_STAKE);
+        assert!(state.unbond(&staker_key)?.is_none());
+        assert!(state.withdrawal_for_staker(&staker_key, owner)?.is_none());
         Ok(())
     }
 

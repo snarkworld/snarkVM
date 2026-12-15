@@ -59,6 +59,30 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_with_unchecked(reader, true)
     }
+
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedConfirmedTransaction::read_le(bytes)?.0)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedConfirmedTransaction::read_le_with_unchecked(bytes, true)?.0)
+    }
+}
+
+pub(super) struct FramedConfirmedTransaction<N: Network>(pub(super) ConfirmedTransaction<N>);
+
+impl<N: Network> FromBytes for FramedConfirmedTransaction<N> {
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        Self::read_le_with_unchecked(reader, false)
+    }
+
+    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
+        let receipt = ConfirmedTransaction::read_le_with_unchecked(&mut reader, unchecked)?;
+        if receipt.transaction().is_legacy_delegation() && reader.read(&mut [0])? != 0 {
+            return Err(error("Trailing bytes in legacy delegation receipt"));
+        }
+        Ok(Self(receipt))
+    }
 }
 
 impl<N: Network> ToBytes for ConfirmedTransaction<N> {

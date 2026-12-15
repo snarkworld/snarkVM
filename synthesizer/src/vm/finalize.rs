@@ -1628,6 +1628,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// This method is used to check the following conditions:
     /// - If the transaction contains a `credits.aleo/bond_validator` transition,
     ///   then the outcome should not exceed the maximum committee size.
+    /// - A `credits.aleo` bond cannot share its owner with a native legacy staking position.
     #[inline]
     fn prepare_for_execution(
         &self,
@@ -1668,7 +1669,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .is_some_and(|height| state.block_height() >= height)
             && (!bond_validator_addresses.is_empty() || execution.transitions().any(is_bond_public))
         {
-            let transparent = TransparentStakes::read(store)?;
+            let mixed_legacy_delegation =
+                N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|height| state.block_height() >= height);
+            let transparent = TransparentStakes::read(store, mixed_legacy_delegation)?;
             let program_edition = self.process().get_latest_edition_for_program(&program_id);
             let bonded_mapping = Identifier::from_str("bonded")?;
             let mut new_delegators = HashSet::new();
@@ -1701,6 +1704,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             Some((program_id, program_edition)),
                             Some(*transition.function_name()),
                             "Legacy staking address '{address}' collides with a transparent staking identity"
+                        );
+                    }
+                    if index == 0 && mixed_legacy_delegation && mixed_legacy_stake_exists(store, *address)? {
+                        indexed_finalize_bail!(
+                            Some((program_id, program_edition)),
+                            Some(*transition.function_name()),
+                            "Legacy staking address '{address}' already has a native staking position"
                         );
                     }
                     if index == 0
@@ -2041,9 +2051,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let current_delegator_map = store.get_mapping_speculative(program_id, delegated_mapping)?;
                     // Retrieve the bonded mapping from storage.
                     let current_bonded_map = store.get_mapping_speculative(program_id, bonded_mapping)?;
+                    let mixed_legacy_delegation =
+                        N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|height| state.block_height() >= height);
                     let transparent = N::CREDITS_T_STAKING_HEIGHT
                         .filter(|height| state.block_height() >= *height)
-                        .map(|_| TransparentStakes::read(store))
+                        .map(|_| TransparentStakes::read(store, mixed_legacy_delegation))
                         .transpose()?;
                     if let Some(transparent) = &transparent {
                         transparent.ensure_disjoint(
@@ -2057,7 +2069,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 }),
                         )?;
                     }
-                    let active_transparent = transparent.as_ref().filter(|stakes| !stakes.members.is_empty());
+                    let active_transparent =
+                        transparent.as_ref().filter(|stakes| stakes.has_reward_state(mixed_legacy_delegation));
                     // Convert the bonded map into stakers.
                     let legacy_stakers = bonded_map_into_stakers(current_bonded_map)?;
                     let (current_committee, current_stakers) = match active_transparent {
@@ -2133,7 +2146,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             if let Some(transparent) = active_transparent {
                                 rewards.retain(|address, _| !transparent.aliases.contains_key(address));
                             }
-                            history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
+                            if mixed_legacy_delegation && let Some(transparent) = active_transparent {
+                                let rewards = rewards
+                                    .into_iter()
+                                    .map(|(staker, (validator, reward))| {
+                                        let validator = match transparent.aliases.get(&validator) {
+                                            Some(address) => address.to_string(),
+                                            None => validator.to_string(),
+                                        };
+                                        (staker, (validator, reward))
+                                    })
+                                    .collect::<IndexMap<_, _>>();
+                                history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
+                            } else {
+                                history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
+                            }
                             Ok(())
                         })();
                         if let Err(error) = written {
@@ -2915,6 +2942,152 @@ finalize transfer_public:
                     let expected =
                         if delegation { "exceeds the delegator limit" } else { "exceeds the committee size" };
                     assert!(error.to_string().contains(expected), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dev-network", not(feature = "rocks")))]
+    #[test]
+    #[ignore = "slow"]
+    fn test_mixed_legacy_bond_exclusivity_follows_candidate_order() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, TAddress};
+        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+
+        let rng = &mut TestRng::fixed(1200);
+        let height = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.context("Missing legacy delegation height")?;
+        let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing transfer height")?;
+        let legacy = ProgramID::credits();
+        let native = CREDITS_T_PROGRAM_ID.parse()?;
+        let account = "account".parse()?;
+        let bonded = "bonded".parse()?;
+        let staker_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let staker = Address::try_from(&staker_key)?;
+        let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+        let validator_key = MlDsa65SigningKey::from_seed(&[45; 32]);
+        let validator = TAddress::from_ml_dsa_65_public_key(&validator_key.public_key())?;
+        let validator_withdrawal =
+            TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[46; 32]).public_key())?;
+        let legacy_staker_key = Plaintext::from(Literal::Address(staker));
+        let native_staker_key = mixed_staker_key(BuiltinAddress::Legacy(staker))?;
+
+        for delegate in [false, true] {
+            let vm = test_helpers::sample_vm_with_genesis_block();
+            vm.initialize_credits_t_mappings(transfers)?;
+            let store = vm.finalize_store();
+            let balance = Value::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE)));
+            store.update_key_value(legacy, account, legacy_staker_key.clone(), balance.clone())?;
+            store.update_key_value(native, account, transparent_staker_key(validator), balance)?;
+
+            let (function, inputs) = if delegate {
+                let committee = store.get_mapping_confirmed(legacy, "committee".parse()?)?;
+                let (validator, _) = committee.first().context("Missing genesis validator")?;
+                ("bond_public", [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")])
+            } else {
+                ("bond_validator", [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()])
+            };
+            let inputs = inputs.iter().map(|input| input.parse()).collect::<Result<Vec<Value<CurrentNetwork>>>>()?;
+            let legacy_tx = vm.execute(&staker_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
+            vm.check_transaction(&legacy_tx, None, rng)?;
+
+            let genesis = vm.block_store().get_block_hash(0)?.context("Missing genesis")?;
+            let body = |signer, action, salt| -> Result<BuiltinBody<CurrentNetwork>> {
+                let mut body = BuiltinBody {
+                    network: CurrentNetwork::ID,
+                    genesis,
+                    state_root: vm.block_store().current_state_root(),
+                    expires_at: height + 1,
+                    base_fee: 0,
+                    priority_fee: 1,
+                    salt: [salt; 32],
+                    signer,
+                    action,
+                };
+                body.base_fee = body.minimum_base_fee()?;
+                Ok(body)
+            };
+            let registration = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+                body(
+                    BuiltinAddress::Transparent(validator),
+                    BuiltinAction::BondValidator {
+                        withdrawal: validator_withdrawal,
+                        amount: MIN_VALIDATOR_STAKE,
+                        commission: 12,
+                    },
+                    1,
+                )?,
+                &validator_key,
+            )?)?;
+            let native_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
+                body(
+                    BuiltinAddress::Legacy(staker),
+                    BuiltinAction::BondLegacy {
+                        validator,
+                        withdrawal: BuiltinAddress::Legacy(staker),
+                        amount: MIN_DELEGATOR_STAKE,
+                    },
+                    2,
+                )?,
+                &staker_key,
+                rng,
+            )?)?;
+            let unbond_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
+                body(
+                    BuiltinAddress::Legacy(staker),
+                    BuiltinAction::UnbondLegacy { staker, amount: MIN_DELEGATOR_STAKE },
+                    3,
+                )?,
+                &staker_key,
+                rng,
+            )?)?;
+
+            for (native_first, unbond_before_legacy) in [(false, false), (true, true), (true, false)] {
+                let (first, second) = if native_first { (&native_tx, &legacy_tx) } else { (&legacy_tx, &native_tx) };
+                let mut candidates = vec![registration.clone(), first.clone()];
+                if unbond_before_legacy {
+                    candidates.push(unbond_tx.clone());
+                }
+                candidates.push(second.clone());
+                let candidate_count = candidates.len();
+                let state = sample_finalize_state(height);
+                let solutions = Solutions::from(None);
+                let (ratifications, confirmed, aborted, ratified_ops) = vm.atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    solutions.clone(),
+                    candidates,
+                    false,
+                )?;
+                assert!(aborted.is_empty());
+                assert_eq!(confirmed.len(), candidate_count);
+                assert!(confirmed[0].is_accepted());
+                assert!(confirmed[1].is_accepted());
+                assert_eq!(confirmed[1].id(), first.id());
+                if unbond_before_legacy {
+                    assert!(confirmed[2].is_accepted());
+                    assert_eq!(confirmed[2].id(), unbond_tx.id());
+                }
+                let rejected = confirmed.last().context("Missing second bond receipt")?;
+                assert!(rejected.is_rejected());
+                assert_eq!(rejected.to_unconfirmed_transaction_id()?, second.id());
+                assert_eq!(rejected.num_finalize(), 1);
+
+                if native_first && !unbond_before_legacy {
+                    let transactions = confirmed.into_iter().collect();
+                    assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
+                    assert!(store.get_value_confirmed(legacy, bonded, &legacy_staker_key)?.is_none());
+                    assert!(store.get_value_confirmed(native, bonded, &native_staker_key)?.is_some());
+                    let error = vm
+                        .prepare_for_execution(
+                            state,
+                            store,
+                            legacy_tx.execution().context("Expected legacy execution")?,
+                        )
+                        .expect_err("The tagged position must exclude a normal legacy bond");
+                    assert!(error.to_string().contains("already has a native staking position"), "{error}");
                 }
             }
         }

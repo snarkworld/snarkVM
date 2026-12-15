@@ -174,6 +174,10 @@ pub trait Network:
     /// The first height at which transparent staking calls can settle on a development chain.
     const CREDITS_T_STAKING_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(240) } else { None };
 
+    /// The first height at which legacy accounts can delegate to registered transparent validators.
+    const CREDITS_T_LEGACY_DELEGATION_HEIGHT: Option<u32> =
+        if cfg!(feature = "dev-network") { Some(1_200) } else { None };
+
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits
     /// The maximum supply of Aleo credits.

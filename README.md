@@ -1,6 +1,8 @@
-# Aleo t-address V1
+# snarkVM-t-address
 
-This repository implements transparent accounts and public transfers for a local Aleo development ledger. Its baseline is the snarkVM commit pinned by snarkOS at `2cd0d7bd5`. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+This fork of snarkVM adds transparent Aleo accounts, public transfers and staking on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+
+At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal exercised all six combinations and checked replay from genesis through block 1,679.
 
 The account crate derives a 33-byte t-address as `scheme || SHA-256(scheme || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
 
@@ -9,7 +11,7 @@ The account crate derives a 33-byte t-address as `scheme || SHA-256(scheme || pu
 | ML-DSA-65 | `0x01` | 1,952-byte FIPS 204 public key | `TAddress::from_ml_dsa_65_public_key` |
 | ECDSA P-521 | `0x02` | 67-byte compressed SEC1 point | `TAddress::from_p521_public_key` |
 
-For P-521 account authorization, pass the canonical unsigned body to `sign_p521_builtin_call` or `TAddress::verify_p521_builtin_call`. Both hash the ASCII prefix `aleo/builtin/v1` followed by the body with SHA-512. The signer returns 132 bytes, with `r` and low-`s` as 66-byte big-endian integers. The verifier checks the supplied public key against the claimed account and rejects high-`s` signatures. P-521 is a classical account scheme. The V1 design requires ML-DSA-65 for t-validator consensus signatures.
+For P-521 account authorization, pass the canonical unsigned body to `sign_p521_builtin_call` or `TAddress::verify_p521_builtin_call`. Both hash the ASCII prefix `aleo/builtin/v1` followed by the body with SHA-512. The signer returns 132 bytes, with `r` and low-`s` as 66-byte big-endian integers. The verifier checks the supplied public key against the claimed account and rejects high-`s` signatures. P-521 is a classical account scheme.
 
 Run the address conformance tests from the repository root.
 

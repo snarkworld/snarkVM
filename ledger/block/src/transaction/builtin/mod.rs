@@ -14,7 +14,7 @@
 // limitations under the License.
 
 mod bytes;
-pub(super) mod serialize;
+pub(crate) mod serialize;
 
 use super::*;
 use console::{
@@ -60,6 +60,15 @@ pub enum BuiltinAction<N: Network> {
     UnbondPublic { staker: TAddress, amount: u64 },
     ClaimUnbondPublic { staker: TAddress },
     SetValidatorState { is_open: bool },
+    BondLegacy { validator: TAddress, withdrawal: BuiltinAddress<N>, amount: u64 },
+    UnbondLegacy { staker: Address<N>, amount: u64 },
+    ClaimLegacy { staker: Address<N> },
+}
+
+impl<N: Network> BuiltinAction<N> {
+    pub(crate) const fn is_legacy_delegation(self) -> bool {
+        matches!(self, Self::BondLegacy { .. } | Self::UnbondLegacy { .. } | Self::ClaimLegacy { .. })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +82,9 @@ enum BuiltinFunction {
     UnbondPublic = 5,
     ClaimUnbondPublic = 6,
     SetValidatorState = 7,
+    BondLegacy = 8,
+    UnbondLegacy = 9,
+    ClaimLegacy = 10,
 }
 
 impl BuiltinFunction {
@@ -86,6 +98,9 @@ impl BuiltinFunction {
             Self::UnbondPublic => "unbond_public",
             Self::ClaimUnbondPublic => "claim_unbond_public",
             Self::SetValidatorState => "set_validator_state",
+            Self::BondLegacy => "bond_legacy",
+            Self::UnbondLegacy => "unbond_legacy",
+            Self::ClaimLegacy => "claim_legacy",
         }
     }
 }
@@ -139,11 +154,20 @@ impl<N: Network> BuiltinBody<N> {
         use BuiltinAction::*;
         use BuiltinAddress::{Legacy, Transparent};
 
+        ensure!(
+            !self.action.is_legacy_delegation() || N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some(),
+            "Legacy delegation is disabled on this network"
+        );
+
         match (self.action, self.signer) {
             (Transfer { recipient: Transparent(_), .. }, Legacy(_)) => Ok(BuiltinFunction::TransferIn),
             (Transfer { recipient: Transparent(_), .. }, Transparent(_)) => Ok(BuiltinFunction::Transfer),
             (Transfer { recipient: Legacy(_), .. }, Transparent(_)) => Ok(BuiltinFunction::TransferOut),
             (Transfer { recipient: Legacy(_), .. }, Legacy(_)) => bail!("A built-in transfer requires a t-address"),
+            (BondLegacy { .. }, Legacy(_)) => Ok(BuiltinFunction::BondLegacy),
+            (BondLegacy { .. }, Transparent(_)) => bail!("Legacy delegation requires a legacy bond signer"),
+            (UnbondLegacy { .. }, _) => Ok(BuiltinFunction::UnbondLegacy),
+            (ClaimLegacy { .. }, _) => Ok(BuiltinFunction::ClaimLegacy),
             (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
             (BondValidator { .. }, Transparent(address)) => {
                 ensure!(
@@ -207,7 +231,7 @@ pub struct SignedBuiltin<N: Network> {
 }
 
 impl<N: Network> SignedBuiltin<N> {
-    /// Signs a legacy-to-transparent transfer with an Aleo account key.
+    /// Signs a public call from a legacy Aleo account.
     pub fn sign_legacy<R: Rng + CryptoRng>(body: BuiltinBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
         body.validate()?;
         ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");

@@ -160,6 +160,9 @@ impl<N: Network> ConfirmedTransaction<N> {
             BuiltinAction::UnbondPublic { .. } => 4..=10,
             BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
             BuiltinAction::SetValidatorState { .. } => 2..=2,
+            BuiltinAction::BondLegacy { .. } => 4..=6,
+            BuiltinAction::UnbondLegacy { .. } => 4..=10,
+            BuiltinAction::ClaimLegacy { .. } => 3..=4,
         })
     }
 

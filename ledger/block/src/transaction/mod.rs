@@ -14,6 +14,7 @@
 // limitations under the License.
 
 mod builtin;
+pub(crate) use builtin::serialize::{TransactionJson, check_fields};
 pub use builtin::*;
 
 mod deployment;
@@ -198,6 +199,10 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, execution, _) => Some(execution),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_legacy_delegation(&self) -> bool {
+        self.builtin().is_some_and(|signed| signed.body.action.is_legacy_delegation())
     }
 
     /// Returns the signed intent if the transaction is a built-in transaction.

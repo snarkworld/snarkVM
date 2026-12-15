@@ -16,13 +16,20 @@
 use super::*;
 use serde_json::{Map, Value, json};
 
-/// Tracks duplicate fields in the transaction, built-in envelope, and built-in body.
-pub(in crate::transaction) struct TransactionJson {
-    pub(in crate::transaction) value: Value,
-    pub(in crate::transaction) duplicate: Option<String>,
+/// Tracks duplicate fields in the receipt, transaction, built-in envelope, and built-in body.
+pub(crate) struct TransactionJson {
+    pub(crate) value: Value,
+    pub(crate) duplicate: Option<String>,
+}
+
+impl TransactionJson {
+    pub(crate) fn deserialize_receipt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TransactionObject::Receipt)
+    }
 }
 
 enum TransactionObject {
+    Receipt,
     Transaction,
     Builtin,
     Body,
@@ -54,6 +61,7 @@ impl<'de> Visitor<'de> for TransactionObject {
         let mut duplicate = None;
         while let Some(key) = map.next_key::<String>()? {
             let nested = match (&self, key.as_str()) {
+                (Self::Receipt, "transaction") => Some(Self::Transaction),
                 (Self::Transaction, "builtin") => Some(Self::Builtin),
                 (Self::Builtin, "body") => Some(Self::Body),
                 _ => None,
@@ -74,10 +82,7 @@ impl<'de> Visitor<'de> for TransactionObject {
     }
 }
 
-pub(in crate::transaction) fn check_fields<E: de::Error>(
-    value: &Value,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<(), E> {
+pub(crate) fn check_fields<E: de::Error>(value: &Value, allowed: impl Fn(&str) -> bool) -> Result<(), E> {
     let fields = value.as_object().ok_or_else(|| E::custom("Expected a built-in JSON object"))?;
     if let Some(field) = fields.keys().find(|field| !allowed(field)) {
         return Err(E::custom(format!("Unexpected built-in field '{field}'")));
@@ -141,6 +146,16 @@ impl<N: Network> SignedBuiltin<N> {
             }
             BuiltinAction::ClaimUnbondPublic { staker } => fields["staker"] = json!(staker),
             BuiltinAction::SetValidatorState { is_open } => fields["is_open"] = json!(is_open),
+            BuiltinAction::BondLegacy { validator, withdrawal, amount } => {
+                fields["validator"] = json!(validator);
+                fields["withdrawal"] = json!(withdrawal.canonical_string());
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::UnbondLegacy { staker, amount } => {
+                fields["staker"] = json!(staker);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::ClaimLegacy { staker } => fields["staker"] = json!(staker),
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
     }
@@ -187,6 +202,18 @@ impl<N: Network> BuiltinAction<N> {
             Ok(address)
         }
 
+        fn legacy_address<'de, N: Network, D: Deserializer<'de>>(
+            fields: &mut Value,
+            field: &str,
+        ) -> Result<Address<N>, D::Error> {
+            let encoded: String = DeserializeExt::take_from_value::<D>(fields, field)?;
+            let address: Address<N> = encoded.parse().map_err(de::Error::custom)?;
+            if address.to_string() != encoded {
+                return Err(de::Error::custom("Noncanonical built-in legacy address"));
+            }
+            Ok(address)
+        }
+
         let (action, arguments): (_, &[_]) = match function {
             "transfer_in" | "transfer" | "transfer_out" => {
                 let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
@@ -226,6 +253,25 @@ impl<N: Network> BuiltinAction<N> {
                     "is_open",
                 ])
             }
+            "bond_legacy" => {
+                let withdrawal: String = DeserializeExt::take_from_value::<D>(fields, "withdrawal")?;
+                (
+                    Self::BondLegacy {
+                        validator: t_address::<D>(fields, "validator")?,
+                        withdrawal: BuiltinAddress::from_canonical_string(&withdrawal).map_err(de::Error::custom)?,
+                        amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                    },
+                    &["validator", "withdrawal", "amount"],
+                )
+            }
+            "unbond_legacy" => (
+                Self::UnbondLegacy {
+                    staker: legacy_address::<N, D>(fields, "staker")?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                },
+                &["staker", "amount"],
+            ),
+            "claim_legacy" => (Self::ClaimLegacy { staker: legacy_address::<N, D>(fields, "staker")? }, &["staker"]),
             _ => return Err(de::Error::custom("Invalid built-in function")),
         };
         check_fields::<D::Error>(fields, |field| {

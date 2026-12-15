@@ -73,6 +73,9 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             5 => BuiltinFunction::UnbondPublic,
             6 => BuiltinFunction::ClaimUnbondPublic,
             7 => BuiltinFunction::SetValidatorState,
+            8 => BuiltinFunction::BondLegacy,
+            9 => BuiltinFunction::UnbondLegacy,
+            10 => BuiltinFunction::ClaimLegacy,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -124,6 +127,17 @@ impl<N: Network> BuiltinAction<N> {
             }
             Self::ClaimUnbondPublic { staker } => staker.write_le(writer),
             Self::SetValidatorState { is_open } => is_open.write_le(writer),
+            Self::BondLegacy { validator, withdrawal, amount } => {
+                validator.write_le(&mut writer)?;
+                withdrawal.kind().write_le(&mut writer)?;
+                withdrawal.write_identity(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::UnbondLegacy { staker, amount } => {
+                staker.write_le(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::ClaimLegacy { staker } => staker.write_le(writer),
         }
     }
 
@@ -152,6 +166,15 @@ impl<N: Network> BuiltinAction<N> {
             }
             BuiltinFunction::ClaimUnbondPublic => Self::ClaimUnbondPublic { staker: TAddress::read_le(reader)? },
             BuiltinFunction::SetValidatorState => Self::SetValidatorState { is_open: bool::read_le(reader)? },
+            BuiltinFunction::BondLegacy => Self::BondLegacy {
+                validator: TAddress::read_le(&mut reader)?,
+                withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::UnbondLegacy => {
+                Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
+            }
+            BuiltinFunction::ClaimLegacy => Self::ClaimLegacy { staker: Address::read_le(reader)? },
         })
     }
 }

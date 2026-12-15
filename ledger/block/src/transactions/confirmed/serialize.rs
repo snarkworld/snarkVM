@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{bytes::FramedConfirmedTransaction, *};
+use crate::transaction::{TransactionJson, check_fields};
 
 impl<N: Network> Serialize for ConfirmedTransaction<N> {
     /// Serializes the confirmed transaction into string or bytes.
@@ -49,12 +50,22 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
         match deserializer.is_human_readable() {
             true => {
                 // Parse the confirmed transaction from a string into a value.
-                let mut object = serde_json::Value::deserialize(deserializer)?;
+                let TransactionJson { value: mut object, duplicate } =
+                    TransactionJson::deserialize_receipt(deserializer)?;
 
                 // Parse the index.
                 let index: u32 = DeserializeExt::take_from_value::<D>(&mut object, "index")?;
                 // Parse the transaction.
                 let transaction: Transaction<N> = DeserializeExt::take_from_value::<D>(&mut object, "transaction")?;
+
+                if transaction.is_legacy_delegation() {
+                    if let Some(duplicate) = duplicate {
+                        return Err(de::Error::custom(format!("Duplicate built-in receipt field '{duplicate}'")));
+                    }
+                    check_fields::<D::Error>(&object, |field| {
+                        matches!(field, "status" | "type" | "index" | "transaction" | "finalize")
+                    })?;
+                }
 
                 // Parse the status and type.
                 let status = object.get("status").and_then(|t| t.as_str());
@@ -101,9 +112,11 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                     _ => Err(de::Error::custom("Invalid confirmed transaction type")),
                 }
             }
-            false => {
-                FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "confirmed transaction")
-            }
+            false => FromBytesDeserializer::<FramedConfirmedTransaction<N>>::deserialize_with_size_encoding(
+                deserializer,
+                "confirmed transaction",
+            )
+            .map(|frame| frame.0),
         }
     }
 }
