@@ -749,7 +749,7 @@ mod tests {
             network::TestnetV0,
             types::Field,
         };
-        use snarkvm_ledger_block::{BuiltinAddress, BuiltinBody, SignedBuiltin};
+        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
 
         let rng = &mut TestRng::default();
         let key = PrivateKey::<TestnetV0>::new(rng)?;
@@ -761,11 +761,13 @@ mod tests {
             expires_at: 200,
             base_fee: 2_000,
             priority_fee: 0,
-            amount: 100_000_000,
             signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
-            recipient: BuiltinAddress::Transparent(
-                "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w".parse()?,
-            ),
+            action: BuiltinAction::Transfer {
+                recipient: BuiltinAddress::Transparent(
+                    "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w".parse()?,
+                ),
+                amount: 100_000_000,
+            },
         };
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng)?)
     }

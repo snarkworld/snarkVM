@@ -20,11 +20,15 @@ impl<N: Network> Serialize for Committee<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut certificate = serializer.serialize_struct("Committee", 4)?;
+                let mut certificate =
+                    serializer.serialize_struct("Committee", 4 + usize::from(!self.t_members.is_empty()))?;
                 certificate.serialize_field("id", &self.id)?;
                 certificate.serialize_field("starting_round", &self.starting_round)?;
                 certificate.serialize_field("members", &self.members)?;
                 certificate.serialize_field("total_stake", &self.total_stake)?;
+                if !self.t_members.is_empty() {
+                    certificate.serialize_field("t_members", &self.t_members)?;
+                }
                 certificate.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -40,9 +44,14 @@ impl<'de, N: Network> Deserialize<'de> for Committee<N> {
                 let mut value = serde_json::Value::deserialize(deserializer)?;
                 let id: Field<N> = DeserializeExt::take_from_value::<D>(&mut value, "id")?;
                 let total_stake: u64 = DeserializeExt::take_from_value::<D>(&mut value, "total_stake")?;
-                let committee = Self::new(
+                let t_members = match value.get("t_members") {
+                    Some(_) => DeserializeExt::take_from_value::<D>(&mut value, "t_members")?,
+                    None => IndexMap::new(),
+                };
+                let committee = Self::new_with_t_members(
                     DeserializeExt::take_from_value::<D>(&mut value, "starting_round")?,
                     DeserializeExt::take_from_value::<D>(&mut value, "members")?,
+                    t_members,
                 )
                 .map_err(de::Error::custom)?;
 

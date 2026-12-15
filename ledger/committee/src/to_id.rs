@@ -18,16 +18,25 @@ use super::*;
 impl<N: Network> Committee<N> {
     /// Returns the committee ID.
     pub fn to_id(&self) -> Result<Field<N>> {
-        Self::compute_committee_id(self.starting_round, &self.members, self.total_stake)
+        Self::compute_typed_committee_id(self.starting_round, &self.members, self.total_stake, &self.t_members)
     }
 }
 
 impl<N: Network> Committee<N> {
-    /// Returns the commmitee ID.
+    /// Computes the ID of a legacy committee.
     pub fn compute_committee_id(
         starting_round: u64,
         members: &IndexMap<Address<N>, (u64, bool, u8)>,
         total_stake: u64,
+    ) -> Result<Field<N>> {
+        Self::compute_typed_committee_id(starting_round, members, total_stake, &IndexMap::new())
+    }
+
+    pub(super) fn compute_typed_committee_id(
+        starting_round: u64,
+        members: &IndexMap<Address<N>, (u64, bool, u8)>,
+        total_stake: u64,
+        t_members: &IndexMap<Address<N>, TAddress>,
     ) -> Result<Field<N>> {
         let mut preimage = Vec::new();
         // Insert the starting_round.
@@ -47,6 +56,10 @@ impl<N: Network> Committee<N> {
         }
         // Insert the total stake.
         total_stake.write_le(&mut preimage)?;
+        if !t_members.is_empty() {
+            preimage.extend_from_slice(b"aleo/credits_t/committee/v2");
+            Self::write_origins(members, t_members, &mut preimage)?;
+        }
         // Hash the preimage.
         N::hash_bhp1024(&preimage.to_bits_le())
     }

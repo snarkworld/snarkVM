@@ -46,8 +46,7 @@ impl<N: Network> ToBytes for BuiltinBody<N> {
         self.network.write_le(&mut writer)?;
         self.genesis.write_le(&mut writer)?;
         (function as u8).write_le(&mut writer)?;
-        self.recipient.write_identity(&mut writer)?;
-        self.amount.write_le(&mut writer)?;
+        self.action.write_arguments(&mut writer)?;
         self.salt.write_le(&mut writer)?;
         self.state_root.write_le(&mut writer)?;
         self.expires_at.write_le(&mut writer)?;
@@ -69,15 +68,14 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             0 => BuiltinFunction::TransferIn,
             1 => BuiltinFunction::Transfer,
             2 => BuiltinFunction::TransferOut,
+            3 => BuiltinFunction::BondValidator,
+            4 => BuiltinFunction::BondPublic,
+            5 => BuiltinFunction::UnbondPublic,
+            6 => BuiltinFunction::ClaimUnbondPublic,
+            7 => BuiltinFunction::SetValidatorState,
             _ => return Err(error("Invalid built-in function tag")),
         };
-        let recipient = match function {
-            BuiltinFunction::TransferIn | BuiltinFunction::Transfer => {
-                BuiltinAddress::Transparent(TAddress::read_le(&mut reader)?)
-            }
-            BuiltinFunction::TransferOut => BuiltinAddress::Legacy(Address::read_le(&mut reader)?),
-        };
-        let amount = u64::read_le(&mut reader)?;
+        let action = BuiltinAction::read_arguments(function, &mut reader)?;
         let salt = <[u8; 32]>::read_le(&mut reader)?;
         let state_root = N::StateRoot::read_le(&mut reader)?;
         let expires_at = u32::read_le(&mut reader)?;
@@ -85,9 +83,8 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
         let priority_fee = u64::read_le(&mut reader)?;
         let signer_kind = u8::read_le(&mut reader)?;
         let signer = BuiltinAddress::read_identity(signer_kind, reader)?;
-        let body =
-            Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, recipient, amount };
-        if body.function().ok() != Some(function) {
+        let body = Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action };
+        if body.function().map_err(|e| error(e.to_string()))? != function {
             return Err(error("Built-in function does not match the address kinds"));
         }
         Ok(body)
@@ -101,6 +98,61 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
 
     fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
         Self::from_bytes_le(bytes)
+    }
+}
+
+impl<N: Network> BuiltinAction<N> {
+    fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        match self {
+            Self::Transfer { recipient, amount } => {
+                recipient.write_identity(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::BondValidator { withdrawal, amount, commission } => {
+                withdrawal.write_le(&mut writer)?;
+                amount.write_le(&mut writer)?;
+                commission.write_le(writer)
+            }
+            Self::BondPublic { validator, withdrawal, amount } => {
+                validator.write_le(&mut writer)?;
+                withdrawal.write_le(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::UnbondPublic { staker, amount } => {
+                staker.write_le(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::ClaimUnbondPublic { staker } => staker.write_le(writer),
+            Self::SetValidatorState { is_open } => is_open.write_le(writer),
+        }
+    }
+
+    fn read_arguments<R: Read>(function: BuiltinFunction, mut reader: R) -> IoResult<Self> {
+        Ok(match function {
+            BuiltinFunction::TransferIn | BuiltinFunction::Transfer => Self::Transfer {
+                recipient: BuiltinAddress::Transparent(TAddress::read_le(&mut reader)?),
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::TransferOut => Self::Transfer {
+                recipient: BuiltinAddress::Legacy(Address::read_le(&mut reader)?),
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::BondValidator => Self::BondValidator {
+                withdrawal: TAddress::read_le(&mut reader)?,
+                amount: u64::read_le(&mut reader)?,
+                commission: u8::read_le(reader)?,
+            },
+            BuiltinFunction::BondPublic => Self::BondPublic {
+                validator: TAddress::read_le(&mut reader)?,
+                withdrawal: TAddress::read_le(&mut reader)?,
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::UnbondPublic => {
+                Self::UnbondPublic { staker: TAddress::read_le(&mut reader)?, amount: u64::read_le(reader)? }
+            }
+            BuiltinFunction::ClaimUnbondPublic => Self::ClaimUnbondPublic { staker: TAddress::read_le(reader)? },
+            BuiltinFunction::SetValidatorState => Self::SetValidatorState { is_open: bool::read_le(reader)? },
+        })
     }
 }
 

@@ -28,6 +28,7 @@ mod to_id;
 pub mod prop_tests;
 
 use console::{
+    account::TAddress,
     prelude::*,
     program::{Literal, LiteralType},
     types::{Address, Field},
@@ -56,6 +57,8 @@ pub struct Committee<N: Network> {
     starting_round: u64,
     /// A map of `address` to `(stake, is_open, commission)` state.
     members: IndexMap<Address<N>, (u64, bool, u8)>,
+    /// The transparent origins of synthetic member addresses, in committee order.
+    t_members: IndexMap<Address<N>, TAddress>,
     /// The total stake of all `members`.
     total_stake: u64,
 }
@@ -77,6 +80,22 @@ impl<N: Network> Committee<N> {
 
     /// Initializes a new `Committee` instance.
     pub fn new(starting_round: u64, members: IndexMap<Address<N>, (u64, bool, u8)>) -> Result<Self> {
+        Self::new_with_t_members(starting_round, members, IndexMap::new())
+    }
+
+    /// Derives the committee and staking index for a transparent account.
+    pub fn t_member_alias(address: &TAddress) -> Result<Address<N>> {
+        let mut input = b"aleo/credits_t/roster/v1".to_vec();
+        input.extend_from_slice(address.as_bytes());
+        Ok(Address::new(N::hash_to_group_bhp512(&input.to_bits_le())?))
+    }
+
+    /// Creates a historical roster and verifies the origin of each synthetic address.
+    pub fn new_with_t_members(
+        starting_round: u64,
+        members: IndexMap<Address<N>, (u64, bool, u8)>,
+        mut t_members: IndexMap<Address<N>, TAddress>,
+    ) -> Result<Self> {
         // Ensure there are at least 3 members.
         ensure!(members.len() >= 3, "Committee must have at least 3 members");
         // Ensure there are no more than the maximum number of members.
@@ -95,14 +114,25 @@ impl<N: Network> Committee<N> {
             members.values().all(|(_, _, commission)| *commission <= 100),
             "All members must have a commission percentage less than or equal to 100"
         );
+        if !t_members.is_empty() {
+            ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some() && starting_round > 0, "Mixed committee is not enabled");
+            for (alias, origin) in &t_members {
+                ensure!(origin.is_ml_dsa_65(), "A transparent validator must use ML-DSA-65");
+                ensure!(
+                    members.contains_key(alias) && Self::t_member_alias(origin)? == *alias,
+                    "Invalid committee alias"
+                );
+            }
+            t_members.sort_unstable_by_key(|alias, _| members.get_index_of(alias));
+        }
         // Compute the total stake of the committee for this round.
         let total_stake = Self::compute_total_stake(&members)?;
         // Compute the committee ID.
-        let id = Self::compute_committee_id(starting_round, &members, total_stake)?;
+        let id = Self::compute_typed_committee_id(starting_round, &members, total_stake, &t_members)?;
         #[cfg(feature = "metrics")]
         snarkvm_metrics::gauge(snarkvm_metrics::committee::TOTAL_STAKE, total_stake as f64);
         // Return the new committee.
-        Ok(Self { id, starting_round, members, total_stake })
+        Ok(Self { id, starting_round, members, t_members, total_stake })
     }
 }
 
@@ -120,6 +150,16 @@ impl<N: Network> Committee<N> {
     /// Returns the committee members alongside their stake.
     pub const fn members(&self) -> &IndexMap<Address<N>, (u64, bool, u8)> {
         &self.members
+    }
+
+    /// Returns the registered transparent origin of each synthetic member of this committee.
+    pub const fn t_members(&self) -> &IndexMap<Address<N>, TAddress> {
+        &self.t_members
+    }
+
+    /// Returns whether the address can sign with legacy Schnorr authority in this committee.
+    pub fn is_legacy_signer(&self, address: Address<N>) -> bool {
+        self.is_committee_member(address) && !self.t_members.contains_key(&address)
     }
 
     /// Returns the number of validators in the committee.

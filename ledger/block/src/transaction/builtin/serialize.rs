@@ -14,7 +14,76 @@
 // limitations under the License.
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+/// Tracks duplicate fields in the transaction, built-in envelope, and built-in body.
+pub(in crate::transaction) struct TransactionJson {
+    pub(in crate::transaction) value: Value,
+    pub(in crate::transaction) duplicate: Option<String>,
+}
+
+enum TransactionObject {
+    Transaction,
+    Builtin,
+    Body,
+}
+
+impl<'de> Deserialize<'de> for TransactionJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TransactionObject::Transaction)
+    }
+}
+
+impl<'de> de::DeserializeSeed<'de> for TransactionObject {
+    type Value = TransactionJson;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TransactionObject {
+    type Value = TransactionJson;
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("a transaction JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = Map::new();
+        let mut duplicate = None;
+        while let Some(key) = map.next_key::<String>()? {
+            let nested = match (&self, key.as_str()) {
+                (Self::Transaction, "builtin") => Some(Self::Builtin),
+                (Self::Builtin, "body") => Some(Self::Body),
+                _ => None,
+            };
+            let value = if let Some(nested) = nested {
+                let field = map.next_value_seed(nested)?;
+                duplicate = duplicate.or(field.duplicate);
+                field.value
+            } else {
+                map.next_value()?
+            };
+            if fields.contains_key(&key) {
+                duplicate.get_or_insert_with(|| key.clone());
+            }
+            fields.insert(key, value);
+        }
+        Ok(TransactionJson { value: Value::Object(fields), duplicate })
+    }
+}
+
+pub(in crate::transaction) fn check_fields<E: de::Error>(
+    value: &Value,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<(), E> {
+    let fields = value.as_object().ok_or_else(|| E::custom("Expected a built-in JSON object"))?;
+    if let Some(field) = fields.keys().find(|field| !allowed(field)) {
+        return Err(E::custom(format!("Unexpected built-in field '{field}'")));
+    }
+    Ok(())
+}
 
 impl<N: Network> BuiltinAddress<N> {
     fn canonical_string(self) -> String {
@@ -40,29 +109,50 @@ impl<N: Network> SignedBuiltin<N> {
         let body = &self.body;
         let mut authorization = Vec::with_capacity(body.authorization_size());
         self.authorization.write_le(body.signer, &mut authorization)?;
-        Ok(json!({
-            "body": {
-                "function": body.function()?.name(),
-                "network": body.network,
-                "genesis": body.genesis,
-                "state_root": body.state_root,
-                "expires_at": body.expires_at,
-                "base_fee": body.base_fee,
-                "priority_fee": body.priority_fee,
-                "salt": body.salt,
-                "signer": body.signer.canonical_string(),
-                "recipient": body.recipient.canonical_string(),
-                "amount": body.amount,
-            },
-            "authorization": authorization,
-        }))
+        let mut fields = json!({
+            "function": body.function_name()?,
+            "network": body.network,
+            "genesis": body.genesis,
+            "state_root": body.state_root,
+            "expires_at": body.expires_at,
+            "base_fee": body.base_fee,
+            "priority_fee": body.priority_fee,
+            "salt": body.salt,
+            "signer": body.signer.canonical_string(),
+        });
+        match body.action {
+            BuiltinAction::Transfer { recipient, amount } => {
+                fields["recipient"] = json!(recipient.canonical_string());
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
+                fields["withdrawal"] = json!(withdrawal);
+                fields["amount"] = json!(amount);
+                fields["commission"] = json!(commission);
+            }
+            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+                fields["validator"] = json!(validator);
+                fields["withdrawal"] = json!(withdrawal);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::UnbondPublic { staker, amount } => {
+                fields["staker"] = json!(staker);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::ClaimUnbondPublic { staker } => fields["staker"] = json!(staker),
+            BuiltinAction::SetValidatorState { is_open } => fields["is_open"] = json!(is_open),
+        }
+        Ok(json!({ "body": fields, "authorization": authorization }))
     }
 
     pub(in crate::transaction) fn from_json<'de, D: Deserializer<'de>>(mut value: Value) -> Result<Self, D::Error> {
         let mut fields: Value = DeserializeExt::take_from_value::<D>(&mut value, "body")?;
         let signer: String = DeserializeExt::take_from_value::<D>(&mut fields, "signer")?;
-        let recipient: String = DeserializeExt::take_from_value::<D>(&mut fields, "recipient")?;
         let function: String = DeserializeExt::take_from_value::<D>(&mut fields, "function")?;
+        let action = BuiltinAction::from_json::<D>(&function, &mut fields)?;
+        if !matches!(action, BuiltinAction::Transfer { .. }) {
+            check_fields::<D::Error>(&value, |field| matches!(field, "body" | "authorization"))?;
+        }
         let body = BuiltinBody {
             network: DeserializeExt::take_from_value::<D>(&mut fields, "network")?,
             genesis: DeserializeExt::take_from_value::<D>(&mut fields, "genesis")?,
@@ -72,10 +162,9 @@ impl<N: Network> SignedBuiltin<N> {
             priority_fee: DeserializeExt::take_from_value::<D>(&mut fields, "priority_fee")?,
             salt: DeserializeExt::take_from_value::<D>(&mut fields, "salt")?,
             signer: BuiltinAddress::from_canonical_string(&signer).map_err(de::Error::custom)?,
-            recipient: BuiltinAddress::from_canonical_string(&recipient).map_err(de::Error::custom)?,
-            amount: DeserializeExt::take_from_value::<D>(&mut fields, "amount")?,
+            action,
         };
-        if body.function().map_err(de::Error::custom)?.name() != function {
+        if body.function_name().map_err(de::Error::custom)? != function {
             return Err(de::Error::custom("Built-in function does not match the address kinds"));
         }
         let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut value, "authorization")?;
@@ -84,5 +173,75 @@ impl<N: Network> SignedBuiltin<N> {
         }
         let authorization = BuiltinAuthorization::read_le(body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
         Ok(Self { body, authorization })
+    }
+}
+
+impl<N: Network> BuiltinAction<N> {
+    fn from_json<'de, D: Deserializer<'de>>(function: &str, fields: &mut Value) -> Result<Self, D::Error> {
+        fn t_address<'de, D: Deserializer<'de>>(fields: &mut Value, field: &str) -> Result<TAddress, D::Error> {
+            let encoded: String = DeserializeExt::take_from_value::<D>(fields, field)?;
+            let address: TAddress = encoded.parse().map_err(de::Error::custom)?;
+            if address.to_string() != encoded {
+                return Err(de::Error::custom("Noncanonical built-in t-address"));
+            }
+            Ok(address)
+        }
+
+        let (action, arguments): (_, &[_]) = match function {
+            "transfer_in" | "transfer" | "transfer_out" => {
+                let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
+                return Ok(Self::Transfer {
+                    recipient: BuiltinAddress::from_canonical_string(&recipient).map_err(de::Error::custom)?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                });
+            }
+            "bond_validator" => (
+                Self::BondValidator {
+                    withdrawal: t_address::<D>(fields, "withdrawal")?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                    commission: DeserializeExt::take_from_value::<D>(fields, "commission")?,
+                },
+                &["withdrawal", "amount", "commission"],
+            ),
+            "bond_public" => (
+                Self::BondPublic {
+                    validator: t_address::<D>(fields, "validator")?,
+                    withdrawal: t_address::<D>(fields, "withdrawal")?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                },
+                &["validator", "withdrawal", "amount"],
+            ),
+            "unbond_public" => (
+                Self::UnbondPublic {
+                    staker: t_address::<D>(fields, "staker")?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                },
+                &["staker", "amount"],
+            ),
+            "claim_unbond_public" => {
+                (Self::ClaimUnbondPublic { staker: t_address::<D>(fields, "staker")? }, &["staker"])
+            }
+            "set_validator_state" => {
+                (Self::SetValidatorState { is_open: DeserializeExt::take_from_value::<D>(fields, "is_open")? }, &[
+                    "is_open",
+                ])
+            }
+            _ => return Err(de::Error::custom("Invalid built-in function")),
+        };
+        check_fields::<D::Error>(fields, |field| {
+            matches!(
+                field,
+                "function"
+                    | "network"
+                    | "genesis"
+                    | "state_root"
+                    | "expires_at"
+                    | "base_fee"
+                    | "priority_fee"
+                    | "salt"
+                    | "signer"
+            ) || arguments.contains(&field)
+        })?;
+        Ok(action)
     }
 }

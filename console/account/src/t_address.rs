@@ -155,6 +155,11 @@ impl TAddress {
         Self(bytes)
     }
 
+    /// Returns whether this address commits to an ML-DSA-65 public key.
+    pub const fn is_ml_dsa_65(&self) -> bool {
+        self.0[0] == ML_DSA_65
+    }
+
     /// Returns the canonical binary address used as the transparent account key.
     pub const fn as_bytes(&self) -> &[u8; 33] {
         &self.0

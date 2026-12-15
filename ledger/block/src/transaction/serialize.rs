@@ -13,7 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{bytes::FramedTransaction, *};
+use super::{
+    builtin::serialize::{TransactionJson, check_fields},
+    bytes::FramedTransaction,
+    *,
+};
 
 impl<N: Network> Serialize for Transaction<N> {
     /// Serializes the transaction to a JSON-string or buffer.
@@ -66,7 +70,7 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
             // Deserialize the transaction into a JSON value.
-            let mut transaction = serde_json::Value::deserialize(deserializer)?;
+            let TransactionJson { value: mut transaction, duplicate } = TransactionJson::deserialize(deserializer)?;
             // Retrieve the transaction ID.
             let id: N::TransactionID = DeserializeExt::take_from_value::<D>(&mut transaction, "id")
                 .map_err(|err| de::Error::custom(format!("Failed to parse transaction ID: {err}")))?;
@@ -109,6 +113,12 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                         &mut transaction,
                         "builtin",
                     )?)?;
+                    if !matches!(signed.body.action, BuiltinAction::Transfer { .. }) {
+                        if let Some(duplicate) = duplicate {
+                            return Err(de::Error::custom(format!("Duplicate built-in field '{duplicate}'")));
+                        }
+                        check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id" | "builtin"))?;
+                    }
                     Transaction::from_builtin(signed).map_err(de::Error::custom)?
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),

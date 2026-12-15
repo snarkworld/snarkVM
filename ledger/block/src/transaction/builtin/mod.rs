@@ -14,7 +14,7 @@
 // limitations under the License.
 
 mod bytes;
-mod serialize;
+pub(super) mod serialize;
 
 use super::*;
 use console::{
@@ -34,6 +34,7 @@ use console::{
 const CALL_VERSION: u8 = 1;
 const CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
+const OPERATION_COST: u64 = 1_000;
 const LEGACY_AUTH: u8 = 0;
 const ML_DSA_65_AUTH: u8 = 1;
 const P521_AUTH: u8 = 2;
@@ -43,11 +44,22 @@ const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
 const P521_PUBLIC_KEY_SIZE: usize = 67;
 const P521_SIGNATURE_SIZE: usize = 132;
 
-/// An account in a built-in public transfer.
+/// An account in a built-in public call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinAddress<N: Network> {
     Legacy(Address<N>),
     Transparent(TAddress),
+}
+
+/// The typed arguments to a built-in public call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinAction<N: Network> {
+    Transfer { recipient: BuiltinAddress<N>, amount: u64 },
+    BondValidator { withdrawal: TAddress, amount: u64, commission: u8 },
+    BondPublic { validator: TAddress, withdrawal: TAddress, amount: u64 },
+    UnbondPublic { staker: TAddress, amount: u64 },
+    ClaimUnbondPublic { staker: TAddress },
+    SetValidatorState { is_open: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,26 +68,29 @@ enum BuiltinFunction {
     TransferIn = 0,
     Transfer = 1,
     TransferOut = 2,
+    BondValidator = 3,
+    BondPublic = 4,
+    UnbondPublic = 5,
+    ClaimUnbondPublic = 6,
+    SetValidatorState = 7,
 }
 
 impl BuiltinFunction {
-    /// The native operation cost in the M1 development schedule.
-    const fn operation_cost(self) -> u64 {
-        match self {
-            Self::TransferIn | Self::Transfer | Self::TransferOut => 1_000,
-        }
-    }
-
     const fn name(self) -> &'static str {
         match self {
             Self::TransferIn => "transfer_in",
             Self::Transfer => "transfer",
             Self::TransferOut => "transfer_out",
+            Self::BondValidator => "bond_validator",
+            Self::BondPublic => "bond_public",
+            Self::UnbondPublic => "unbond_public",
+            Self::ClaimUnbondPublic => "claim_unbond_public",
+            Self::SetValidatorState => "set_validator_state",
         }
     }
 }
 
-/// The canonical unsigned intent for a built-in public transfer.
+/// The canonical unsigned intent for a built-in public call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltinBody<N: Network> {
     pub network: u16,
@@ -86,12 +101,11 @@ pub struct BuiltinBody<N: Network> {
     pub priority_fee: u64,
     pub salt: [u8; 32],
     pub signer: BuiltinAddress<N>,
-    pub recipient: BuiltinAddress<N>,
-    pub amount: u64,
+    pub action: BuiltinAction<N>,
 }
 
 impl<N: Network> BuiltinBody<N> {
-    /// Returns the fee quote for the complete transaction under the M1 development schedule.
+    /// Returns the fee quote for the complete transaction under the development schedule.
     pub fn minimum_base_fee(&self) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
         let size = u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size())?;
@@ -101,7 +115,7 @@ impl<N: Network> BuiltinBody<N> {
             size.checked_mul(size).ok_or_else(|| anyhow!("Built-in storage charge overflow"))?
                 / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
         };
-        Ok(self.function()?.operation_cost() + storage_cost)
+        Ok(OPERATION_COST + storage_cost)
     }
 
     /// Returns the checked sum of the fees in microcredits.
@@ -116,12 +130,29 @@ impl<N: Network> BuiltinBody<N> {
         N::hash_bhp1024(&to_bits_le![INTENT_DOMAIN, self.to_bytes_le()?])
     }
 
+    /// Returns the native function name for this action and signer.
+    pub fn function_name(&self) -> Result<&'static str> {
+        Ok(self.function()?.name())
+    }
+
     fn function(&self) -> Result<BuiltinFunction> {
-        match (self.signer, self.recipient) {
-            (BuiltinAddress::Legacy(_), BuiltinAddress::Transparent(_)) => Ok(BuiltinFunction::TransferIn),
-            (BuiltinAddress::Transparent(_), BuiltinAddress::Transparent(_)) => Ok(BuiltinFunction::Transfer),
-            (BuiltinAddress::Transparent(_), BuiltinAddress::Legacy(_)) => Ok(BuiltinFunction::TransferOut),
-            (BuiltinAddress::Legacy(_), BuiltinAddress::Legacy(_)) => bail!("A built-in transfer requires a t-address"),
+        use BuiltinAction::*;
+        use BuiltinAddress::{Legacy, Transparent};
+
+        match (self.action, self.signer) {
+            (Transfer { recipient: Transparent(_), .. }, Legacy(_)) => Ok(BuiltinFunction::TransferIn),
+            (Transfer { recipient: Transparent(_), .. }, Transparent(_)) => Ok(BuiltinFunction::Transfer),
+            (Transfer { recipient: Legacy(_), .. }, Transparent(_)) => Ok(BuiltinFunction::TransferOut),
+            (Transfer { recipient: Legacy(_), .. }, Legacy(_)) => bail!("A built-in transfer requires a t-address"),
+            (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
+            (BondValidator { .. }, Transparent(address)) => {
+                ensure!(address.is_ml_dsa_65(), "Validator registration requires an ML-DSA-65 signer");
+                Ok(BuiltinFunction::BondValidator)
+            }
+            (BondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::BondPublic),
+            (UnbondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::UnbondPublic),
+            (ClaimUnbondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::ClaimUnbondPublic),
+            (SetValidatorState { .. }, Transparent(_)) => Ok(BuiltinFunction::SetValidatorState),
         }
     }
 
@@ -165,7 +196,7 @@ enum BuiltinAuthorization<N: Network> {
     P521 { public_key: [u8; P521_PUBLIC_KEY_SIZE], signature: [u8; P521_SIGNATURE_SIZE] },
 }
 
-/// A built-in public transfer with one authorization for the transfer and its fees.
+/// A built-in public call with one authorization for the action and its fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
@@ -181,7 +212,7 @@ impl<N: Network> SignedBuiltin<N> {
         Ok(Self { body, authorization: BuiltinAuthorization::Legacy(signature) })
     }
 
-    /// Signs a transfer from a P-521 transparent account.
+    /// Signs a public call from a P-521 transparent account.
     pub fn sign_p521(body: BuiltinBody<N>, key: &P521SigningKey) -> Result<Self> {
         body.validate()?;
         let public_key = p521_builtin_public_key(key);
@@ -193,7 +224,7 @@ impl<N: Network> SignedBuiltin<N> {
         Ok(Self { body, authorization: BuiltinAuthorization::P521 { public_key, signature } })
     }
 
-    /// Signs a transfer from an ML-DSA-65 transparent account.
+    /// Signs a public call from an ML-DSA-65 transparent account.
     pub fn sign_ml_dsa_65(body: BuiltinBody<N>, key: &MlDsa65SigningKey) -> Result<Self> {
         body.validate()?;
         let public_key = key.public_key();

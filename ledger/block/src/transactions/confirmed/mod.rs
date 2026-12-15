@@ -17,7 +17,7 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{Transaction, rejected::Rejected};
+use crate::{BuiltinAction, Transaction, rejected::Rejected};
 use console::{network::prelude::*, program::FINALIZE_ID_DEPTH, types::Field};
 use snarkvm_synthesizer_program::FinalizeOperation;
 
@@ -139,21 +139,27 @@ impl<N: Network> ConfirmedTransaction<N> {
         }
     }
 
-    /// Confirms a built-in transfer and its balance writes.
+    /// Confirms the fee and action writes of a built-in call.
     pub fn accepted_builtin(
         index: u32,
         transaction: Transaction<N>,
         operations: Vec<FinalizeOperation<N>>,
     ) -> Result<Self> {
-        ensure!(matches!(transaction, Transaction::Builtin(..)), "Expected a built-in transaction");
-        ensure!(
-            (1..=3).contains(&operations.len()) && operations.iter().all(Self::is_balance_write),
-            "Invalid built-in transfer operations"
-        );
+        let Transaction::Builtin(_, call) = &transaction else { bail!("Expected a built-in transaction") };
+        let count = match call.body.action {
+            BuiltinAction::Transfer { .. } => 1..=3,
+            BuiltinAction::BondValidator { .. } => 5..=7,
+            BuiltinAction::BondPublic { .. } => 4..=6,
+            BuiltinAction::UnbondPublic { .. } => 4..=10,
+            BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
+            BuiltinAction::SetValidatorState { .. } => 2..=2,
+        };
+        ensure!(count.contains(&operations.len()), "Invalid number of built-in finalize operations");
+        ensure!(operations.iter().all(Self::is_balance_write), "Invalid built-in finalize operation");
         Ok(Self::AcceptedBuiltin(index, transaction, operations))
     }
 
-    /// Records the original intent and its single fee debit after the transfer action fails.
+    /// Records the original intent and its single fee debit after the action fails.
     pub fn rejected_builtin(
         index: u32,
         transaction: Transaction<N>,

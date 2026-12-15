@@ -20,6 +20,7 @@ use snarkvm_console::{
     types::{Address, Field},
 };
 use snarkvm_ledger_block::{
+    BuiltinAction,
     BuiltinAddress,
     BuiltinBody,
     ConfirmedTransaction,
@@ -59,8 +60,10 @@ fn golden_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
-        recipient: BuiltinAddress::Transparent(GOLDEN_RECIPIENT.parse()?),
-        amount: 100_000_000,
+        action: BuiltinAction::Transfer {
+            recipient: BuiltinAddress::Transparent(GOLDEN_RECIPIENT.parse()?),
+            amount: 100_000_000,
+        },
     };
     Ok((body, key))
 }
@@ -69,7 +72,9 @@ fn golden_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
 fn golden_legacy_transfer_in() -> Result<()> {
     let (body, key) = golden_body()?;
     let BuiltinAddress::Legacy(signer) = body.signer else { bail!("Expected a legacy signer") };
-    let BuiltinAddress::Transparent(recipient) = body.recipient else { bail!("Expected a transparent recipient") };
+    let BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(recipient), amount } = body.action else {
+        bail!("Expected a transfer to a transparent recipient")
+    };
     let signer_bytes = signer.to_bytes_le()?;
     let genesis = CurrentField::from_u64(1).to_bytes_le()?;
     let state_root = CurrentField::from_u64(2).to_bytes_le()?;
@@ -112,7 +117,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
         "genesis": body.genesis.to_string(),
         "state_root": body.state_root.to_string(),
         "expires_at": body.expires_at,
-        "amount_microcredits": body.amount,
+        "amount_microcredits": amount,
         "base_fee_microcredits": body.base_fee,
         "priority_fee_microcredits": body.priority_fee,
         "salt_hex": hex(&body.salt),
@@ -135,7 +140,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
     assert_eq!(body.intent_field()?, intent);
     assert_eq!(body.minimum_base_fee()?, 1_389);
     let signed = SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED))?;
-    let signed_wire = [unsigned, authorization].concat();
+    let signed_wire = [unsigned, authorization.clone()].concat();
     assert_eq!(signed.to_bytes_le()?, signed_wire);
     assert_eq!(SignedBuiltin::from_bytes_le(&signed_wire)?, signed);
     let transaction = CurrentTransaction::from_builtin(signed)?;
@@ -145,10 +150,28 @@ fn golden_legacy_transfer_in() -> Result<()> {
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
     assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
     assert_eq!(bincode::deserialize::<CurrentTransaction>(&bincode::serialize(&transaction)?)?, transaction);
-    let json = serde_json::to_value(&transaction)?;
-    assert_eq!(json["type"], "builtin");
-    assert_eq!(json["builtin"]["body"]["function"], "transfer_in");
-    assert_eq!(serde_json::from_value::<CurrentTransaction>(json)?, transaction);
+    let expected_json = json!({
+        "type": "builtin",
+        "id": id,
+        "builtin": {
+            "body": {
+                "function": "transfer_in",
+                "network": 1,
+                "genesis": body.genesis,
+                "state_root": body.state_root,
+                "expires_at": 420,
+                "base_fee": 1_389,
+                "priority_fee": 7,
+                "salt": body.salt,
+                "signer": signer.to_string(),
+                "recipient": recipient.to_string(),
+                "amount": 100_000_000,
+            },
+            "authorization": authorization,
+        },
+    });
+    assert_eq!(transaction.to_string(), expected_json.to_string());
+    assert_eq!(serde_json::from_value::<CurrentTransaction>(expected_json)?, transaction);
 
     let leaf = transaction.to_leaf(&intent)?;
     assert_eq!(leaf, TransactionLeaf::new_builtin(intent));
@@ -200,7 +223,8 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let ml_dsa_address = TAddress::from_ml_dsa_65_public_key(&ml_dsa.public_key())?;
 
     body.signer = BuiltinAddress::Transparent(p521_address);
-    body.recipient = BuiltinAddress::Transparent(ml_dsa_address);
+    body.action =
+        BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(ml_dsa_address), amount: 100_000_000 };
     body.base_fee = body.minimum_base_fee()?;
     assert!(SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa).is_err());
     let transfer = SignedBuiltin::sign_p521(body.clone(), &p521)?;
@@ -213,7 +237,7 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
 
     body.signer = BuiltinAddress::Transparent(ml_dsa_address);
-    body.recipient = legacy;
+    body.action = BuiltinAction::Transfer { recipient: legacy, amount: 100_000_000 };
     body.base_fee = body.minimum_base_fee()?;
     assert!(SignedBuiltin::sign_p521(body.clone(), &p521).is_err());
     let transfer_out = SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa)?;
@@ -252,7 +276,7 @@ fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
     assert!(CurrentTransaction::from_bytes_le_unchecked(&bad_signature).is_err());
 
     assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
-    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 3), (195, 2), (228, 1)] {
+    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 8), (195, 2), (228, 1)] {
         let mut bad_wire = wire.clone();
         bad_wire[offset] = byte;
         assert!(CurrentTransaction::from_bytes_le(&bad_wire).is_err(), "Accepted byte {byte} at {offset}");
@@ -290,5 +314,146 @@ fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
     let mut json = serde_json::to_value(&transaction)?;
     json["builtin"]["body"]["amount"] = json!(1);
     assert!(serde_json::from_value::<CurrentTransaction>(json).is_err());
+    Ok(())
+}
+
+#[test]
+fn staking_arguments_and_authorization_are_canonical() -> Result<()> {
+    let (mut body, legacy) = golden_body()?;
+    let legacy_address = body.signer;
+    let mut scalar = [0; 66];
+    scalar[65] = 1;
+    let p521 = P521SigningKey::from_slice(&scalar)?;
+    let withdrawal = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521))?;
+    let ml_dsa = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let validator = TAddress::from_ml_dsa_65_public_key(&ml_dsa.public_key())?;
+    let amount = 100_000_000u64;
+    let amount_bytes = amount.to_le_bytes();
+    let cases = [
+        (
+            3,
+            "bond_validator",
+            BuiltinAction::BondValidator { withdrawal, amount, commission: 7 },
+            [&withdrawal.as_bytes()[..], &amount_bytes, &[7]].concat(),
+            json!({"withdrawal": withdrawal, "amount": amount, "commission": 7}),
+        ),
+        (
+            4,
+            "bond_public",
+            BuiltinAction::BondPublic { validator, withdrawal, amount },
+            [&validator.as_bytes()[..], withdrawal.as_bytes(), &amount_bytes].concat(),
+            json!({"validator": validator, "withdrawal": withdrawal, "amount": amount}),
+        ),
+        (
+            5,
+            "unbond_public",
+            BuiltinAction::UnbondPublic { staker: validator, amount },
+            [&validator.as_bytes()[..], &amount_bytes].concat(),
+            json!({"staker": validator, "amount": amount}),
+        ),
+        (
+            6,
+            "claim_unbond_public",
+            BuiltinAction::ClaimUnbondPublic { staker: validator },
+            validator.as_bytes().to_vec(),
+            json!({"staker": validator}),
+        ),
+        (
+            7,
+            "set_validator_state",
+            BuiltinAction::SetValidatorState { is_open: false },
+            vec![0],
+            json!({"is_open": false}),
+        ),
+        (
+            7,
+            "set_validator_state",
+            BuiltinAction::SetValidatorState { is_open: true },
+            vec![1],
+            json!({"is_open": true}),
+        ),
+    ];
+    for (tag, name, action, arguments, json_arguments) in cases {
+        body.action = action;
+        body.signer = legacy_address;
+        assert!(SignedBuiltin::sign_legacy(body.clone(), &legacy, &mut TestRng::from_seed(1)).is_err());
+
+        for is_p521 in [false, true] {
+            let signer = if is_p521 { withdrawal } else { validator };
+            body.signer = BuiltinAddress::Transparent(signer);
+            if tag == 3 && is_p521 {
+                assert!(SignedBuiltin::sign_p521(body.clone(), &p521).is_err());
+                continue;
+            }
+            body.base_fee = body.minimum_base_fee()?;
+            assert_eq!(body.function_name()?, name);
+            let expected_body = [
+                &[1, 1, 0][..],
+                &body.genesis.to_bytes_le()?,
+                &[tag],
+                &arguments,
+                &body.salt,
+                &body.state_root.to_bytes_le()?,
+                &420u32.to_le_bytes(),
+                &body.base_fee.to_le_bytes(),
+                &7u64.to_le_bytes(),
+                &[1],
+                signer.as_bytes(),
+            ]
+            .concat();
+            assert_eq!(body.to_bytes_le()?, expected_body);
+            assert_eq!(BuiltinBody::from_bytes_le(&expected_body)?, body);
+            let signed = if is_p521 {
+                SignedBuiltin::sign_p521(body.clone(), &p521)?
+            } else {
+                SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa)?
+            };
+            let transaction = CurrentTransaction::from_builtin(signed)?;
+            let wire = transaction.to_bytes_le()?;
+            assert_eq!(wire.len(), 34 + expected_body.len() + if is_p521 { 200 } else { 5262 });
+            let size = u64::try_from(wire.len())?;
+            assert_eq!(body.base_fee, 1_000 + if is_p521 { size } else { size * size / 5_000 });
+            assert_eq!(&wire[34..34 + expected_body.len()], expected_body);
+            assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
+            let json = serde_json::to_value(&transaction)?;
+            assert_eq!(json["builtin"]["body"]["function"], name);
+            for (key, expected) in json_arguments.as_object().ok_or_else(|| anyhow!("Expected an argument object"))? {
+                assert_eq!(&json["builtin"]["body"][key], expected);
+            }
+            assert_eq!(serde_json::from_value::<CurrentTransaction>(json.clone())?, transaction);
+            let mut extra_argument = json;
+            extra_argument["builtin"]["body"]["recipient"] = Value::Null;
+            assert!(serde_json::from_value::<CurrentTransaction>(extra_argument).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staking_rejects_duplicate_arguments_and_noncanonical_booleans() -> Result<()> {
+    let (mut body, _) = golden_body()?;
+    let key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    body.signer = BuiltinAddress::Transparent(TAddress::from_ml_dsa_65_public_key(&key.public_key())?);
+    body.action = BuiltinAction::SetValidatorState { is_open: true };
+    body.base_fee = body.minimum_base_fee()?;
+    let mut invalid = body.to_bytes_le()?;
+    invalid[36] = 2;
+    assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&invalid).is_err());
+
+    let transaction = CurrentTransaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(body, &key)?)?;
+    let json = transaction.to_string();
+    for replacement in
+        [r#""is_open":false,"is_open":true"#, r#""is_open":1"#, r#""is_open":true,"amount":0"#, r#""unexpected":true"#]
+    {
+        let invalid = json.replacen(r#""is_open":true"#, replacement, 1);
+        assert_ne!(invalid, json);
+        assert!(serde_json::from_str::<CurrentTransaction>(&invalid).is_err());
+    }
+    let mut invalid = serde_json::to_value(&transaction)?;
+    invalid["builtin"]["ignored"] = Value::Null;
+    assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
+    let mut invalid = serde_json::to_value(&transaction)?;
+    invalid["ignored"] = Value::Null;
+    assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err());
     Ok(())
 }

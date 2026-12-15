@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::{
-    builtin::{BuiltinOutcome, MAX_BUILTINS_PER_BLOCK},
+    builtin::{BuiltinOutcome, CREDITS_T_PROGRAM_ID, MAX_BUILTINS_PER_BLOCK},
     *,
 };
 
@@ -841,7 +841,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             aborted.push((transaction, reason.to_string()));
                             continue 'outer;
                         }
-                        let confirmed = match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                        let confirmed = match self
+                            .finalize_builtin(signed, state.block_height())
+                            .map_err(|e| e.to_string())?
+                        {
                             BuiltinOutcome::UnpayableFee => {
                                 aborted.push((transaction, "Insufficient public balance for built-in fee".to_string()));
                                 continue 'outer;
@@ -1076,6 +1079,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             // Note: This will abort the entire atomic batch.
                             _ => return Err("Expected execute transaction".to_string()),
                         };
+                        if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|height| state.block_height() >= height) {
+                            self.prepare_for_execution(state, store, execution).map_err(|error| error.to_string())?;
+                        }
                         // The finalize operation here involves calling 'update_key_value',
                         // and update the respective leaves of the finalize tree.
                         match process.finalize_execution(state, store, execution, fee.as_ref()) {
@@ -1186,13 +1192,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Ok(())
                     }
                     ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
-                        match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
                             BuiltinOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
                         }
                     }
                     ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
-                        match self.finalize_builtin(signed).map_err(|e| e.to_string())? {
+                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
                             BuiltinOutcome::Rejected(operation)
                                 if std::slice::from_ref(&operation) == finalize.as_slice() =>
                             {
@@ -1654,6 +1660,88 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect();
 
+        let bond_public = Identifier::from_str("bond_public")?;
+        let is_bond_public = |transition: &snarkvm_ledger_block::Transition<N>| {
+            transition.program_id() == &program_id && transition.function_name() == &bond_public
+        };
+        let transparent_committee_size = if N::CREDITS_T_STAKING_HEIGHT
+            .is_some_and(|height| state.block_height() >= height)
+            && (!bond_validator_addresses.is_empty() || execution.transitions().any(is_bond_public))
+        {
+            let transparent = TransparentStakes::read(store)?;
+            let program_edition = self.process().get_latest_edition_for_program(&program_id);
+            let bonded_mapping = Identifier::from_str("bonded")?;
+            let mut new_delegators = HashSet::new();
+            for transition in execution.transitions() {
+                let address_count = match (transition.is_bond_validator(), is_bond_public(transition)) {
+                    (true, _) => 1,
+                    (_, true) => 2,
+                    _ => continue,
+                };
+                let Some(arguments) = transition.outputs().first().and_then(|output| match output {
+                    Output::Future(_, Some(future)) => future.arguments().get(..address_count),
+                    _ => None,
+                }) else {
+                    indexed_finalize_bail!(
+                        Some((program_id, program_edition)),
+                        Some(*transition.function_name()),
+                        "Missing legacy staking finalize arguments"
+                    );
+                };
+                for (index, argument) in arguments.iter().enumerate() {
+                    let Argument::Plaintext(key @ Plaintext::Literal(Literal::Address(address), _)) = argument else {
+                        indexed_finalize_bail!(
+                            Some((program_id, program_edition)),
+                            Some(*transition.function_name()),
+                            "Invalid legacy staking address"
+                        );
+                    };
+                    if transparent.aliases.contains_key(address) {
+                        indexed_finalize_bail!(
+                            Some((program_id, program_edition)),
+                            Some(*transition.function_name()),
+                            "Legacy staking address '{address}' collides with a transparent staking identity"
+                        );
+                    }
+                    if index == 0
+                        && address_count == 2
+                        && store.get_value_speculative(program_id, bonded_mapping, key)?.is_none()
+                    {
+                        new_delegators.insert(*address);
+                    }
+                }
+            }
+            if !new_delegators.is_empty() {
+                let metadata_mapping = Identifier::from_str("metadata")?;
+                let count = |program, key| -> Result<usize> {
+                    match store.get_value_speculative(program, metadata_mapping, &key)? {
+                        Some(Value::Plaintext(Plaintext::Literal(Literal::U32(count), _))) => Ok(*count as usize),
+                        None => Ok(0),
+                        _ => bail!("Invalid delegator count for '{program}'"),
+                    }
+                };
+                let transparent_count = count(
+                    CREDITS_T_PROGRAM_ID.parse()?,
+                    Plaintext::from(Literal::U8(U8::new(TRANSPARENT_DELEGATOR_COUNT_KEY))),
+                )?;
+                if transparent_count > 0
+                    && count(program_id, LEGACY_DELEGATOR_COUNT_KEY.parse()?)?
+                        .saturating_add(transparent_count)
+                        .saturating_add(new_delegators.len())
+                        > MAX_DELEGATORS as usize
+                {
+                    indexed_finalize_bail!(
+                        Some((program_id, program_edition)),
+                        Some(bond_public),
+                        "Call to '{program_id}/bond_public' exceeds the delegator limit"
+                    );
+                }
+            }
+            transparent.members.len()
+        } else {
+            0
+        };
+
         // Check if we need to reject the execution if the number of new validators exceeds the maximum committee size.
         match bond_validator_addresses.is_empty() {
             false => {
@@ -1678,7 +1766,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 let num_new_validators =
                     bond_validator_addresses.into_iter().filter(|address| !committee_members.contains(address)).count();
                 // Compute the next committee size.
-                let next_committee_size = committee_members.len().saturating_add(num_new_validators);
+                let next_committee_size = committee_members
+                    .len()
+                    .saturating_add(num_new_validators)
+                    .saturating_add(transparent_committee_size);
                 // Determine the maximum committee size to use.
                 let max_committee_size = consensus_config_value!(N, MAX_CERTIFICATES, state.block_height())
                     .ok_or(anyhow!("Failed to retrieve the maximum committee size"))?;
@@ -1874,7 +1965,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         store.update_key_value(
                             program_id,
                             metadata_mapping,
-                            Plaintext::from_str("aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0")?,
+                            Plaintext::from_str(LEGACY_DELEGATOR_COUNT_KEY)?,
                             Value::from_str(&format!(
                                 "{}u32",
                                 bonded_balances.len().saturating_sub(committee.num_members())
@@ -1948,16 +2039,44 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let current_committee_map = store.get_mapping_speculative(program_id, committee_mapping)?;
                     // Retrieve the delegator mapping from storage.
                     let current_delegator_map = store.get_mapping_speculative(program_id, delegated_mapping)?;
-                    // Convert the committee mapping into a committee.
-                    let current_committee = committee_and_delegated_maps_into_committee(
-                        state.block_round(),
-                        current_committee_map,
-                        current_delegator_map,
-                    )?;
                     // Retrieve the bonded mapping from storage.
                     let current_bonded_map = store.get_mapping_speculative(program_id, bonded_mapping)?;
+                    let transparent = N::CREDITS_T_STAKING_HEIGHT
+                        .filter(|height| state.block_height() >= *height)
+                        .map(|_| TransparentStakes::read(store))
+                        .transpose()?;
+                    if let Some(transparent) = &transparent {
+                        transparent.ensure_disjoint(
+                            current_committee_map
+                                .iter()
+                                .chain(&current_delegator_map)
+                                .chain(&current_bonded_map)
+                                .filter_map(|(key, _)| match key {
+                                    Plaintext::Literal(Literal::Address(address), _) => Some(address),
+                                    _ => None,
+                                }),
+                        )?;
+                    }
+                    let active_transparent = transparent.as_ref().filter(|stakes| !stakes.members.is_empty());
                     // Convert the bonded map into stakers.
-                    let current_stakers = bonded_map_into_stakers(current_bonded_map)?;
+                    let legacy_stakers = bonded_map_into_stakers(current_bonded_map)?;
+                    let (current_committee, current_stakers) = match active_transparent {
+                        Some(transparent) => (
+                            transparent.union_committee(
+                                state.block_round(),
+                                legacy_committee_members(&current_committee_map, &current_delegator_map)?,
+                            )?,
+                            transparent.union_stakers(legacy_stakers)?,
+                        ),
+                        None => (
+                            committee_and_delegated_maps_into_committee(
+                                state.block_round(),
+                                current_committee_map,
+                                current_delegator_map,
+                            )?,
+                            legacy_stakers,
+                        ),
+                    };
 
                     // Ensure the committee matches the bonded mapping.
                     ensure_stakers_matches(&current_committee, &current_stakers)?;
@@ -1972,8 +2091,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let next_committee = to_next_committee(&current_committee, state.block_round(), &next_delegated)?;
 
                     // Construct the next committee map, the next bonded map, and the next delegated map.
-                    let (next_committee_map, next_bonded_map, next_delegated_map) =
-                        to_next_committee_bonded_delegated_map(&next_committee, &next_stakers, &next_delegated);
+                    let (legacy_maps, transparent_maps) = match active_transparent {
+                        Some(transparent) => {
+                            let (legacy, transparent) = split_mixed_staking_mappings(
+                                &next_committee,
+                                &next_stakers,
+                                &next_delegated,
+                                &transparent.aliases,
+                            )?;
+                            (legacy, Some(transparent))
+                        }
+                        None => {
+                            let (committee, bonded, delegated) =
+                                to_next_committee_bonded_delegated_map(&next_committee, &next_stakers, &next_delegated);
+                            (StakingMappings { committee, bonded, delegated }, None)
+                        }
+                    };
 
                     // Insert the next committee into storage.
                     store.committee_store().insert(state.block_height(), next_committee)?;
@@ -1985,8 +2118,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         let height = state.block_height();
                         let written = (|| -> Result<()> {
                             let history = History::new(N::ID, store.storage_mode());
-                            history.store_mapping(height, MappingName::Delegated, &next_delegated_map)?;
-                            history.store_mapping(height, MappingName::Bonded, &next_bonded_map)?;
+                            history.store_mapping(height, MappingName::Delegated, &legacy_maps.delegated)?;
+                            history.store_mapping(height, MappingName::Bonded, &legacy_maps.bonded)?;
                             let metadata_mapping = Identifier::from_str("metadata")?;
                             let metadata_map = store.get_mapping_speculative(program_id, metadata_mapping)?;
                             history.store_mapping(height, MappingName::Metadata, &metadata_map)?;
@@ -1996,7 +2129,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             let withdraw_mapping = Identifier::from_str("withdraw")?;
                             let withdraw_map = store.get_mapping_speculative(program_id, withdraw_mapping)?;
                             history.store_mapping(height, MappingName::Withdraw, &withdraw_map)?;
-                            let rewards = staking_rewards_historical_mapping(&current_stakers, &next_stakers);
+                            let mut rewards = staking_rewards_historical_mapping(&current_stakers, &next_stakers);
+                            if let Some(transparent) = active_transparent {
+                                rewards.retain(|address, _| !transparent.aliases.contains_key(address));
+                            }
                             history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
                             Ok(())
                         })();
@@ -2008,12 +2144,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Store the finalize operations for updating the committee and bonded mapping.
                     finalize_operations.extend(&[
                         // Replace the committee mapping in storage.
-                        store.replace_mapping(program_id, committee_mapping, next_committee_map)?,
+                        store.replace_mapping(program_id, committee_mapping, legacy_maps.committee)?,
                         // Replace the delegated mapping in storage.
-                        store.replace_mapping(program_id, delegated_mapping, next_delegated_map)?,
+                        store.replace_mapping(program_id, delegated_mapping, legacy_maps.delegated)?,
                         // Replace the bonded mapping in storage.
-                        store.replace_mapping(program_id, bonded_mapping, next_bonded_map)?,
+                        store.replace_mapping(program_id, bonded_mapping, legacy_maps.bonded)?,
                     ]);
+                    if let Some(mappings) = transparent_maps {
+                        let program_id = CREDITS_T_PROGRAM_ID.parse()?;
+                        finalize_operations.extend([
+                            store.replace_mapping(program_id, committee_mapping, mappings.committee)?,
+                            store.replace_mapping(program_id, delegated_mapping, mappings.delegated)?,
+                            store.replace_mapping(program_id, bonded_mapping, mappings.bonded)?,
+                        ]);
+                    }
 
                     // Set the block reward ratification flag.
                     is_block_reward_ratified = true;

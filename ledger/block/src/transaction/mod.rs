@@ -58,7 +58,7 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
-    /// The built-in transaction authorizes a native public transfer and its fees.
+    /// The built-in transaction authorizes a native public call and its fees.
     Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
 }
 

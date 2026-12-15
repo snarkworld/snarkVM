@@ -393,6 +393,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 // Append the certificate author.
                 signers.insert(certificate.author());
 
+                ensure!(
+                    !signers.iter().any(|signer| committee_lookback.t_members().contains_key(signer)),
+                    "Legacy certificate '{}' includes a transparent validator in round {round}",
+                    certificate.id()
+                );
                 // Ensure that the signers of the certificate reach the quorum threshold.
                 ensure!(
                     committee_lookback.is_quorum_threshold_reached(&signers),

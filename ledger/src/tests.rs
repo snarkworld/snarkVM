@@ -3930,7 +3930,7 @@ fn test_store_open_error_advice() {
 #[test]
 fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, p521_builtin_public_key};
-    use snarkvm_ledger_block::{BuiltinAddress, BuiltinBody, SignedBuiltin};
+    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
     use snarkvm_synthesizer::{
         CREDITS_T_PROGRAM_ID,
         program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait},
@@ -3971,8 +3971,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             priority_fee: 11,
             salt: [salt; 32],
             signer,
-            recipient,
-            amount,
+            action: BuiltinAction::Transfer { recipient, amount },
         };
         body.base_fee = body.minimum_base_fee()?;
         Ok(body)
