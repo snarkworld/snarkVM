@@ -26,7 +26,16 @@ use console::{
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{Deployment, Execution, Transaction};
-use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
+use snarkvm_synthesizer_program::{
+    CallDynamic,
+    CastType,
+    Command,
+    GetRecordDynamic,
+    Instruction,
+    Operand,
+    SignatureVerify,
+    SignatureVerifyVariant,
+};
 use snarkvm_synthesizer_snark::proof_size;
 
 pub type MinimumCost = u64;
@@ -722,6 +731,13 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `ecdsa.verify.p521.sha512` over that of
+// `ecdsa.verify.digest` (8.85 on an AWS c7i.4xlarge), rounded up to a multiple of 10,000.
+const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
+
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `mldsa65.verify` with a 32-byte message over that of
+// `ecdsa.verify.digest` (1.89 on an AWS c7i.4xlarge), rounded up to a multiple of 5,000.
+const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
@@ -803,6 +819,22 @@ fn cost_in_size<'a, N: Network>(
     })?;
     // Return the cost.
     Ok(base_cost.saturating_add(byte_multiplier.saturating_mul(size_of_operands)))
+}
+
+/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the message and the
+/// context.
+/// The signature and the public key have fixed sizes, so they are covered by the base cost.
+fn signature_verify_cost<N: Network, const VARIANT: u8>(
+    stack: &Stack<N>,
+    finalize_types: &FinalizeTypes<N>,
+    verify: &SignatureVerify<N, VARIANT>,
+) -> Result<u64> {
+    let base_cost = match SignatureVerifyVariant::new(VARIANT) {
+        SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+        SignatureVerifyVariant::MLDSA65 | SignatureVerifyVariant::MLDSA65Ctx => MLDSA65_VERIFY_BASE_COST,
+    };
+    let hashed = verify.operands().get(2..).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
+    cost_in_size(stack, finalize_types, hashed, HASH_PER_BYTE_COST, base_cost)
 }
 
 /// Returns the the cost of a command in a finalize scope.
@@ -1028,6 +1060,9 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
+        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
         }
@@ -1173,6 +1208,12 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
+        Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
+        Command::Instruction(Instruction::MLDSA65VerifyCtx(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
             // Ensure `mul` has exactly two operands.
@@ -1710,6 +1751,55 @@ finalize price:
         let v16_max_tx_size =
             consensus_config_value_by_version!(N, MAX_TRANSACTION_SIZE, ConsensusVersion::V16).unwrap();
         assert_eq!(execution_storage_cost::<N>(v16_max_tx_size as u64), V16_STORAGE_COST_MAX);
+    }
+
+    #[test]
+    fn test_signature_verify_cost() -> Result<()> {
+        // Each case is an (opcode, signature type, public key type, context operand, context size, base cost).
+        for (opcode, signature_type, public_key_type, context, context_bytes, base_cost) in [
+            ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", "", 0, ECDSA_VERIFY_P521_SHA512_BASE_COST),
+            ("mldsa65.verify", "[u8; 3309u32]", "[u8; 1952u32]", "", 0, MLDSA65_VERIFY_BASE_COST),
+            ("mldsa65.verify.ctx", "[u8; 3309u32]", "[u8; 1952u32]", " r2", 6, MLDSA65_VERIFY_BASE_COST),
+        ] {
+            let program = Program::<MainnetV0>::from_str(&format!(
+                r"
+program verify.aleo;
+
+function verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    async verify r0 r1 r2 r3 into r4;
+    output r4 as verify.aleo/verify.future;
+
+finalize verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    {opcode} r0 r1 r2{context} into r4;
+    {opcode} r0 r1 r3{context} into r5;
+"
+            ))?;
+            let process = Process::<MainnetV0>::load()?;
+            let stack = Stack::new(&process, &program)?;
+            let function_name = Identifier::from_str("verify")?;
+            let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
+            let finalize_types = stack.get_finalize_types(&function_name)?;
+            // Only the message (6 bytes, then 8 bytes) and the context are priced by their size.
+            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8]) {
+                let cost = cost_per_command(
+                    &stack,
+                    &finalize_types,
+                    command,
+                    ConsensusFeeVersion::V3,
+                    Some(ConsensusVersion::V25),
+                )?;
+                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * (message_bytes + context_bytes), "{command}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

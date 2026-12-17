@@ -627,6 +627,9 @@ impl<N: Network> RegisterTypes<N> {
                 ),
                 _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
             },
+            Opcode::MLDSA(opcode) => {
+                bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
+            }
             Opcode::Serialize(opcode) => Self::check_serialize_opcode(opcode, instruction)?,
             Opcode::Sign(_) => {
                 // Ensure the instruction has one destination register.
@@ -1025,6 +1028,10 @@ impl<N: Network> RegisterTypes<N> {
             ),
             "ecdsa.verify.sha3_512.eth" => ensure!(
                 matches!(instruction, Instruction::ECDSAVerifySha3_512Eth(..)),
+                "Instruction '{instruction}' is not for opcode '{opcode}'."
+            ),
+            "ecdsa.verify.p521.sha512" => ensure!(
+                matches!(instruction, Instruction::ECDSAVerifyP521Sha512(..)),
                 "Instruction '{instruction}' is not for opcode '{opcode}'."
             ),
             _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),

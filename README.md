@@ -2,9 +2,9 @@
 
 This fork of snarkVM adds transparent Aleo accounts, public transfers and staking on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
 
-At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal exercised all six combinations and checked replay from genesis through block 1,679.
+At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal for the SHA-256 prototype exercised all six combinations and checked replay from genesis through block 1,679.
 
-The account crate derives a 33-byte t-address as `scheme || SHA-256(scheme || public_key)`. Text output uses lowercase Bech32m with the prefix `aleot`.
+The account crate derives a 65-byte t-address as `scheme || BLAKE2b-512(scheme || public_key)`. The text form uses the Bech32m checksum and the prefix `aleot`. Its 116 characters exceed BIP-173’s 90-character limit, so decoders must allow that length. At 116 characters, four substitutions can preserve a valid checksum. Run the prototype on a fresh development ledger for this address format.
 
 | Account scheme | Tag | Public-key encoding | Constructor |
 | --- | --- | --- | --- |
@@ -19,9 +19,22 @@ Run the address conformance tests from the repository root.
 cargo test --locked -p snarkvm-console-account --test t_address
 ```
 
-The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrn6m0tjrx`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
+The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
 
-The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
+The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
+
+## ARC-0051 proof of concept
+
+The development VM runs `mldsa65.verify`, `mldsa65.verify.ctx` and `ecdsa.verify.p521.sha512` in finalize, constructors and views. V25 activates the opcodes and the 8,192-element array limit. The default development schedule activates V25 at height 28.
+
+The opcode tests cover NIST ACVP and Wycheproof vectors, ML-DSA contexts and both forms of a P-521 signature. They also feed signatures from the native T-address signers through the program opcodes with the original signing context or domain. The VM tests deploy programs across the V25 boundary, run their finalize scopes and check the stored results. [ARC-0051 proposal](https://github.com/aleo-labs-protocol/ARCs/pull/160)
+
+```sh
+cargo test --locked -p snarkvm-synthesizer-program --test lib -- \
+  instruction::ecdsa_p521:: instruction::mldsa65::
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-synthesizer --features dev-network \
+  --lib -- --include-ignored vm::tests::test_v25::
+```
 
 ## Public transfers on a development ledger
 
@@ -37,7 +50,7 @@ RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-net
   --lib test_builtin_public_transfers_on_local_ledger
 ```
 
-The companion snarkOS branch provides the wallet commands and the REST acceptance test. Start a funded, disposable network-1 devnet from genesis with that build. Run the following test once the nodes reach height 121. A ledger that crossed height 120 with an older build needs replay from genesis to create the mappings. The legacy key file contains an Aleo private key. The P-521 and ML-DSA-65 files contain a hex-encoded 66-byte scalar and 32-byte seed respectively.
+The companion snarkOS branch provides the wallet commands and the REST acceptance test. Start a funded, disposable network-1 devnet from genesis with that build. Run the following test once the nodes reach height 121. The legacy key file contains an Aleo private key. The P-521 and ML-DSA-65 files contain a hex-encoded 66-byte scalar and 32-byte seed respectively.
 
 ```sh
 cargo build --locked --features dev-network

@@ -33,7 +33,7 @@ const CREDITS_T_SCHEMA: &str = r"
 program credits_t.aleo;
 
 struct bond_state:
-    validator as [u8; 33u32];
+    validator as [u8; 65u32];
     microcredits as u64;
 
 struct unbond_state:
@@ -45,28 +45,28 @@ struct committee_state:
     commission as u8;
 
 mapping account:
-    key as [u8; 33u32].public;
+    key as [u8; 65u32].public;
     value as u64.public;
 
 mapping bonded:
-    key as [u8; 33u32].public;
+    key as [u8; 65u32].public;
     value as bond_state.public;
 
 mapping unbonding:
-    key as [u8; 33u32].public;
+    key as [u8; 65u32].public;
     value as unbond_state.public;
 
 mapping committee:
-    key as [u8; 33u32].public;
+    key as [u8; 65u32].public;
     value as committee_state.public;
 
 mapping delegated:
-    key as [u8; 33u32].public;
+    key as [u8; 65u32].public;
     value as u64.public;
 
 mapping withdraw:
-    key as [u8; 33u32].public;
-    value as [u8; 33u32].public;
+    key as [u8; 65u32].public;
+    value as [u8; 65u32].public;
 
 // The committee count is stored at 0u8 and the delegator count at 1u8.
 mapping metadata:
@@ -338,8 +338,8 @@ fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
     let Plaintext::Array(bytes, _) = value else {
         bail!("Invalid transparent address mapping value");
     };
-    ensure!(bytes.len() == 33, "Invalid transparent address mapping value length");
-    let mut address = [0; 33];
+    ensure!(bytes.len() == TAddress::SIZE_IN_BYTES, "Invalid transparent address mapping value length");
+    let mut address = [0; TAddress::SIZE_IN_BYTES];
     for (target, byte) in address.iter_mut().zip_eq(bytes) {
         let Plaintext::Literal(Literal::U8(value), _) = byte else {
             bail!("Invalid transparent address mapping key byte");
@@ -1325,9 +1325,18 @@ mod tests {
             "metadata",
             "pool"
         ]);
+        let address_type: console::program::PlaintextType<CurrentNetwork> =
+            format!("[u8; {}u32]", TAddress::SIZE_IN_BYTES).parse()?;
+        for name in ["account", "bonded", "unbonding", "committee", "delegated", "withdraw"] {
+            assert_eq!(program.get_mapping(&name.parse()?)?.key().plaintext_type(), &address_type);
+        }
+        assert_eq!(program.get_mapping(&"withdraw".parse()?)?.value().plaintext_type(), &address_type);
+        let validator = Identifier::<CurrentNetwork>::from_str("validator")?;
+        assert_eq!(program.get_struct(&"bond_state".parse()?)?.members().get(&validator), Some(&address_type));
         assert_eq!(program, Program::from_str(&program.to_string())?);
         Ok(())
     }
+
     #[test]
     fn test_native_staking_bond_and_withdrawal() -> Result<()> {
         let (vm, height) = staking_vm()?;

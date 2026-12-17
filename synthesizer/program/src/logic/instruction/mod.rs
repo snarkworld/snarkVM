@@ -156,6 +156,9 @@ pub enum Instruction<N: Network> {
     ECDSAVerifySha3_512Raw(ECDSAVerifySha3_512Raw<N>),
     /// Computes whether `signature` is valid for the given Ethereum `address` and `message` using ECDSA with SHA3-512 and raw inputs.
     ECDSAVerifySha3_512Eth(ECDSAVerifySha3_512Eth<N>),
+    /// Computes whether `signature` is a valid ECDSA signature over NIST P-521 for `public_key` on the SHA-512
+    /// digest of `message`, storing the outcome in `destination`.
+    ECDSAVerifyP521Sha512(ECDSAVerifyP521Sha512<N>),
     /// Gets a dynamic record entry.
     GetRecordDynamic(GetRecordDynamic<N>),
     /// Computes whether `first` is greater than `second` as a boolean, storing the outcome in `destination`.
@@ -262,6 +265,10 @@ pub enum Instruction<N: Network> {
     LessThan(LessThan<N>),
     /// Computes whether `first` is less than or equal to `second` as a boolean, storing the outcome in `destination`.
     LessThanOrEqual(LessThanOrEqual<N>),
+    /// Computes whether `signature` is a valid ML-DSA-65 signature on `message` under `public_key`.
+    MLDSA65Verify(MLDSA65Verify<N>),
+    /// Computes whether `signature` is a valid ML-DSA-65 signature on `message` under `public_key` with `context`.
+    MLDSA65VerifyCtx(MLDSA65VerifyCtx<N>),
     /// Computes `first` mod `second`, storing the outcome in `destination`.
     Modulo(Modulo<N>),
     /// Multiplies `first` with `second`, storing the outcome in `destination`.
@@ -484,6 +491,11 @@ macro_rules! instruction {
             CommitPED64Raw,
             CommitPED128Raw,
 
+            // New opcodes added in `ConsensusVersion::V25`
+            ECDSAVerifyP521Sha512,
+            MLDSA65Verify,
+            MLDSA65VerifyCtx,
+
             // New opcodes should be added here, with a comment on which consensus version they were added in.
         }}
     };
@@ -667,16 +679,61 @@ impl<N: Network> Instruction<N> {
 
     /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
     pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
-        // Only cast and serialize instructions may contain an explicit reference to an array.
-        // Calls may produce them, but they don't explicitly reference the type.
+        // Each instruction that declares a type must be checked here. The other instructions declare no array type.
         match self {
             Self::Cast(instruction) => instruction.cast_type().exceeds_max_array_size(max_array_size),
+            Self::CastLossy(instruction) => instruction.cast_type().exceeds_max_array_size(max_array_size),
+            Self::CallDynamic(instruction) => instruction
+                .operand_types()
+                .iter()
+                .chain(instruction.destination_types())
+                .any(|value_type| value_type.exceeds_max_array_size(max_array_size)),
+            Self::GetRecordDynamic(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
             Self::SerializeBits(instruction) => instruction.destination_type().exceeds_max_array_size(max_array_size),
             Self::SerializeBitsRaw(instruction) => {
                 instruction.destination_type().exceeds_max_array_size(max_array_size)
             }
             Self::DeserializeBits(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
             Self::DeserializeBitsRaw(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
+            // The native hash variants declare a bit array.
+            Self::HashKeccak256Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashKeccak256NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashKeccak384Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashKeccak384NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashKeccak512Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashKeccak512NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_256Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_256NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_384Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_384NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_512Native(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::HashSha3_512NativeRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
             _ => false,
         }
     }
@@ -708,7 +765,7 @@ mod tests {
         // Sanity check the number of instructions is unchanged.
         // Note that the number of opcodes **MUST NOT** exceed u16::MAX.
         assert_eq!(
-            129,
+            132,
             Instruction::<CurrentNetwork>::OPCODES.len(),
             "Update me if the number of instructions changes."
         );

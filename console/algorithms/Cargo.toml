@@ -52,9 +52,18 @@ version = "0.4"
 [dependencies.k256]
 workspace = true
 
+[dependencies.ml-dsa]
+workspace = true
+
+[dependencies.p521]
+workspace = true
+
 [dependencies.serde]
 workspace = true
 features = ["rc"]
+
+[dependencies.sha2]
+workspace = true
 
 [dependencies.smallvec]
 workspace = true
@@ -88,3 +97,5 @@ workspace = true
 features = [ "test-helpers" ]
 
 [features]
+# Helpers for tests. They are not part of the API, and semver does not cover them.
+test-helpers = [ ]

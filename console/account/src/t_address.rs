@@ -15,6 +15,7 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
+use blake2::{Blake2b512, Digest};
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature as MlDsaSignature, SigningKey, VerifyingKey};
 pub use p521::ecdsa::SigningKey as P521SigningKey;
 use p521::ecdsa::{
@@ -22,7 +23,6 @@ use p521::ecdsa::{
     VerifyingKey as P521VerifyingKey,
     signature::{MultipartSigner, MultipartVerifier},
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
     Deserialize,
@@ -49,6 +49,8 @@ use crate::{
     fmt,
 };
 
+const T_ADDRESS_BYTES: usize = 1 + 64;
+const T_ADDRESS_TEXT_LENGTH: usize = 116;
 const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleot");
 const ML_DSA_65: u8 = 0x01;
 const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
@@ -129,11 +131,14 @@ fn verify_p521_signature(key: &P521VerifyingKey, message: &[u8], domain: &[u8], 
     Ok(key.multipart_verify(&[domain, message], &parse_p521_signature(signature)?)?)
 }
 
-/// A V1 transparent address. Its 33 bytes contain the signature scheme and the digest of its tagged public key.
+/// A V1 transparent address containing a signature scheme and the BLAKE2b-512 digest of the tagged public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TAddress([u8; 33]);
+pub struct TAddress([u8; T_ADDRESS_BYTES]);
 
 impl TAddress {
+    /// The size of the canonical binary address in bytes.
+    pub const SIZE_IN_BYTES: usize = T_ADDRESS_BYTES;
+
     /// Derives an address from the FIPS 204 encoding of an ML-DSA-65 public key.
     pub fn from_ml_dsa_65_public_key(public_key: &[u8]) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
@@ -192,8 +197,8 @@ impl TAddress {
     }
 
     fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
-        let digest = Sha256::new().chain_update([scheme]).chain_update(public_key).finalize();
-        let mut bytes = [0; 33];
+        let digest = Blake2b512::new().chain_update([scheme]).chain_update(public_key).finalize();
+        let mut bytes = [0; T_ADDRESS_BYTES];
         bytes[0] = scheme;
         bytes[1..].copy_from_slice(&digest);
         Self(bytes)
@@ -210,15 +215,15 @@ impl TAddress {
     }
 
     /// Returns the canonical binary address used as the transparent account key.
-    pub const fn as_bytes(&self) -> &[u8; 33] {
+    pub const fn as_bytes(&self) -> &[u8; T_ADDRESS_BYTES] {
         &self.0
     }
 }
 
-impl TryFrom<[u8; 33]> for TAddress {
+impl TryFrom<[u8; T_ADDRESS_BYTES]> for TAddress {
     type Error = Error;
 
-    fn try_from(bytes: [u8; 33]) -> Result<Self> {
+    fn try_from(bytes: [u8; T_ADDRESS_BYTES]) -> Result<Self> {
         ensure!(matches!(bytes[0], ML_DSA_65 | P521), "Unsupported t-address scheme: {}", bytes[0]);
         Ok(Self(bytes))
     }
@@ -234,12 +239,12 @@ impl FromStr for TAddress {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        ensure!(text.len() == 65, "Expected a 65-character t-address");
+        ensure!(text.len() == T_ADDRESS_TEXT_LENGTH, "Expected a {T_ADDRESS_TEXT_LENGTH}-character t-address");
         let checked = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(text)?;
         ensure!(checked.hrp() == HRP, "Invalid t-address prefix");
-        // The 53 base32 symbols encode 264 address bits and one zero padding bit.
         checked.validate_segwit_padding()?;
-        let bytes = checked.byte_iter().collect_array().ok_or_else(|| anyhow!("Expected 33 t-address bytes"))?;
+        let bytes =
+            checked.byte_iter().collect_array().ok_or_else(|| anyhow!("Expected {T_ADDRESS_BYTES} t-address bytes"))?;
         Self::try_from(bytes)
     }
 }
@@ -252,13 +257,13 @@ impl ToBytes for TAddress {
 
 impl FromBytes for TAddress {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
-        let mut bytes = [0; 33];
+        let mut bytes = [0; T_ADDRESS_BYTES];
         reader.read_exact(&mut bytes)?;
         Self::try_from(bytes).map_err(|err| IoError::new(ErrorKind::InvalidData, err))
     }
 
     fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
-        Self::try_from(<[u8; 33]>::try_from(bytes)?)
+        Self::try_from(<[u8; T_ADDRESS_BYTES]>::try_from(bytes)?)
     }
 
     fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
@@ -281,7 +286,7 @@ impl<'de> Deserialize<'de> for TAddress {
         if deserializer.is_human_readable() {
             String::deserialize(deserializer)?.parse().map_err(de::Error::custom)
         } else {
-            FromBytesDeserializer::<Self>::deserialize(deserializer, "t-address", 33)
+            FromBytesDeserializer::<Self>::deserialize(deserializer, "t-address", T_ADDRESS_BYTES)
         }
     }
 }

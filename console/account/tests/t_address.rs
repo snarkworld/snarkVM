@@ -31,7 +31,7 @@ use snarkvm_console_account::{
 use snarkvm_console_network::MainnetV0;
 
 const PUBLIC_KEY: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
-const ADDRESS: &str = "aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrn6m0tjrx";
+const ADDRESS: &str = "aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d";
 
 #[test]
 fn nist_keygen_group_2_case_26() -> Result<()> {
@@ -41,6 +41,13 @@ fn nist_keygen_group_2_case_26() -> Result<()> {
     assert_eq!(&key.public_key(), PUBLIC_KEY);
     let address = TAddress::from_ml_dsa_65_public_key(PUBLIC_KEY)?;
     assert_eq!(address.to_string(), ADDRESS);
+    assert_eq!(
+        hex::encode(address.as_bytes()),
+        concat!(
+            "0169bcc444b32ba12a7365d828350cc96b8623a733f3ab62064ed80184564c7d04",
+            "ad644c81edced82444b2757ff79473ca90ddcbf8c711b6a41d28454f2edbe0c3",
+        )
+    );
     assert_eq!(ADDRESS.parse::<TAddress>()?, address);
     assert_eq!(ADDRESS.to_ascii_uppercase().parse::<TAddress>()?.to_string(), ADDRESS);
     assert!(ADDRESS.parse::<Address<MainnetV0>>().is_err());
@@ -89,10 +96,10 @@ fn ml_dsa_65_builtin_call_authorization() -> Result<()> {
 fn standalone_bytes_and_framed_reads() -> Result<()> {
     let address: TAddress = ADDRESS.parse()?;
     let raw = address.to_bytes_le()?;
-    assert_eq!(raw.len(), 33);
+    assert_eq!(raw.len(), 65);
     assert_eq!(raw[0], 1);
     assert_eq!(TAddress::from_bytes_le(&raw)?, address);
-    assert!(TAddress::from_bytes_le(&raw[..32]).is_err());
+    assert!(TAddress::from_bytes_le(&raw[..64]).is_err());
     let mut framed = raw.clone();
     framed.push(0xa5);
     assert!(TAddress::from_bytes_le(&framed).is_err());
@@ -112,13 +119,12 @@ fn invalid_text_is_rejected() -> Result<()> {
     let mut reserved_scheme = bytes.clone();
     reserved_scheme[0] = 0x03;
     for invalid in [
-        // The checksum is valid, but the final data symbol has nonzero padding.
-        "aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrnmxel875".to_owned(),
+        "aleot1q9d0xeneuar4fmugelgq6q4064amnnv8wr4qfychepjlx0xvchrn6m0tjrx".to_owned(),
         ADDRESS.replacen('q', "Q", 1),
-        ADDRESS.replacen("tjrx", "tjry", 1),
+        format!("{}q", &ADDRESS[..ADDRESS.len() - 1]),
         bech32::encode::<bech32::Bech32>(hrp, &bytes)?,
         bech32::encode::<bech32::Bech32m>(bech32::Hrp::parse("aleoz")?, &bytes)?,
-        bech32::encode::<bech32::Bech32m>(hrp, &bytes[..32])?,
+        bech32::encode::<bech32::Bech32m>(hrp, &bytes[..64])?,
         bech32::encode::<bech32::Bech32m>(hrp, &reserved_scheme)?,
     ] {
         assert!(invalid.parse::<TAddress>().is_err(), "{invalid}");
@@ -139,7 +145,7 @@ fn serde_uses_the_canonical_text_and_fixed_binary_forms() -> Result<()> {
 // The public point is the SEC 2 P-521 generator. The RFC 6979 signature was
 // generated with noble-curves and independently verified with OpenSSL.
 const P521_KEY_HEX: &str = "0200c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
-const P521_ADDRESS: &str = "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w";
+const P521_ADDRESS: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
 const CALL_BODY: &[u8] = b"t-address P-521 account fixture 0";
 const P521_SIG_HEX: &str = concat!(
     "0077ffa8d3b30f74697aa9e5f091344f37170ea27bf1b18fc0fb9e3ecf54ef654595f3c16176b03a2f51d7296b8af539287bd18e37fd70bec9ea8a5386eca9c51fab",
@@ -150,7 +156,13 @@ const P521_SIG_HEX: &str = concat!(
 fn p521_interoperability() -> Result<()> {
     let public_key = hex::decode(P521_KEY_HEX)?;
     let address = TAddress::from_p521_public_key(&public_key)?;
-    assert_eq!(address.as_bytes()[0], 0x02);
+    assert_eq!(
+        hex::encode(address.as_bytes()),
+        concat!(
+            "025efc3b7765793af67051682e42a051d9af23bf607f25f9688c8eb1c1c22d6749",
+            "688ee2112eba33e7af7e096eb78195f451fb60440091ea0f25330b5fdf4de70b",
+        )
+    );
     assert_eq!(address.to_string(), P521_ADDRESS);
     assert_eq!(P521_ADDRESS.parse::<TAddress>()?, address);
     assert_eq!(TAddress::from_bytes_le(address.as_bytes())?, address);

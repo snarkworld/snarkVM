@@ -38,7 +38,7 @@ type CurrentTransaction = Transaction<CurrentNetwork>;
 
 const LEGACY_TEST_KEY_SEED: u64 = 3;
 const LEGACY_SIGNATURE_RNG_SEED: u64 = 0x416c_656f;
-const GOLDEN_RECIPIENT: &str = "aleot1qgq5mdsnknhh0egjlhjg3l4xuufl37ks6glne7kf57659kzewcvhq8ukm5w";
+const GOLDEN_RECIPIENT: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
 
 fn hex(bytes: &[u8]) -> String {
     let digits = b"0123456789abcdef";
@@ -56,7 +56,7 @@ fn golden_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         genesis: CurrentField::from_u64(1).into(),
         state_root: CurrentField::from_u64(2).into(),
         expires_at: 420,
-        base_fee: 1_389,
+        base_fee: 1_421,
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
@@ -88,7 +88,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
         &body.salt,
         &state_root,
         &420u32.to_le_bytes(),
-        &1_389u64.to_le_bytes(),
+        &1_421u64.to_le_bytes(),
         &7u64.to_le_bytes(),
         &[0],
         &signer_bytes,
@@ -138,7 +138,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
 
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, 1_389);
+    assert_eq!(body.minimum_base_fee()?, 1_421);
     let signed = SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED))?;
     let signed_wire = [unsigned, authorization.clone()].concat();
     assert_eq!(signed.to_bytes_le()?, signed_wire);
@@ -160,7 +160,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
                 "genesis": body.genesis,
                 "state_root": body.state_root,
                 "expires_at": 420,
-                "base_fee": 1_389,
+                "base_fee": 1_421,
                 "priority_fee": 7,
                 "salt": body.salt,
                 "signer": signer.to_string(),
@@ -186,7 +186,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
     );
     assert_eq!(transaction.transitions().next_back(), None);
     assert_eq!(transaction.fee_transition(), None);
-    assert_eq!(*transaction.fee_amount()?, 1_396);
+    assert_eq!(*transaction.fee_amount()?, 1_428);
     let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
     let included = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![write])?;
     let receipt_wire = [&[4, 0, 0, 0, 0][..], &wire, &[1, 0], &write.to_bytes_le()?].concat();
@@ -273,9 +273,9 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let transaction = CurrentTransaction::from_builtin(transfer)?;
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 1);
-    assert_eq!(wire.len(), 429);
-    assert_eq!(body.base_fee, 1_429);
-    assert_eq!(wire[229], 2);
+    assert_eq!(wire.len(), 493);
+    assert_eq!(body.base_fee, 1_493);
+    assert_eq!(wire[293], 2);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
 
     body.signer = BuiltinAddress::Transparent(ml_dsa_address);
@@ -286,15 +286,15 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let transaction = CurrentTransaction::from_builtin(transfer_out)?;
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 2);
-    assert_eq!(wire.len(), 5_490);
-    assert_eq!(body.base_fee, 7_028);
-    assert_eq!(wire[228], 1);
+    assert_eq!(wire.len(), 5_522);
+    assert_eq!(body.base_fee, 7_098);
+    assert_eq!(wire[260], 1);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
     let json = serde_json::to_value(&transaction)?;
     assert_eq!(json["builtin"]["body"]["function"], "transfer_out");
     assert_eq!(serde_json::from_value::<CurrentTransaction>(json)?, transaction);
     let mut mutated = wire;
-    mutated[228] = 2;
+    mutated[260] = 2;
     assert!(CurrentTransaction::from_bytes_le(&mutated).is_err());
     Ok(())
 }
@@ -313,19 +313,19 @@ fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
     assert!(CurrentTransaction::from_bytes_le_unchecked(&bad_id).is_err());
 
     let mut bad_signature = wire.clone();
-    bad_signature[261] ^= 1;
+    bad_signature[293] ^= 1;
     assert!(CurrentTransaction::from_bytes_le(&bad_signature).is_err());
     assert!(CurrentTransaction::from_bytes_le_unchecked(&bad_signature).is_err());
 
     assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
-    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 11), (195, 2), (228, 1)] {
+    for (offset, byte) in [(1, 4), (34, 2), (35, 0), (69, 11), (227, 2), (260, 1)] {
         let mut bad_wire = wire.clone();
         bad_wire[offset] = byte;
         assert!(CurrentTransaction::from_bytes_le(&bad_wire).is_err(), "Accepted byte {byte} at {offset}");
     }
     let mut bad_claimed_address = wire.clone();
     let other_key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
-    bad_claimed_address[229..261].copy_from_slice(&Address::try_from(&other_key)?.to_bytes_le()?);
+    bad_claimed_address[261..293].copy_from_slice(&Address::try_from(&other_key)?.to_bytes_le()?);
     assert!(CurrentTransaction::from_bytes_le(&bad_claimed_address).is_err());
     let mut extra_byte = wire.clone();
     extra_byte.push(0);
@@ -682,13 +682,13 @@ fn legacy_delegation_destination_is_typed_and_bound_to_the_intent() -> Result<()
     let mut signed = sign(body.clone())?;
     let original = CurrentTransaction::from_builtin(signed.clone())?;
     let original_body = body.to_bytes_le()?;
-    assert_eq!(original_body[69], 0);
+    assert_eq!(original_body[101], 0);
     let mut invalid_kind = original_body;
-    invalid_kind[69] = 2;
+    invalid_kind[101] = 2;
     assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&invalid_kind).is_err());
 
     signed.body.action = BuiltinAction::BondLegacy { validator, withdrawal: transparent, amount: 123 };
-    assert_eq!(signed.body.to_bytes_le()?[69], 1);
+    assert_eq!(signed.body.to_bytes_le()?[101], 1);
     assert_ne!(signed.body.intent_field()?, body.intent_field()?);
     assert!(signed.verify().is_err());
     let other = CurrentTransaction::from_builtin(sign(signed.body.clone())?)?;
