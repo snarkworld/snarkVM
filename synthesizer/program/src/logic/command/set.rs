@@ -16,7 +16,7 @@
 use crate::{FinalizeOperation, FinalizeRegistersState, FinalizeStoreTrait, Opcode, Operand, StackTrait};
 use console::{
     network::prelude::*,
-    program::{Identifier, Value},
+    program::{Identifier, Literal, Plaintext, ProgramID, Value},
 };
 
 /// A set command, e.g. `set r1 into mapping[r0];`
@@ -86,6 +86,32 @@ impl<N: Network> Set<N> {
             super::static_mapping_key(stack, *stack.program_id(), self.mapping, key, registers.state().block_height())?;
         // Load the value operand as a plaintext.
         let value = Value::Plaintext(registers.load_plaintext(stack, self.value())?);
+
+        // Only the native alias payment may decrease a registered balance. Ordinary deposits remain valid.
+        if N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()
+            && N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| registers.state().block_height() >= h)
+            && *stack.program_id() == ProgramID::credits()
+            && self.mapping == Identifier::from_str("account")?
+            && matches!(key, Plaintext::Literal(Literal::Address(_), _))
+        {
+            let native = ProgramID::from_str("credits_t.aleo")?;
+            let aliases = Identifier::from_str("aliases")?;
+            if store.contains_mapping_speculative(&native, &aliases)?
+                && store.contains_key_speculative(native, aliases, &key)?
+            {
+                let previous = store.get_value_speculative(*stack.program_id(), self.mapping, &key)?;
+                let balance = |entry: &Value<N>| -> Result<u64> {
+                    match entry {
+                        Value::Plaintext(Plaintext::Literal(Literal::U64(amount), _)) => Ok(**amount),
+                        _ => bail!("Malformed credits balance"),
+                    }
+                };
+                ensure!(
+                    balance(&value)? >= previous.as_ref().map(balance).transpose()?.unwrap_or_default(),
+                    "Registered accounts require an alias proof for debits"
+                );
+            }
+        }
 
         // Update the value in storage, and return the finalize operation.
         store.update_key_value(*stack.program_id(), self.mapping, key, value)

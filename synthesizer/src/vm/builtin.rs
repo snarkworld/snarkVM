@@ -16,7 +16,8 @@
 use super::*;
 
 use console::{
-    account::TAddress,
+    account::{AliasRegistry, TAddress},
+    network::MerklePath,
     types::{Boolean, U32},
 };
 use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, SignedBuiltin};
@@ -72,10 +73,23 @@ mapping metadata:
 mapping pool:
     key as u8.public;
     value as u64.public;
+
+mapping aliases:
+    key as address.public;
+    value as [u8; 65u32].public;
+
+mapping alias_signers:
+    key as [u8; 65u32].public;
+    value as address.public;
+
+mapping alias_root:
+    key as u8.public;
+    value as field.public;
 ";
 
 /// The outcome of applying an authorized native transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
+    Unauthorized,
     UnpayableFee,
     Accepted(Vec<FinalizeOperation<N>>),
     Rejected(FinalizeOperation<N>),
@@ -107,8 +121,56 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
-    /// Creates the native mappings in schema order in the activation block.
+    /// Rebuilds the public witness from the sealed registry. No signing secret is required.
+    pub fn alias_witness(&self, owner: Address<N>) -> Result<(Field<N>, MerklePath<N, 32>)> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases disabled");
+        let stored = self
+            .finalize_store()
+            .get_value_confirmed(CREDITS_T_PROGRAM_ID.parse()?, "alias_root".parse()?, &count_key(0))?
+            .context("Alias registry is not frozen")?;
+        let (root, path) = self.alias_tree(Some(owner))?;
+        ensure!(stored == Value::from(Plaintext::from(Literal::Field(root))), "Alias registry root mismatch");
+        Ok((root, path.context("Unregistered alias owner")?))
+    }
+
+    // Storage iteration order is backend-dependent. The canonical key order is the owner's little-endian encoding.
+    fn alias_tree(&self, owner: Option<Address<N>>) -> Result<(Field<N>, Option<MerklePath<N, 32>>)> {
+        let entries = self.finalize_store().get_mapping_confirmed(CREDITS_T_PROGRAM_ID.parse()?, "aliases".parse()?)?;
+        let mut pairs = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let (Plaintext::Literal(Literal::Address(address), _), Value::Plaintext(value)) = (key, value) else {
+                bail!("Malformed account alias")
+            };
+            pairs.push((address.to_bytes_le()?, address, read_address(value)?));
+        }
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut leaves = Vec::with_capacity(pairs.len());
+        let mut index = None;
+        if !pairs.is_empty() {
+            let genesis = self.block_store().get_block_hash(0)?.context("Missing alias genesis")?;
+            for (_, address, signer) in pairs {
+                if owner == Some(address) {
+                    index = Some(leaves.len());
+                }
+                leaves.push(AliasRegistry::<N>::leaf(genesis, address, signer)?);
+            }
+        }
+        let tree = N::merkle_tree_psd::<32>(&leaves)?;
+        Ok((*tree.root(), index.map(|i| tree.prove(i, &leaves[i])).transpose()?))
+    }
+
+    /// Creates the native mappings at activation and seals the registry before the freeze block's transactions.
     pub(super) fn initialize_credits_t_mappings(&self, height: u32) -> Result<Vec<FinalizeOperation<N>>> {
+        if N::CREDITS_ALIAS_FREEZE_HEIGHT == Some(height) {
+            let (root, _) = self.alias_tree(None)?;
+            let op = self.finalize_store().insert_key_value(
+                CREDITS_T_PROGRAM_ID.parse()?,
+                "alias_root".parse()?,
+                count_key(0),
+                Value::from(Plaintext::from(Literal::Field(root))),
+            )?;
+            return Ok(vec![op]);
+        }
         if N::CREDITS_T_ACTIVATION_HEIGHT != Some(height) {
             return Ok(Vec::new());
         }
@@ -167,8 +229,37 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in transaction references an unknown canonical state root"
         );
         ensure!(*transaction.id() == transaction.to_root()?, "Incorrect built-in transaction ID");
+        ensure!(self.alias_authorized(signed, false)?, "Unauthorized account alias");
         Self::builtin_fee(signed)?;
         signed.verify()
+    }
+
+    // Admission reads confirmed state. Finalization must also see registrations earlier in this block.
+    fn alias_authorized(&self, signed: &SignedBuiltin<N>, speculative: bool) -> Result<bool> {
+        let BuiltinAddress::Legacy(owner) = signed.body.signer else { return Ok(true) };
+        if N::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+            return Ok(true);
+        }
+        let program = CREDITS_T_PROGRAM_ID.parse()?;
+        let store = self.finalize_store();
+        let lookup = |name: &str, key: &Plaintext<N>| -> Result<_> {
+            if speculative {
+                store.get_value_speculative(program, name.parse()?, key)
+            } else {
+                store.get_value_confirmed(program, name.parse()?, key)
+            }
+        };
+        let paired = lookup("aliases", &Plaintext::from(Literal::Address(owner)))?;
+        Ok(match signed.body.action {
+            BuiltinAction::RegisterAlias { replacement } => {
+                paired.is_none() && lookup("alias_signers", &t_key(&replacement))?.is_none()
+            }
+            BuiltinAction::TransferAlias { replacement, root, .. } => {
+                paired == Some(Value::from(t_key(&replacement)))
+                    && lookup("alias_root", &count_key(0))? == Some(Value::from(Plaintext::from(Literal::Field(root))))
+            }
+            _ => paired.is_none(),
+        })
     }
 
     /// Returns the checked native fee for a signed intent.
@@ -193,6 +284,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         match signed.body.action {
             BuiltinAction::Transfer { .. } => (),
+            BuiltinAction::RegisterAlias { .. } => {
+                ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height < h), "Alias registration closed")
+            }
+            BuiltinAction::TransferAlias { .. } => {
+                ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height > h), "Alias tree has not frozen")
+            }
             BuiltinAction::BondLegacy { .. }
             | BuiltinAction::UnbondLegacy { .. }
             | BuiltinAction::ClaimLegacy { .. } => {
@@ -232,6 +329,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Self::ensure_builtin_active(signed, height)?;
 
         let body = &signed.body;
+        if !self.alias_authorized(signed, true)? {
+            return Ok(BuiltinOutcome::Unauthorized);
+        }
         let account = Identifier::from_str("account")?;
         let payer_key = body.signer.mapping_key()?;
         let payer_balance = self.builtin_balance(ProgramID::credits(), account, &payer_key)?;
@@ -250,7 +350,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         store.atomic_checkpoint();
         let action = match &body.action {
-            BuiltinAction::Transfer { recipient, amount } => {
+            BuiltinAction::RegisterAlias { replacement } => {
+                self.finalize_registration(payer_key, replacement).map(Some)
+            }
+            BuiltinAction::Transfer { recipient, amount } | BuiltinAction::TransferAlias { recipient, amount, .. } => {
                 self.finalize_builtin_transfer(payer_key, recipient, account, balance_after_fee, *amount)
             }
             action => StakingFinalize::new(store, height).and_then(|mut staking| {
@@ -274,6 +377,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(error)
             }
         }
+    }
+
+    fn finalize_registration(&self, owner: Plaintext<N>, replacement: &TAddress) -> Result<Vec<FinalizeOperation<N>>> {
+        let program = CREDITS_T_PROGRAM_ID.parse()?;
+        let store = self.finalize_store();
+        let key = t_key(replacement);
+        Ok(vec![
+            store.insert_key_value(program, "aliases".parse()?, owner.clone(), Value::from(key.clone()))?,
+            store.insert_key_value(program, "alias_signers".parse()?, key, Value::from(owner))?,
+        ])
     }
 
     fn finalize_builtin_transfer(
@@ -929,7 +1042,7 @@ mod tests {
         let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
         let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing development transfer height")?;
         let staking = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing development staking height")?;
-        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 7);
+        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 10);
         Ok((vm, staking))
     }
 
@@ -964,7 +1077,7 @@ mod tests {
         let outcome = atomic_batch_scope!(vm.finalize_store(), {
             let outcome = vm.finalize_builtin(&signed, height)?;
             match &outcome {
-                BuiltinOutcome::UnpayableFee => (),
+                BuiltinOutcome::UnpayableFee | BuiltinOutcome::Unauthorized => (),
                 BuiltinOutcome::Accepted(operations) => {
                     let transaction = Transaction::from_builtin(signed.clone())?;
                     ConfirmedTransaction::accepted_builtin(0, transaction, operations.clone())?;
@@ -1322,7 +1435,10 @@ mod tests {
             "delegated",
             "withdraw",
             "metadata",
-            "pool"
+            "pool",
+            "aliases",
+            "alias_signers",
+            "alias_root"
         ]);
         let address_type: console::program::PlaintextType<CurrentNetwork> =
             format!("[u8; {}u32]", TAddress::SIZE_IN_BYTES).parse()?;
@@ -1359,6 +1475,42 @@ mod tests {
         for command in logic.commands() {
             command.finalize(&*stack, vm.finalize_store(), &mut registers)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_alias_registration_blocks_legacy_debits_only() -> Result<()> {
+        let Some(height) = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let (vm, _) = staking_vm()?;
+        let owner = TestSigner::legacy(290)?;
+        let other = TestSigner::legacy(291)?;
+        let new = TestSigner::ml_dsa(91);
+        let old = owner.builtin_address()?;
+        let peer = other.builtin_address()?;
+        set_balance(&vm, old, 100)?;
+        set_balance(&vm, peer, 50)?;
+        let credits = Program::credits()?;
+        let debit = |from: BuiltinAddress<CurrentNetwork>, to: BuiltinAddress<CurrentNetwork>| {
+            run_account_finalize(&vm, &credits, "transfer_public", height, vec![
+                Value::from(from.mapping_key()?),
+                Value::from(to.mapping_key()?),
+                Value::from(amount_value(5)),
+            ])
+        };
+        debit(old, peer)?;
+        vm.finalize_registration(old.mapping_key()?, &new.address()?)?;
+        assert!(debit(old, peer).is_err());
+        assert!(
+            run_account_finalize(&vm, &credits, "fee_public", height, vec![
+                Value::from(old.mapping_key()?),
+                Value::from(amount_value(1))
+            ])
+            .is_err()
+        );
+        assert_eq!(balance(&vm, old)?, 95);
+        debit(peer, old)?;
+        assert_eq!(balance(&vm, old)?, 100);
+        assert_eq!(balance(&vm, peer)?, 50);
         Ok(())
     }
 

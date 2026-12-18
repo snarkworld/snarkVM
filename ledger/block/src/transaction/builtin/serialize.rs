@@ -93,7 +93,7 @@ pub(crate) fn check_fields<E: de::Error>(value: &Value, allowed: impl Fn(&str) -
 impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
-        let mut authorization = Vec::with_capacity(body.authorization_size());
+        let mut authorization = Vec::with_capacity(body.authorization_size()?);
         self.authorization.write_le(body.signer, &mut authorization)?;
         let mut fields = json!({
             "function": body.function_name()?,
@@ -136,6 +136,13 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["staker"] = json!(staker);
                 fields["amount"] = json!(amount);
             }
+            BuiltinAction::RegisterAlias { replacement } => fields["replacement"] = json!(replacement),
+            BuiltinAction::TransferAlias { replacement, root, recipient, amount } => {
+                fields["replacement"] = json!(replacement);
+                fields["root"] = json!(root);
+                fields["recipient"] = json!(recipient.to_string());
+                fields["amount"] = json!(amount);
+            }
             BuiltinAction::ClaimLegacy { staker } => fields["staker"] = json!(staker),
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
@@ -164,10 +171,10 @@ impl<N: Network> SignedBuiltin<N> {
             return Err(de::Error::custom("Built-in function does not match the address kinds"));
         }
         let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut value, "authorization")?;
-        if bytes.len() != body.authorization_size() {
+        if bytes.len() != body.authorization_size().map_err(de::Error::custom)? {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
-        let authorization = BuiltinAuthorization::read_le(body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
+        let authorization = BuiltinAuthorization::read_le(&body, bytes.as_slice()).map_err(de::Error::custom)?;
         Ok(Self { body, authorization })
     }
 }
@@ -252,6 +259,26 @@ impl<N: Network> BuiltinAction<N> {
                 },
                 &["staker", "amount"],
             ),
+            "register_alias" => {
+                (Self::RegisterAlias { replacement: t_address::<D>(fields, "replacement")? }, &["replacement"])
+            }
+            "transfer_alias" => {
+                let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
+                let text: String = DeserializeExt::take_from_value::<D>(fields, "root")?;
+                let root: Field<N> = text.parse().map_err(de::Error::custom)?;
+                if root.to_string() != text {
+                    return Err(de::Error::custom("Noncanonical alias root"));
+                }
+                (
+                    Self::TransferAlias {
+                        replacement: t_address::<D>(fields, "replacement")?,
+                        root,
+                        recipient: BuiltinAddress::from_canonical_string(&recipient).map_err(de::Error::custom)?,
+                        amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                    },
+                    &["replacement", "root", "recipient", "amount"],
+                )
+            }
             "claim_legacy" => (Self::ClaimLegacy { staker: legacy_address::<N, D>(fields, "staker")? }, &["staker"]),
             _ => return Err(de::Error::custom("Invalid built-in function")),
         };

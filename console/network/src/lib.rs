@@ -171,6 +171,9 @@ pub trait Network:
     /// The activation height of native transparent credits on disposable development chains.
     const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(120) } else { None };
 
+    /// The first development block that rejects new pairs and seals the public account alias registry.
+    const CREDITS_ALIAS_FREEZE_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(160) } else { None };
+
     /// The first height at which transparent staking calls can settle on a development chain.
     const CREDITS_T_STAKING_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(240) } else { None };
 

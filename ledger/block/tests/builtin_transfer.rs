@@ -959,3 +959,71 @@ fn program_alias_signatures_bind_program_chain_and_deployment() -> Result<()> {
     assert!(ProgramOwner::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
     Ok(())
 }
+
+#[test]
+fn alias_dual_authorization_and_membership() -> Result<()> {
+    use snarkvm_console::account::AliasRegistry;
+    use snarkvm_synthesizer_snark::AliasStatement;
+    let rng = &mut TestRng::fixed(521);
+    let (mut body, old) = golden_body()?;
+    let owner = Address::try_from(&old)?;
+    let new = MlDsa65SigningKey::generate(rng);
+    let replacement = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    body.action = BuiltinAction::RegisterAlias { replacement };
+    if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+        assert!(body.to_bytes_le().is_err());
+        return Ok(());
+    }
+    assert!(SignedBuiltin::sign_legacy(body.clone(), &old, rng).is_err());
+    assert!(SignedBuiltin::register_alias(body.clone(), &PrivateKey::new(rng)?, &new, rng).is_err());
+    assert!(SignedBuiltin::register_alias(body.clone(), &old, &MlDsa65SigningKey::generate(rng), rng).is_err());
+    let signed = SignedBuiltin::register_alias(body.clone(), &old, &new, rng)?;
+    let bytes = signed.to_bytes_le()?;
+    assert_eq!(bytes[35], 11);
+    assert_eq!(SignedBuiltin::from_bytes_le(&bytes)?, signed);
+    for offset in [body.to_bytes_le()?.len() + 1, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bad).is_err());
+    }
+    let other = Address::try_from(&PrivateKey::new(rng)?)?;
+    let leaves = [other, owner]
+        .map(|a| AliasRegistry::<CurrentNetwork>::leaf(body.genesis, a, replacement))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let tree = CurrentNetwork::merkle_tree_psd::<32>(&leaves)?;
+    let root = *tree.root();
+    body.action =
+        BuiltinAction::TransferAlias { replacement, root, recipient: BuiltinAddress::Legacy(other), amount: 212 };
+    assert!(SignedBuiltin::transfer_alias(body.clone(), &new, &tree.prove(0, &leaves[0])?, rng).is_err());
+    let path = tree.prove(1, &leaves[1])?;
+    let signed = SignedBuiltin::transfer_alias(body.clone(), &new, &path, rng)?;
+    let mut bytes = signed.to_bytes_le()?;
+    assert_eq!(bytes[35], 12);
+    assert_eq!(SignedBuiltin::from_bytes_le(&bytes)?, signed);
+    let proof_start = bytes.len() - AliasStatement::<CurrentNetwork>::proof_size()?;
+    let proof = snarkvm_synthesizer_snark::Proof::<CurrentNetwork>::from_bytes_le(&bytes[proof_start..])?;
+    let mut statement = AliasStatement {
+        root,
+        leaf: leaves[1].clone().try_into().map_err(|_| anyhow!("Alias leaf length"))?,
+        intent: body.intent_field()?,
+    };
+    statement.verify(&proof)?;
+    statement.intent += CurrentField::one();
+    assert!(statement.verify(&proof).is_err());
+    statement.intent = body.intent_field()?;
+    statement.root += CurrentField::one();
+    assert!(statement.verify(&proof).is_err());
+    statement.root = root;
+    statement.leaf[0] += CurrentField::one();
+    assert!(statement.verify(&proof).is_err());
+    bytes[proof_start + 1] = 255;
+    assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+    let tx = CurrentTransaction::from_builtin(signed)?;
+    let json = serde_json::to_value(&tx)?;
+    assert_eq!(serde_json::from_value::<CurrentTransaction>(json.clone())?, tx);
+    let mut bad = json;
+    bad["builtin"]["body"]["extra"] = json!(1);
+    assert!(serde_json::from_value::<CurrentTransaction>(bad).is_err());
+    Ok(())
+}

@@ -31,6 +31,9 @@ type Varuna<N> = varuna::VarunaSNARK<<N as Environment>::PairingCurve, FiatShami
 mod certificate;
 pub use certificate::Certificate;
 
+mod alias;
+pub use alias::AliasStatement;
+
 mod proof;
 pub use proof::{Proof, proof_size};
 

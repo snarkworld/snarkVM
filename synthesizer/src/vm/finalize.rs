@@ -845,6 +845,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             .finalize_builtin(signed, state.block_height())
                             .map_err(|e| e.to_string())?
                         {
+                            BuiltinOutcome::Unauthorized => {
+                                aborted.push((transaction, "Unauthorized account alias".to_string()));
+                                continue 'outer;
+                            }
                             BuiltinOutcome::UnpayableFee => {
                                 aborted.push((transaction, "Insufficient public balance for built-in fee".to_string()));
                                 continue 'outer;

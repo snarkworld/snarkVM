@@ -69,6 +69,8 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             8 => BuiltinFunction::BondLegacy,
             9 => BuiltinFunction::UnbondLegacy,
             10 => BuiltinFunction::ClaimLegacy,
+            11 => BuiltinFunction::RegisterAlias,
+            12 => BuiltinFunction::TransferAlias,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -130,6 +132,13 @@ impl<N: Network> BuiltinAction<N> {
                 amount.write_le(writer)
             }
             Self::ClaimLegacy { staker } => staker.write_le(writer),
+            Self::RegisterAlias { replacement } => replacement.write_le(writer),
+            Self::TransferAlias { replacement, root, recipient, amount } => {
+                replacement.write_le(&mut writer)?;
+                root.write_le(&mut writer)?;
+                write_identity(recipient, &mut writer, true)?;
+                amount.write_le(writer)
+            }
         }
     }
 
@@ -166,15 +175,51 @@ impl<N: Network> BuiltinAction<N> {
             BuiltinFunction::UnbondLegacy => {
                 Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
             }
+            BuiltinFunction::RegisterAlias => Self::RegisterAlias { replacement: TAddress::read_le(reader)? },
+            BuiltinFunction::TransferAlias => Self::TransferAlias {
+                replacement: TAddress::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                recipient: read_identity(u8::read_le(&mut reader)?, &mut reader)?,
+                amount: u64::read_le(reader)?,
+            },
             BuiltinFunction::ClaimLegacy => Self::ClaimLegacy { staker: Address::read_le(reader)? },
         })
     }
 }
 
 impl<N: Network> BuiltinAuthorization<N> {
-    pub(super) fn read_le<R: Read>(signer: BuiltinAddress<N>, mut reader: R) -> IoResult<Self> {
+    pub(super) fn read_le<R: Read>(body: &BuiltinBody<N>, mut reader: R) -> IoResult<Self> {
         let tag = u8::read_le(&mut reader)?;
-        match (tag, signer) {
+        let read_ml = |r: &mut R| -> IoResult<_> {
+            Ok(Box::new(MlDsa65Authorization {
+                public_key: <[u8; ML_DSA_65_PUBLIC_KEY_SIZE]>::read_le(&mut *r)?,
+                signature: <[u8; ML_DSA_65_SIGNATURE_SIZE]>::read_le(r)?,
+            }))
+        };
+        match (tag, body.signer) {
+            (REGISTER_ALIAS_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::RegisterAlias { .. }) =>
+            {
+                Ok(Self::RegisterAlias(Signature::read_le(&mut reader)?, read_ml(&mut reader)?))
+            }
+            (TRANSFER_ALIAS_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::TransferAlias { .. }) =>
+            {
+                let auth = read_ml(&mut reader)?;
+                let mut bytes = vec![0u8; AliasStatement::<N>::proof_size().map_err(|e| error(e.to_string()))?];
+                reader.read_exact(&mut bytes)?;
+                // An alias proof always contains one circuit with one instance.
+                let mut header = bytes.as_slice();
+                if u8::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1
+                {
+                    return Err(error("Invalid alias proof header"));
+                }
+                let proof = Proof::read_le(bytes.as_slice())?;
+                if proof.to_bytes_le().map_err(|e| error(e.to_string()))? != bytes {
+                    return Err(error("Noncanonical alias proof"));
+                }
+                Ok(Self::TransferAlias(auth, Box::new(proof)))
+            }
             (LEGACY_AUTH, BuiltinAddress::Legacy(address)) => {
                 if Address::read_le(&mut reader)? != address {
                     return Err(error("Legacy authorization address does not match the signer"));
@@ -182,10 +227,7 @@ impl<N: Network> BuiltinAuthorization<N> {
                 Ok(Self::Legacy(Signature::read_le(reader)?))
             }
             (ML_DSA_65_AUTH, BuiltinAddress::Transparent(address)) if tag == address.as_bytes()[0] => {
-                Ok(Self::MlDsa65(Box::new(MlDsa65Authorization {
-                    public_key: <[u8; ML_DSA_65_PUBLIC_KEY_SIZE]>::read_le(&mut reader)?,
-                    signature: <[u8; ML_DSA_65_SIGNATURE_SIZE]>::read_le(reader)?,
-                })))
+                Ok(Self::MlDsa65(read_ml(&mut reader)?))
             }
             (P521_AUTH, BuiltinAddress::Transparent(address)) if tag == address.as_bytes()[0] => Ok(Self::P521 {
                 public_key: <[u8; P521_PUBLIC_KEY_SIZE]>::read_le(&mut reader)?,
@@ -197,6 +239,18 @@ impl<N: Network> BuiltinAuthorization<N> {
 
     pub(super) fn write_le<W: Write>(&self, signer: BuiltinAddress<N>, mut writer: W) -> IoResult<()> {
         match (self, signer) {
+            (Self::RegisterAlias(signature, auth), BuiltinAddress::Legacy(_)) => {
+                REGISTER_ALIAS_AUTH.write_le(&mut writer)?;
+                signature.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(writer)
+            }
+            (Self::TransferAlias(auth, proof), BuiltinAddress::Legacy(_)) => {
+                TRANSFER_ALIAS_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                proof.write_le(writer)
+            }
             (Self::Legacy(signature), BuiltinAddress::Legacy(address)) => {
                 LEGACY_AUTH.write_le(&mut writer)?;
                 address.write_le(&mut writer)?;
@@ -222,7 +276,7 @@ impl<N: Network> BuiltinAuthorization<N> {
 impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
         let body = BuiltinBody::read_le(&mut reader)?;
-        let authorization = BuiltinAuthorization::read_le(body.signer, reader)?;
+        let authorization = BuiltinAuthorization::read_le(&body, reader)?;
         Ok(Self { body, authorization })
     }
 }

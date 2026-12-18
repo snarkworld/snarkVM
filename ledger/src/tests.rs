@@ -4077,7 +4077,18 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         .filter(|op| matches!(op, FinalizeOperation::InitializeMapping(_)))
         .collect::<Vec<_>>();
     let schema = ledger.get_program(credits_t)?;
-    let expected_mappings = ["bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
+    let expected_mappings = [
+        "bonded",
+        "unbonding",
+        "committee",
+        "delegated",
+        "withdraw",
+        "metadata",
+        "pool",
+        "aliases",
+        "alias_signers",
+        "alias_root",
+    ];
     assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
     assert!(!ledger.vm.process().contains_program(&credits_t));
     let expected_initializers = schema
@@ -4379,6 +4390,161 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             balance(&reopened, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
             9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
         );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev-network")]
+#[test]
+fn test_frozen_account_alias_ledger() -> Result<()> {
+    use console::account::{AliasRegistry, MlDsa65SigningKey, TAddress};
+    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+
+    let rng = &mut TestRng::fixed(272);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.latest_block();
+    let replay = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None))?;
+    let start = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("missing activation")?;
+    let close = CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.context("missing freeze")?;
+    let owner = BuiltinAddress::Legacy(address);
+    let new_key = MlDsa65SigningKey::generate(rng);
+    let replacement = TAddress::from_ml_dsa_65_public_key(&new_key.public_key())?;
+    let recipient = BuiltinAddress::Legacy(Address::try_from(&PrivateKey::new(rng)?)?);
+    let balance = |chain: &CurrentLedger, identity: BuiltinAddress<CurrentNetwork>| -> Result<u64> {
+        match chain.vm.finalize_store().get_value_confirmed(
+            ProgramID::credits(),
+            "account".parse()?,
+            &identity.mapping_key()?,
+        )? {
+            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(amount), _))) => Ok(*amount),
+            None => Ok(0),
+            _ => bail!("Invalid balance"),
+        }
+    };
+    let body = |action, salt| -> Result<_> {
+        let mut request = BuiltinBody {
+            network: CurrentNetwork::ID,
+            genesis: genesis.hash(),
+            state_root: ledger.latest_state_root(),
+            expires_at: close + 30,
+            base_fee: 0,
+            priority_fee: 0,
+            salt: [salt; 32],
+            signer: owner,
+            action,
+        };
+        request.base_fee = request.minimum_base_fee()?;
+        Ok(request)
+    };
+    let next = |transactions, rng: &mut TestRng| -> Result<_> {
+        let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
+            &private_key,
+            vec![],
+            vec![],
+            transactions,
+            ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+            rng,
+        )?;
+        ledger.advance_to_next_block(&block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(block)
+    };
+    while ledger.latest_height() < start {
+        next(vec![], rng)?;
+    }
+    let initial = balance(&ledger, owner)?;
+    let registration = body(BuiltinAction::RegisterAlias { replacement }, 1)?;
+    let registration_fee = registration.total_fee()?;
+    let signed = SignedBuiltin::register_alias(registration, &private_key, &new_key, rng)?;
+    let register = Transaction::from_builtin(signed)?;
+    assert_eq!(register, serde_json::from_str(&serde_json::to_string(&register)?)?);
+    let second_owner = Address::try_from(&validators[1])?;
+    let second_key = MlDsa65SigningKey::generate(rng);
+    let second_id = TAddress::from_ml_dsa_65_public_key(&second_key.public_key())?;
+    let second_request = |replacement, salt| -> Result<_> {
+        let mut request = body(BuiltinAction::RegisterAlias { replacement }, salt)?;
+        request.signer = BuiltinAddress::Legacy(second_owner);
+        Ok(request)
+    };
+    let duplicate_signer = Transaction::from_builtin(SignedBuiltin::register_alias(
+        second_request(replacement, 6)?,
+        &validators[1],
+        &new_key,
+        rng,
+    )?)?;
+    let second = Transaction::from_builtin(SignedBuiltin::register_alias(
+        second_request(second_id, 7)?,
+        &validators[1],
+        &second_key,
+        rng,
+    )?)?;
+    let duplicate_owner = Transaction::from_builtin(SignedBuiltin::register_alias(
+        body(BuiltinAction::RegisterAlias { replacement: second_id }, 8)?,
+        &private_key,
+        &second_key,
+        rng,
+    )?)?;
+    let block = next(vec![register, duplicate_signer.clone(), duplicate_owner.clone(), second], rng)?;
+    assert_eq!(block.transactions().len(), 2);
+    assert_eq!(block.aborted_transaction_ids(), &[duplicate_signer.id(), duplicate_owner.id()]);
+    for denied in [duplicate_owner, duplicate_signer] {
+        assert!(ledger.check_transaction_basic(&denied, None, rng).is_err());
+    }
+    assert_eq!(balance(&ledger, owner)?, initial - registration_fee);
+    assert!(ledger.vm.alias_witness(address).is_err());
+    let old_payment =
+        body(BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(replacement), amount: 1 }, 2)?;
+    let legacy = Transaction::from_builtin(SignedBuiltin::sign_legacy(old_payment, &private_key, rng)?)?;
+    assert!(ledger.check_transaction_basic(&legacy, None, rng).is_err());
+    let third_key = MlDsa65SigningKey::generate(rng);
+    let third_id = TAddress::from_ml_dsa_65_public_key(&third_key.public_key())?;
+    let mut late = body(BuiltinAction::RegisterAlias { replacement: third_id }, 3)?;
+    let third_owner = Address::try_from(&validators[2])?;
+    late.signer = BuiltinAddress::Legacy(third_owner);
+    let late = Transaction::from_builtin(SignedBuiltin::register_alias(late, &validators[2], &third_key, rng)?)?;
+    while ledger.latest_height() < close - 2 {
+        next(vec![], rng)?;
+    }
+    ledger.check_transaction_basic(&late, None, rng)?;
+    next(vec![], rng)?;
+    assert!(ledger.check_transaction_basic(&late, None, rng).is_err());
+    next(vec![], rng)?;
+    assert!(ledger.check_transaction_basic(&late, None, rng).is_err());
+    assert!(ledger.vm.alias_witness(third_owner).is_err());
+    let (root, path) = replay.vm.alias_witness(address)?;
+    assert_eq!(ledger.vm.alias_witness(address)?, (root, path.clone()));
+    let mut pairs = [(address, replacement), (second_owner, second_id)];
+    if address.to_bytes_le()? > second_owner.to_bytes_le()? {
+        pairs.reverse();
+    }
+    let leaves = pairs
+        .into_iter()
+        .map(|(a, k)| AliasRegistry::<CurrentNetwork>::leaf(genesis.hash(), a, k))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(root, *CurrentNetwork::merkle_tree_psd::<32>(&leaves)?.root());
+    assert_eq!(replay.vm.alias_witness(second_owner)?.0, root);
+    let single = AliasRegistry::<CurrentNetwork>::leaf(genesis.hash(), address, replacement)?;
+    let fake = CurrentNetwork::merkle_tree_psd::<32>(std::slice::from_ref(&single))?;
+    let wrong_root = body(BuiltinAction::TransferAlias { replacement, root: *fake.root(), recipient, amount: 1 }, 9)?;
+    let forged = SignedBuiltin::transfer_alias(wrong_root, &new_key, &fake.prove(0, &single)?, rng)?;
+    assert!(ledger.check_transaction_basic(&Transaction::from_builtin(forged)?, None, rng).is_err());
+    let payment = body(BuiltinAction::TransferAlias { replacement, root, recipient, amount: 1_000_000 }, 4)?;
+    let fee = payment.total_fee()?;
+    let signed = SignedBuiltin::transfer_alias(payment, &new_key, &path, rng)?;
+    let tx = Transaction::from_builtin(signed)?;
+    assert_eq!(tx, serde_json::from_str(&serde_json::to_string(&tx)?)?);
+    assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
+    ledger.check_transaction_basic(&tx, None, rng)?;
+    let block = next(vec![tx.clone()], rng)?;
+    assert_eq!(block.transactions().len(), 1);
+    assert!(ledger.check_transaction_basic(&tx, None, rng).is_err());
+    for chain in [&ledger, &replay] {
+        assert_eq!(balance(chain, owner)?, initial - registration_fee - fee - 1_000_000);
+        assert_eq!(balance(chain, recipient)?, 1_000_000);
+        assert_eq!(balance(chain, BuiltinAddress::Transparent(replacement))?, 0);
+        assert_eq!(chain.vm.alias_witness(address)?.0, root);
     }
     Ok(())
 }

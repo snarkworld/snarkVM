@@ -114,10 +114,11 @@ impl<N: Network> AliasRegistry<N> {
         *self.tree.root()
     }
 
-    fn leaf(&self, owner: Address<N>, signer: TAddress) -> Result<Vec<Field<N>>> {
+    /// Canonical membership leaf shared by wallets, the ledger and the alias transaction circuit.
+    pub fn leaf(genesis: N::BlockHash, owner: Address<N>, signer: TAddress) -> Result<Vec<Field<N>>> {
         let mut bytes = b"aleo/pq/alias/leaf/v1".to_vec();
         N::ID.write_le(&mut bytes)?;
-        self.genesis.write_le(&mut bytes)?;
+        genesis.write_le(&mut bytes)?;
         owner.write_le(&mut bytes)?;
         signer.write_le(&mut bytes)?;
         bytes.to_bits_le().chunks(Field::<N>::size_in_data_bits()).map(Field::from_bits_le).collect()
@@ -134,7 +135,7 @@ impl<N: Network> AliasRegistry<N> {
         signer.verify_ml_dsa_65_with_context(pair.public_key.as_slice(), &body, REGISTER, pair.signature.as_slice())?;
         ensure!(self.entries.values().all(|entry| entry.signer != signer), "Signing key already registered");
         let index = self.tree.number_of_leaves();
-        self.tree.append(&[self.leaf(owner, signer)?])?;
+        self.tree.append(&[Self::leaf(self.genesis, owner, signer)?])?;
         self.entries.insert(owner, AliasEntry { index, signer, nonce: 0 });
         Ok(())
     }
@@ -157,7 +158,7 @@ impl<N: Network> AliasRegistry<N> {
         ensure!(TAddress::from_ml_dsa_65_public_key(public_key.as_slice())? == entry.signer, "Wrong alias key");
         let message = self.message(owner, entry.nonce, intent)?;
         Ok(AliasAuthorization {
-            path: self.tree.prove(entry.index, &self.leaf(owner, entry.signer)?)?,
+            path: self.tree.prove(entry.index, &Self::leaf(self.genesis, owner, entry.signer)?)?,
             public_key,
             signature: Box::new(sign_ml_dsa_65_with_context(key, &message, AUTHORIZE)?),
         })
@@ -166,7 +167,7 @@ impl<N: Network> AliasRegistry<N> {
     /// Verifies membership at the accepted root and consumes the owner's next nonce on success.
     pub fn authorize(&mut self, owner: Address<N>, intent: &[u8], proof: &AliasAuthorization<N>) -> Result<()> {
         let signer = TAddress::from_ml_dsa_65_public_key(proof.public_key.as_slice())?;
-        let leaf = self.leaf(owner, signer)?;
+        let leaf = Self::leaf(self.genesis, owner, signer)?;
         ensure!(N::verify_merkle_path_psd(&proof.path, &self.root(), &leaf), "Invalid alias membership");
         let entry = self.entries.get(&owner).ok_or_else(|| anyhow!("Unregistered owner"))?;
         let body = self.message(owner, entry.nonce, intent)?;

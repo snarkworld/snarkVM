@@ -64,6 +64,13 @@ const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 pub struct MlDsa65SigningKey(SigningKey<MlDsa65>);
 
 impl MlDsa65SigningKey {
+    /// Generates a fresh signing key and clears its temporary seed.
+    pub fn generate<R: crate::Rng + crate::CryptoRng>(rng: &mut R) -> Self {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self::from_seed(&seed)
+    }
+
     /// Derives a signing key from a 32-byte secret seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self(SigningKey::from_seed(seed.into()))
