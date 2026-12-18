@@ -239,10 +239,15 @@ impl<N: Network> Process<N> {
             timing_event!("Constructed the verifier inputs for a transition of {}", function.name());
 
             // Save the verifying key and its inputs.
+            let transparent = transition.is_transparent_transfer();
+            let key = if transparent {
+                stack.transparent_transfer_verifier(function.name())?
+            } else {
+                stack.get_verifying_key(function.name())?
+            };
             verifier_inputs
-                .entry(Locator::new(*stack.program_id(), *function.name()))
-                // Retrieve the verifying key, if it does not already exist.
-                .or_insert((stack.get_verifying_key(function.name())?, vec![]))
+                .entry((Locator::new(*stack.program_id(), *function.name()), transparent))
+                .or_insert((key, vec![]))
                 .1
                 .push(inputs);
             timing_event!("Stored the verifier inputs for a transition of {}", function.name());

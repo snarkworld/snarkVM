@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{CallOperator, FinalizeStoreTrait, Opcode, Operand, RegistersTrait, StackTrait};
+use crate::{CallOperator, FinalizeRegistersState, FinalizeStoreTrait, Opcode, Operand, StackTrait};
 use console::{
     network::prelude::*,
     program::{Register, Value},
@@ -83,7 +83,7 @@ impl<N: Network> GetOrUse<N> {
         &self,
         stack: &impl StackTrait<N>,
         store: &dyn FinalizeStoreTrait<N>,
-        registers: &mut impl RegistersTrait<N>,
+        registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<()> {
         // Determine the program ID and mapping name.
         let (program_id, mapping_name) = match self.mapping {
@@ -98,6 +98,8 @@ impl<N: Network> GetOrUse<N> {
 
         // Load the operand as a plaintext.
         let key = registers.load_plaintext(stack, self.key())?;
+        let key =
+            super::super::static_mapping_key(stack, program_id, mapping_name, key, registers.state().block_height())?;
 
         // Retrieve the value from storage as a literal.
         let value = match store.get_value_speculative(program_id, mapping_name, &key)? {

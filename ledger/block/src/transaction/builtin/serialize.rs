@@ -90,25 +90,6 @@ pub(crate) fn check_fields<E: de::Error>(value: &Value, allowed: impl Fn(&str) -
     Ok(())
 }
 
-impl<N: Network> BuiltinAddress<N> {
-    fn canonical_string(self) -> String {
-        match self {
-            Self::Legacy(address) => address.to_string(),
-            Self::Transparent(address) => address.to_string(),
-        }
-    }
-
-    fn from_canonical_string(encoded: &str) -> Result<Self> {
-        let address = if encoded.starts_with("aleot1") {
-            Self::Transparent(encoded.parse()?)
-        } else {
-            Self::Legacy(encoded.parse()?)
-        };
-        ensure!(address.canonical_string() == encoded, "Noncanonical built-in address");
-        Ok(address)
-    }
-}
-
 impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
@@ -123,11 +104,11 @@ impl<N: Network> SignedBuiltin<N> {
             "base_fee": body.base_fee,
             "priority_fee": body.priority_fee,
             "salt": body.salt,
-            "signer": body.signer.canonical_string(),
+            "signer": body.signer.to_string(),
         });
         match body.action {
             BuiltinAction::Transfer { recipient, amount } => {
-                fields["recipient"] = json!(recipient.canonical_string());
+                fields["recipient"] = json!(recipient.to_string());
                 fields["amount"] = json!(amount);
             }
             BuiltinAction::BondValidator { withdrawal, amount, commission } => {
@@ -148,7 +129,7 @@ impl<N: Network> SignedBuiltin<N> {
             BuiltinAction::SetValidatorState { is_open } => fields["is_open"] = json!(is_open),
             BuiltinAction::BondLegacy { validator, withdrawal, amount } => {
                 fields["validator"] = json!(validator);
-                fields["withdrawal"] = json!(withdrawal.canonical_string());
+                fields["withdrawal"] = json!(withdrawal.to_string());
                 fields["amount"] = json!(amount);
             }
             BuiltinAction::UnbondLegacy { staker, amount } => {

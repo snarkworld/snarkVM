@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{FinalizeOperation, FinalizeStoreTrait, Opcode, Operand, RegistersTrait, StackTrait};
+use crate::{FinalizeOperation, FinalizeRegistersState, FinalizeStoreTrait, Opcode, Operand, StackTrait};
 use console::{network::prelude::*, program::Identifier};
 
 /// A remove command, e.g. `remove mapping[r0];`
@@ -64,7 +64,7 @@ impl<N: Network> Remove<N> {
         &self,
         stack: &impl StackTrait<N>,
         store: &dyn FinalizeStoreTrait<N>,
-        registers: &mut impl RegistersTrait<N>,
+        registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<Option<FinalizeOperation<N>>> {
         // Ensure the mapping exists.
         if !store.contains_mapping_speculative(stack.program_id(), &self.mapping)? {
@@ -73,6 +73,8 @@ impl<N: Network> Remove<N> {
 
         // Load the key operand as a plaintext.
         let key = registers.load_plaintext(stack, self.key())?;
+        let key =
+            super::static_mapping_key(stack, *stack.program_id(), self.mapping, key, registers.state().block_height())?;
         // Update the value in storage, and return the finalize operation.
         store.remove_key_value(*stack.program_id(), self.mapping, &key)
     }

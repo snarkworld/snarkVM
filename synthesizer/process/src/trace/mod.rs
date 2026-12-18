@@ -118,7 +118,12 @@ impl<N: Network> Trace<N> {
         }
 
         // Construct the locator.
-        let locator = Locator::new(*transition.program_id(), *transition.function_name());
+        // A batch can include both circuit layouts under the same credits function.
+        let locator = if transition.is_transparent_transfer() {
+            Locator::new(*transition.program_id(), format!("{}_pq", transition.function_name()).parse()?)
+        } else {
+            Locator::new(*transition.program_id(), *transition.function_name())
+        };
         // Insert the assignment (and proving key if the entry does not exist), for the specified locator.
         self.transition_tasks.entry(locator).or_insert((proving_key, vec![])).1.push(assignment);
         // Insert the transition into the list.

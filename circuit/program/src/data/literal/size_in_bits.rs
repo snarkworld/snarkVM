@@ -19,6 +19,7 @@ impl<A: Aleo> Literal<A> {
     /// Returns the number of bits of this literal.
     pub fn size_in_bits(&self) -> U16<A> {
         let size = match self {
+            Self::Transparent(..) => console::TAddress::SIZE_IN_BYTES * 8,
             Self::Address(..) => console::Address::<A::Network>::size_in_bits(),
             Self::Boolean(..) => console::Boolean::<A::Network>::size_in_bits(),
             Self::Field(..) => console::Field::<A::Network>::size_in_bits(),

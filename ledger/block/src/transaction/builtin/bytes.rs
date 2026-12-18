@@ -15,27 +15,21 @@
 
 use super::*;
 
-impl<N: Network> BuiltinAddress<N> {
-    fn read_identity<R: Read>(kind: u8, reader: R) -> IoResult<Self> {
-        match kind {
-            0 => Ok(Self::Legacy(Address::read_le(reader)?)),
-            1 => Ok(Self::Transparent(TAddress::read_le(reader)?)),
-            _ => Err(error("Invalid built-in address kind")),
-        }
+fn read_identity<N: Network, R: Read>(kind: u8, reader: R) -> IoResult<BuiltinAddress<N>> {
+    match kind {
+        0 => Ok(BuiltinAddress::Legacy(Address::read_le(reader)?)),
+        1 => Ok(BuiltinAddress::Transparent(TAddress::read_le(reader)?)),
+        _ => Err(error("Invalid built-in address kind")),
     }
+}
 
-    fn write_identity<W: Write>(&self, writer: W) -> IoResult<()> {
-        match self {
-            Self::Legacy(address) => address.write_le(writer),
-            Self::Transparent(address) => address.write_le(writer),
-        }
+fn write_identity<N: Network, W: Write>(address: &BuiltinAddress<N>, mut writer: W, tagged: bool) -> IoResult<()> {
+    if tagged {
+        u8::from(matches!(address, BuiltinAddress::Transparent(_))).write_le(&mut writer)?;
     }
-
-    const fn kind(self) -> u8 {
-        match self {
-            Self::Legacy(_) => 0,
-            Self::Transparent(_) => 1,
-        }
+    match address {
+        BuiltinAddress::Legacy(address) => address.write_le(writer),
+        BuiltinAddress::Transparent(address) => address.write_le(writer),
     }
 }
 
@@ -52,8 +46,7 @@ impl<N: Network> ToBytes for BuiltinBody<N> {
         self.expires_at.write_le(&mut writer)?;
         self.base_fee.write_le(&mut writer)?;
         self.priority_fee.write_le(&mut writer)?;
-        self.signer.kind().write_le(&mut writer)?;
-        self.signer.write_identity(writer)
+        write_identity(&self.signer, writer, true)
     }
 }
 
@@ -85,7 +78,7 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
         let base_fee = u64::read_le(&mut reader)?;
         let priority_fee = u64::read_le(&mut reader)?;
         let signer_kind = u8::read_le(&mut reader)?;
-        let signer = BuiltinAddress::read_identity(signer_kind, reader)?;
+        let signer = read_identity(signer_kind, reader)?;
         let body = Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action };
         if body.function().map_err(|e| error(e.to_string()))? != function {
             return Err(error("Built-in function does not match the address kinds"));
@@ -108,7 +101,7 @@ impl<N: Network> BuiltinAction<N> {
     fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
             Self::Transfer { recipient, amount } => {
-                recipient.write_identity(&mut writer)?;
+                write_identity(recipient, &mut writer, false)?;
                 amount.write_le(writer)
             }
             Self::BondValidator { withdrawal, amount, commission } => {
@@ -129,8 +122,7 @@ impl<N: Network> BuiltinAction<N> {
             Self::SetValidatorState { is_open } => is_open.write_le(writer),
             Self::BondLegacy { validator, withdrawal, amount } => {
                 validator.write_le(&mut writer)?;
-                withdrawal.kind().write_le(&mut writer)?;
-                withdrawal.write_identity(&mut writer)?;
+                write_identity(withdrawal, &mut writer, true)?;
                 amount.write_le(writer)
             }
             Self::UnbondLegacy { staker, amount } => {
@@ -168,7 +160,7 @@ impl<N: Network> BuiltinAction<N> {
             BuiltinFunction::SetValidatorState => Self::SetValidatorState { is_open: bool::read_le(reader)? },
             BuiltinFunction::BondLegacy => Self::BondLegacy {
                 validator: TAddress::read_le(&mut reader)?,
-                withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
+                withdrawal: read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 amount: u64::read_le(reader)?,
             },
             BuiltinFunction::UnbondLegacy => {

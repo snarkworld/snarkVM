@@ -764,7 +764,7 @@ mod tests {
             signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
             action: BuiltinAction::Transfer {
                 recipient: BuiltinAddress::Transparent(
-                    "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl".parse()?,
+                    "aleo1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mect554c87".parse()?,
                 ),
                 amount: 100_000_000,
             },

@@ -19,7 +19,7 @@ impl<A: Aleo> Literal<A> {
     /// Returns the type name of the literal.
     pub fn to_type(&self) -> console::LiteralType {
         match self {
-            Self::Address(..) => console::LiteralType::Address,
+            Self::Address(..) | Self::Transparent(..) => console::LiteralType::Address,
             Self::Boolean(..) => console::LiteralType::Boolean,
             Self::Field(..) => console::LiteralType::Field,
             Self::Group(..) => console::LiteralType::Group,

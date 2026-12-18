@@ -30,7 +30,9 @@ use console::{
         Ciphertext,
         Identifier,
         InputID,
+        Literal,
         OutputID,
+        Plaintext,
         ProgramID,
         Record,
         Register,
@@ -512,6 +514,27 @@ impl<N: Network> Transition<N> {
     #[inline]
     pub fn is_credits(&self) -> bool {
         self.program_id.to_string() == "credits.aleo"
+    }
+
+    /// The recipient is the only input with a second trusted layout in the credits circuits.
+    pub fn transparent_recipient_index(program: &ProgramID<N>, function: &Identifier<N>) -> Option<usize> {
+        if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() || program != &ProgramID::credits() {
+            return None;
+        }
+        match function.to_string().as_str() {
+            "transfer_public" | "transfer_public_as_signer" => Some(0),
+            "transfer_private_to_public" => Some(1),
+            _ => None,
+        }
+    }
+
+    /// The public receiver determines which credits transfer circuit the proof must use.
+    pub fn is_transparent_transfer(&self) -> bool {
+        matches!(
+            Self::transparent_recipient_index(&self.program_id, &self.function_name)
+                .and_then(|index| self.inputs.get(index)),
+            Some(Input::Public(_, Some(Plaintext::Literal(Literal::Transparent(_), _))))
+        )
     }
 
     /// Returns `true` if this is a `bond_public` transition.

@@ -32,7 +32,7 @@ mod literal;
 pub use literal::{Cast, CastLossy, Literal};
 
 mod plaintext;
-pub use plaintext::Plaintext;
+pub use plaintext::{AccountAddress, Plaintext};
 
 mod record;
 pub use record::{Entry, Owner, Record};

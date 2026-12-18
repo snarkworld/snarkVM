@@ -31,7 +31,7 @@ use snarkvm_console_account::{
 use snarkvm_console_network::MainnetV0;
 
 const PUBLIC_KEY: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
-const ADDRESS: &str = "aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d";
+const ADDRESS: &str = "aleo1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxrgeav7v";
 
 #[test]
 fn nist_keygen_group_2_case_26() -> Result<()> {
@@ -115,7 +115,7 @@ fn standalone_bytes_and_framed_reads() -> Result<()> {
 #[test]
 fn invalid_text_is_rejected() -> Result<()> {
     let bytes = ADDRESS.parse::<TAddress>()?.to_bytes_le()?;
-    let hrp = bech32::Hrp::parse("aleot")?;
+    let hrp = bech32::Hrp::parse("aleo")?;
     let mut reserved_scheme = bytes.clone();
     reserved_scheme[0] = 0x03;
     for invalid in [
@@ -145,7 +145,7 @@ fn serde_uses_the_canonical_text_and_fixed_binary_forms() -> Result<()> {
 // The public point is the SEC 2 P-521 generator. The RFC 6979 signature was
 // generated with noble-curves and independently verified with OpenSSL.
 const P521_KEY_HEX: &str = "0200c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
-const P521_ADDRESS: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
+const P521_ADDRESS: &str = "aleo1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mect554c87";
 const CALL_BODY: &[u8] = b"t-address P-521 account fixture 0";
 const P521_SIG_HEX: &str = concat!(
     "0077ffa8d3b30f74697aa9e5f091344f37170ea27bf1b18fc0fb9e3ecf54ef654595f3c16176b03a2f51d7296b8af539287bd18e37fd70bec9ea8a5386eca9c51fab",
@@ -237,5 +237,76 @@ fn p521_rejects_high_s_and_malformed_signatures() -> Result<()> {
     for malformed in [high_s.as_slice(), &signature[..131], &trailing, &[0; 132], &[0xff; 132], der.as_bytes()] {
         assert!(address.verify_p521_builtin_call(&public_key, CALL_BODY, malformed).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn shared_prefix_wallet_addresses() -> Result<()> {
+    use snarkvm_console_account::{PaymentAddress, ZAddress};
+    type Destination = PaymentAddress<MainnetV0>;
+    let legacy = "aleo1wvgwnqvy46qq0zemj0k6sfp3zv0mp77rw97khvwuhac05yuwscxqmfyhwf";
+    let short = TAddress::from_ml_dsa_65_public_key(PUBLIC_KEY)?;
+    let long = ZAddress::new(short, [0x11; 1184])?;
+    let text = long.to_string();
+    for (encoded, length) in [(legacy.to_string(), 63), (short.to_string(), 115), (text.clone(), 2010)] {
+        assert_eq!(encoded.len(), length);
+        assert!(encoded.starts_with("aleo1"));
+        let destination = encoded.parse::<Destination>()?;
+        assert_eq!(destination.to_string(), encoded);
+        assert_eq!(destination.private_destination().is_ok(), length == 2010);
+        assert_eq!(destination.signing_identity(), (length != 63).then_some(short));
+    }
+    assert_eq!(text.parse::<ZAddress>()?, long);
+    assert_eq!(&text[2003..], "gf0qluw");
+    // A valid Bech32m checksum over nonzero trailing padding.
+    let padded = format!("{}f5e52pu", &text[..2003]);
+    bech32::primitives::decode::CheckedHrpstring::new::<snarkvm_console_account::LongBech32m>(&padded)?;
+    assert!(padded.parse::<Destination>().is_err());
+    assert_eq!(text.parse::<Destination>()?.private_destination()?, &long);
+    assert_eq!(long.to_bytes_le()?.len(), 1249);
+    assert_eq!(ZAddress::from_bytes_le(&long.to_bytes_le()?)?, long);
+    assert_eq!(bincode::serialize(&long)?, long.to_bytes_le()?);
+    assert_eq!(bincode::deserialize::<ZAddress>(&long.to_bytes_le()?)?, long);
+    assert_eq!(serde_json::from_str::<ZAddress>(&serde_json::to_string(&long)?)?, long);
+    assert!(text[..115].parse::<Destination>().is_err());
+    assert!(text.parse::<TAddress>().is_err());
+    assert!(text.parse::<Address<MainnetV0>>().is_err());
+    assert!(text[..2009].parse::<Destination>().is_err());
+    assert!(text.replacen('q', "Q", 1).parse::<Destination>().is_err());
+    assert!(text.replacen('q', "p", 1).parse::<Destination>().is_err());
+    let mut bytes = long.to_bytes_le()?;
+    bytes.push(0);
+    assert!(ZAddress::from_bytes_le(&bytes).is_err());
+    bytes[0] = 3;
+    assert!(ZAddress::from_bytes_le(&bytes[..1249]).is_err());
+    assert!(ZAddress::new(short, [0xff; 1184]).is_err());
+    let mut boundary = [0; 1184];
+    boundary[1149..1152].copy_from_slice(&[0, 0x0d, 0xd0]);
+    boundary[1152..].fill(0xff);
+    assert_eq!(ZAddress::new(short, boundary)?.encryption_key(), &boundary);
+    for (index, mask) in [(1149, 1), (1150, 0x10)] {
+        let mut malformed = boundary;
+        malformed[index] |= mask;
+        assert!(ZAddress::new(short, malformed).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_binding_authenticates_the_complete_destination() -> Result<()> {
+    use snarkvm_console_account::{Field, ZAddress};
+    let genesis = Field::<MainnetV0>::from_u64(23).into();
+    let maya = MlDsa65SigningKey::from_seed(&[14; 32]);
+    let other = MlDsa65SigningKey::from_seed(&[15; 32]);
+    let owner = TAddress::from_ml_dsa_65_public_key(&maya.public_key())?;
+    let old = ZAddress::new(owner, [0x11; 1184])?;
+    let rotated = ZAddress::new(owner, [0x22; 1184])?;
+    let signature = old.sign_binding::<MainnetV0>(genesis, 1, &maya)?;
+    old.verify_binding::<MainnetV0>(genesis, 1, owner, &maya.public_key(), &signature)?;
+    assert!(old.sign_binding::<MainnetV0>(genesis, 1, &other).is_err());
+    assert!(rotated.verify_binding::<MainnetV0>(genesis, 1, owner, &maya.public_key(), &signature).is_err());
+    assert!(old.verify_binding::<MainnetV0>(genesis, 2, owner, &maya.public_key(), &signature).is_err());
+    assert!(old.verify_binding::<MainnetV0>(Default::default(), 1, owner, &maya.public_key(), &signature).is_err());
+    assert!(old.verify_binding::<MainnetV0>(genesis, 1, ADDRESS.parse()?, &maya.public_key(), &signature).is_err());
     Ok(())
 }

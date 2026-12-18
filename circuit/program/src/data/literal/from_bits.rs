@@ -38,6 +38,9 @@ impl<A: Aleo> Literal<A> {
             15 => Literal::Signature(Box::new(Signature::from_bits_le(literal))),
             16 => Literal::String(StringType::from_bits_le(literal)),
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_le(literal))),
+            18 if literal.len() == console::TAddress::SIZE_IN_BYTES * 8 => {
+                Self::transparent(std::array::from_fn(|i| U8::from_bits_le(&literal[8 * i..8 * i + 8])))
+            }
             18.. => A::halt(format!("Failed to initialize literal variant {} from bits (LE)", variant.eject_value())),
         }
     }
@@ -64,6 +67,9 @@ impl<A: Aleo> Literal<A> {
             15 => Literal::Signature(Box::new(Signature::from_bits_be(literal))),
             16 => Literal::String(StringType::from_bits_be(literal)),
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_be(literal))),
+            18 if literal.len() == console::TAddress::SIZE_IN_BYTES * 8 => {
+                Self::transparent(std::array::from_fn(|i| U8::from_bits_be(&literal[8 * i..8 * i + 8])))
+            }
             18.. => A::halt(format!("Failed to initialize literal variant {} from bits (BE))", variant.eject_value())),
         }
     }
@@ -93,6 +99,47 @@ mod tests {
         // Circuit::reset();
         // assert!(std::panic::catch_unwind(|| Literal::from_bits_be(&expected.variant(), &expected.to_bits_le()).eject_value()).is_err());
         Circuit::reset();
+    }
+
+    #[test]
+    fn test_native_address_constraints() -> Result<()> {
+        type N = <Circuit as Environment>::Network;
+        if <N as console::Network>::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+            let valid = console::TAddress::try_from([1; console::TAddress::SIZE_IN_BYTES])?;
+            let literal = console::Literal::<N>::Transparent(valid);
+            assert!(literal.to_string().parse::<console::Literal<N>>().is_err());
+            assert!(console::Literal::<N>::from_bits_le(18, &literal.to_bits_le()).is_err());
+            return Ok(());
+        }
+        for mode in [Mode::Public, Mode::Private] {
+            let mut constraints = None;
+            for tag in [0, 1, 2, 3, 5, 130] {
+                Circuit::reset();
+                let mut bytes = [0xa7; console::TAddress::SIZE_IN_BYTES];
+                bytes[0] = tag;
+                let bits = bytes
+                    .iter()
+                    .flat_map(|&byte| U8::<Circuit>::new(mode, console::U8::new(byte)).to_bits_le())
+                    .collect::<Vec<_>>();
+                let before = Circuit::num_constraints();
+                let literal = Literal::from_bits_le(&U8::constant(console::U8::new(18)), &bits);
+                let count = Circuit::num_constraints() - before;
+                assert!(count > 0);
+                assert_eq!(*constraints.get_or_insert(count), count);
+                let valid = matches!(tag, 1 | 2);
+                assert_eq!(Circuit::is_satisfied(), valid);
+                if valid {
+                    let expected = console::Literal::<N>::Transparent(console::TAddress::try_from(bytes)?);
+                    assert_eq!(literal.eject_value(), expected);
+                    assert_eq!(literal.to_bits_le().eject_value(), expected.to_bits_le());
+                    assert_eq!(literal.to_bits_be().eject_value(), expected.to_bits_be());
+                    assert_eq!(literal.to_type(), LiteralType::Address);
+                    check_serialization(literal);
+                }
+            }
+        }
+        Circuit::reset();
+        Ok(())
     }
 
     fn run_serialization_test(mode: Mode) {

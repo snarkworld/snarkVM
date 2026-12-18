@@ -97,7 +97,7 @@ use snarkvm_algorithms::{
     srs::{UniversalProver, UniversalVerifier},
 };
 use snarkvm_console_algorithms::{BHP512, BHP1024, Poseidon2, Poseidon4, Poseidon8};
-use snarkvm_console_collections::merkle_tree::{MerklePath, MerkleTree};
+use snarkvm_console_collections::merkle_tree::MerkleTree;
 use snarkvm_console_types::{Field, Group, GroupWindowTable, Scalar};
 use snarkvm_curves::PairingEngine;
 
@@ -106,7 +106,7 @@ use snarkvm_algorithms::polycommit::kzg10::UniversalParams;
 use indexmap::IndexMap;
 use std::sync::{Arc, OnceLock};
 
-pub use snarkvm_console_collections::merkle_tree::MerkleTreeState;
+pub use snarkvm_console_collections::merkle_tree::{MerklePath, MerkleTreeState};
 
 /// A helper type for the BHP Merkle tree.
 pub type BHPMerkleTree<N, const DEPTH: u8> = MerkleTree<N, BHP1024<N>, BHP512<N>, DEPTH>;

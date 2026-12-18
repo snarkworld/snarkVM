@@ -36,6 +36,7 @@ impl<A: Aleo> ToBits for &Literal<A> {
     fn write_bits_le(&self, vec: &mut Vec<Boolean<A>>) {
         match self {
             Literal::Address(literal) => literal.write_bits_le(vec),
+            Literal::Transparent(bytes) => bytes.iter().for_each(|byte| byte.write_bits_le(vec)),
             Literal::Boolean(literal) => literal.write_bits_le(vec),
             Literal::Field(literal) => literal.write_bits_le(vec),
             Literal::Group(literal) => literal.write_bits_le(vec),
@@ -60,6 +61,7 @@ impl<A: Aleo> ToBits for &Literal<A> {
     fn write_bits_be(&self, vec: &mut Vec<Boolean<A>>) {
         match self {
             Literal::Address(literal) => literal.write_bits_be(vec),
+            Literal::Transparent(bytes) => bytes.iter().for_each(|byte| byte.write_bits_be(vec)),
             Literal::Boolean(literal) => literal.write_bits_be(vec),
             Literal::Field(literal) => literal.write_bits_be(vec),
             Literal::Group(literal) => literal.write_bits_be(vec),

@@ -75,6 +75,7 @@ impl<N: Network> Transaction<N> {
         // Compute the transaction ID
         let transaction_id = *Self::transaction_tree(deployment_tree, Some(&fee))?.root();
         // Ensure the owner signed the correct transaction ID.
+        deployment.check_alias(&owner)?;
         ensure!(owner.verify(deployment_id), "Attempted to create a deployment transaction with an invalid owner");
         // Ensure the owner matches the program owner in the deployment, if it exists.
         if let Some(program_owner) = deployment.program_owner() {

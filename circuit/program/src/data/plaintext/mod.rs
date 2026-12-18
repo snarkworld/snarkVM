@@ -32,6 +32,37 @@ use crate::{Access, Ciphertext, Identifier, Literal, Visibility};
 use snarkvm_circuit_network::Aleo;
 use snarkvm_circuit_types::{Address, Boolean, Field, Scalar, U8, U16, U32, environment::prelude::*};
 
+/// A constrained account input. The fixed circuit shape is independent of the scheme.
+#[derive(Clone)]
+pub struct AccountAddress<A: Aleo>(Plaintext<A>);
+
+impl<A: Aleo> AccountAddress<A> {
+    /// Checks the scheme and constrains the legacy payload only when its tag is zero.
+    pub fn from_tagged_plaintext(input: &Plaintext<A>) -> Result<Self> {
+        let Plaintext::Array(bytes, _) = input else { bail!("Expected a tagged account") };
+        ensure!(bytes.len() == console::AccountAddress::<A::Network>::SIZE_IN_BYTES, "Invalid account key length");
+        ensure!(
+            bytes.iter().all(|byte| matches!(byte, Plaintext::Literal(Literal::U8(_), _))),
+            "Expected account bytes"
+        );
+        let bits = input.to_bits_raw_le();
+        let (tag, payload) = bits.split_at(8);
+        // Tags 0, 1 and 2 are the only encodings. A transparent digest is opaque.
+        Boolean::assert_bits_are_zero(&tag[2..]);
+        A::assert(!(&tag[0] & &tag[1]))?;
+        let legacy = !(&tag[0] | &tag[1]);
+        // The inactive group check uses the identity. Field decoding also enforces zero padding.
+        let selected: Vec<_> = payload.iter().map(|bit| &legacy & bit).collect();
+        let _ = Address::<A>::from_bits_le(&selected);
+        Ok(Self(input.clone()))
+    }
+
+    /// Returns the validated program input.
+    pub fn to_tagged_plaintext(&self) -> &Plaintext<A> {
+        &self.0
+    }
+}
+
 #[derive(Clone)]
 pub enum Plaintext<A: Aleo> {
     /// A plaintext literal.
@@ -424,6 +455,56 @@ mod tests {
             OnceCell::new(),
         ));
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::Circuit;
+    use snarkvm_utilities::{TestRng, Uniform};
+
+    #[test]
+    fn test_account_address_constraints() -> Result<()> {
+        type N = <Circuit as Environment>::Network;
+        let mut rng = TestRng::fixed(61);
+        let legacy = console::AccountAddress::<N>::Legacy(Uniform::rand(&mut rng));
+        let mut valid = legacy.to_tagged_plaintext()?.as_byte_array()?;
+        let mut invalid = valid.clone();
+        invalid[64] = 1;
+        let mut cases = vec![(valid.clone(), true), (invalid, false)];
+        valid[1..].fill(0xff);
+        cases.push((valid.clone(), false));
+        for tag in [1, 2, 3, 255] {
+            valid[0] = tag;
+            cases.push((valid.clone(), tag == 1 || tag == 2));
+        }
+        for mode in [Mode::Public, Mode::Private] {
+            let mut constraints = None;
+            for (bytes, valid) in &cases {
+                Circuit::reset();
+                let key = console::Plaintext::<N>::Array(
+                    bytes
+                        .iter()
+                        .map(|&b| console::Plaintext::from(console::Literal::U8(console::U8::new(b))))
+                        .collect(),
+                    Default::default(),
+                );
+                assert_eq!(console::AccountAddress::from_tagged_plaintext(&key).is_ok(), *valid);
+                let input = Plaintext::<Circuit>::new(mode, key.clone());
+                let before = Circuit::num_constraints();
+                let checked = AccountAddress::from_tagged_plaintext(&input)?;
+                let count = Circuit::num_constraints() - before;
+                assert!(count > 0);
+                assert_eq!(*constraints.get_or_insert(count), count);
+                assert_eq!(Circuit::is_satisfied(), *valid);
+                if *valid {
+                    assert_eq!(checked.to_tagged_plaintext().eject_value(), key);
+                }
+            }
+        }
+        Circuit::reset();
         Ok(())
     }
 }

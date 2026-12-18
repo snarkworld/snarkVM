@@ -30,6 +30,9 @@ impl<A: Aleo> ToFields for &Literal<A> {
     /// Returns the literal as a list of base field elements.
     fn to_fields(&self) -> Vec<Self::Field> {
         match self {
+            Literal::Transparent(..) => {
+                self.to_bits_le().chunks(A::BaseField::size_in_data_bits()).map(Field::from_bits_le).collect()
+            }
             Literal::Address(literal) => vec![literal.to_field()],
             Literal::Boolean(literal) => vec![Field::from_boolean(literal)],
             Literal::Field(literal) => vec![literal.clone()],

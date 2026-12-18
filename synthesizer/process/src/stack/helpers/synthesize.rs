@@ -32,6 +32,32 @@ impl<N: Network> Stack<N> {
             return Ok(());
         }
 
+        self.synthesize_function::<A, R>(function_name, false, rng)
+    }
+
+    /// Builds the local transfer circuit from the credits program and a canonical sample.
+    /// Its keys never replace the legacy keys loaded from network parameters.
+    pub fn synthesize_transparent_transfer<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
+        &self,
+        function_name: &Identifier<N>,
+        rng: &mut R,
+    ) -> Result<()> {
+        ensure!(
+            Transition::transparent_recipient_index(self.program_id(), function_name).is_some(),
+            "Unsupported transparent transfer circuit"
+        );
+        if self.transparent_transfers.read().contains_key(function_name) {
+            return Ok(());
+        }
+        self.synthesize_function::<A, R>(function_name, true, rng)
+    }
+
+    fn synthesize_function<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
+        &self,
+        function_name: &Identifier<N>,
+        transparent: bool,
+        rng: &mut R,
+    ) -> Result<()> {
         // Retrieve the program ID.
         let program_id = self.program_id();
         // Retrieve the function input types.
@@ -47,7 +73,7 @@ impl<N: Network> Stack<N> {
         // Compute the burner address.
         let burner_address = Address::try_from(&burner_private_key)?;
         // Sample the inputs.
-        let inputs = input_types
+        let mut inputs = input_types
             .iter()
             .map(|input_type| match input_type {
                 ValueType::ExternalRecord(locator) => {
@@ -59,6 +85,12 @@ impl<N: Network> Stack<N> {
                 _ => self.sample_value(&burner_address, &input_type.into(), rng),
             })
             .collect::<Result<Vec<_>>>()?;
+        if transparent {
+            let sample = console::account::TAddress::try_from([1; console::account::TAddress::SIZE_IN_BYTES])?;
+            let index = Transition::transparent_recipient_index(program_id, function_name)
+                .ok_or_else(|| anyhow!("Missing credits recipient"))?;
+            inputs[index] = Value::from(Literal::Transparent(sample));
+        }
         // Set 'is_root' to true. In particular, this guarantees self.caller is set to self.signer.
         let is_root = true;
         // Sample a dummy `root_tvk` for circuit synthesis.
@@ -87,6 +119,10 @@ impl<N: Network> Stack<N> {
         // Synthesize the circuit.
         let _response = self.execute_function::<A, R>(call_stack, caller, root_tvk, rng)?;
 
+        if transparent {
+            ensure!(self.transparent_transfers.read().contains_key(function_name), "Missing transparent transfer keys");
+            return Ok(());
+        }
         // Ensure the proving key exists.
         ensure!(self.contains_proving_key(function_name), "Function '{function_name}' is missing a proving key.");
         // Ensure the verifying key exists.

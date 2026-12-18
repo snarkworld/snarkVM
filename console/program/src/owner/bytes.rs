@@ -21,7 +21,7 @@ impl<N: Network> FromBytes for ProgramOwner<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 1 && !(version == 2 && N::CREDITS_T_ACTIVATION_HEIGHT.is_some()) {
             return Err(error("Invalid program owner version"));
         }
 
@@ -31,7 +31,17 @@ impl<N: Network> FromBytes for ProgramOwner<N> {
         let signature = Signature::read_le(&mut reader)?;
 
         // Return the program owner.
-        Ok(Self::from(address, signature))
+        let mut owner = Self::from(address, signature);
+        if version == 2 {
+            let genesis = N::BlockHash::read_le(&mut reader)?;
+            let program = ProgramID::read_le(&mut reader)?;
+            let mut public_key = [0; 1952];
+            let mut authorization = [0; 3309];
+            reader.read_exact(&mut public_key)?;
+            reader.read_exact(&mut authorization)?;
+            owner.alias = Some(Box::new(ProgramAlias { genesis, program, public_key, authorization }));
+        }
+        Ok(owner)
     }
 }
 
@@ -39,11 +49,18 @@ impl<N: Network> ToBytes for ProgramOwner<N> {
     /// Writes the program owner to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        (if self.alias.is_some() { 2u8 } else { 1u8 }).write_le(&mut writer)?;
         // Write the address.
         self.address.write_le(&mut writer)?;
         // Write the signature.
-        self.signature.write_le(&mut writer)
+        self.signature.write_le(&mut writer)?;
+        if let Some(alias) = &self.alias {
+            alias.genesis.write_le(&mut writer)?;
+            alias.program.write_le(&mut writer)?;
+            writer.write_all(&alias.public_key)?;
+            writer.write_all(&alias.authorization)?;
+        }
+        Ok(())
     }
 }
 

@@ -24,6 +24,8 @@ use p521::ecdsa::{
     signature::{MultipartSigner, MultipartVerifier},
 };
 
+use snarkvm_console_network::Network;
+
 use crate::{
     Deserialize,
     Deserializer,
@@ -35,6 +37,7 @@ use crate::{
     FromStr,
     IoResult,
     Itertools,
+    LongBech32m,
     Read,
     Result,
     Serialize,
@@ -50,11 +53,11 @@ use crate::{
 };
 
 const T_ADDRESS_BYTES: usize = 1 + 64;
-const T_ADDRESS_TEXT_LENGTH: usize = 116;
-const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleot");
+pub(super) const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleo");
 const ML_DSA_65: u8 = 0x01;
 const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 const P521: u8 = 0x02;
+const OWNER_DOMAIN: &[u8] = b"aleo/pq/owner-action/v1";
 const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 
 /// An ML-DSA-65 signing key derived from a FIPS 204 key-generation seed.
@@ -70,6 +73,19 @@ impl MlDsa65SigningKey {
     pub fn public_key(&self) -> [u8; 1952] {
         self.0.as_ref().encode().into()
     }
+
+    /// Signs an application-defined action containing the target, operation and replay protection.
+    pub fn sign_owner_action<N: Network>(&self, genesis: N::BlockHash, intent: &[u8]) -> Result<[u8; 3309]> {
+        sign_ml_dsa_65_with_context(self, &owner_message::<N>(genesis, intent)?, OWNER_DOMAIN)
+    }
+}
+
+fn owner_message<N: Network>(genesis: N::BlockHash, intent: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!intent.is_empty(), "Missing owner action");
+    let mut message = N::ID.to_bytes_le()?;
+    genesis.write_le(&mut message)?;
+    message.extend_from_slice(intent);
+    Ok(message)
 }
 
 /// Signs the canonical unsigned body with pure ML-DSA-65 and the built-in-call context.
@@ -138,11 +154,23 @@ pub struct TAddress([u8; T_ADDRESS_BYTES]);
 impl TAddress {
     /// The size of the canonical binary address in bytes.
     pub const SIZE_IN_BYTES: usize = T_ADDRESS_BYTES;
+    pub const TEXT_LENGTH: usize = 115;
 
     /// Derives an address from the FIPS 204 encoding of an ML-DSA-65 public key.
     pub fn from_ml_dsa_65_public_key(public_key: &[u8]) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
         Ok(Self::from_tagged_public_key(ML_DSA_65, public_key))
+    }
+
+    /// Checks an application owner action for a directly held ML-DSA identity.
+    pub fn verify_owner_action<N: Network>(
+        &self,
+        genesis: N::BlockHash,
+        public_key: &[u8],
+        intent: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        self.verify_ml_dsa_65_with_context(public_key, &owner_message::<N>(genesis, intent)?, OWNER_DOMAIN, signature)
     }
 
     /// Verifies a pure ML-DSA-65 built-in-call signature against this account address.
@@ -231,7 +259,7 @@ impl TryFrom<[u8; T_ADDRESS_BYTES]> for TAddress {
 
 impl Display for TAddress {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        bech32::encode_lower_to_fmt::<bech32::Bech32m, _>(f, HRP, self.as_bytes()).map_err(|_| fmt::Error)
+        bech32::encode_lower_to_fmt::<LongBech32m, _>(f, HRP, self.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -239,8 +267,8 @@ impl FromStr for TAddress {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
-        ensure!(text.len() == T_ADDRESS_TEXT_LENGTH, "Expected a {T_ADDRESS_TEXT_LENGTH}-character t-address");
-        let checked = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(text)?;
+        ensure!(text.len() == Self::TEXT_LENGTH, "Invalid t-address length");
+        let checked = bech32::primitives::decode::CheckedHrpstring::new::<LongBech32m>(text)?;
         ensure!(checked.hrp() == HRP, "Invalid t-address prefix");
         checked.validate_segwit_padding()?;
         let bytes =

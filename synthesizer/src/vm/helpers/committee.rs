@@ -18,7 +18,7 @@
 use console::{
     account::{Address, TAddress},
     network::Network,
-    prelude::{FromBytes, SizeInBytes, ToBytes, cfg_into_iter, cfg_iter, cfg_reduce},
+    prelude::{cfg_into_iter, cfg_iter, cfg_reduce},
     program::{Identifier, Literal, Plaintext, ProgramID, Value},
     types::{Boolean, U8, U64},
 };
@@ -351,16 +351,7 @@ pub(crate) fn transparent_staker_key<N: Network>(address: TAddress) -> Plaintext
 /// Encodes a native staking identity as a tagged 65-byte mapping key.
 /// Legacy addresses use tag zero and trailing zero padding.
 pub(crate) fn mixed_staker_key<N: Network>(address: BuiltinAddress<N>) -> Result<Plaintext<N>> {
-    match address {
-        BuiltinAddress::Transparent(address) => Ok(transparent_staker_key(address)),
-        BuiltinAddress::Legacy(address) => {
-            let mut bytes = [0; TAddress::SIZE_IN_BYTES];
-            let mut payload = &mut bytes[1..1 + Address::<N>::size_in_bytes()];
-            address.write_le(&mut payload)?;
-            ensure!(payload.is_empty(), "Invalid legacy staking address length");
-            Ok(staking_address_key(&bytes))
-        }
-    }
+    address.to_tagged_plaintext()
 }
 
 fn staking_address_key<N: Network>(bytes: &[u8; TAddress::SIZE_IN_BYTES]) -> Plaintext<N> {
@@ -370,18 +361,7 @@ fn staking_address_key<N: Network>(bytes: &[u8; TAddress::SIZE_IN_BYTES]) -> Pla
 
 /// Decodes a canonical native staking identity.
 pub(crate) fn mixed_staker_address<N: Network>(key: &Plaintext<N>) -> Result<BuiltinAddress<N>> {
-    let bytes = staking_address_bytes(key)?;
-    if bytes[0] != 0 {
-        return Ok(BuiltinAddress::Transparent(TAddress::try_from(bytes)?));
-    }
-
-    let (payload, padding) = bytes[1..].split_at(Address::<N>::size_in_bytes());
-    let address = Address::<N>::read_le(payload)?;
-    ensure!(
-        address.to_bytes_le()?.as_slice() == payload && padding.iter().all(|&byte| byte == 0),
-        "Noncanonical legacy staking address"
-    );
-    Ok(BuiltinAddress::Legacy(address))
+    BuiltinAddress::from_tagged_plaintext(key)
 }
 
 fn staking_address_bytes<N: Network>(key: &Plaintext<N>) -> Result<[u8; TAddress::SIZE_IN_BYTES]> {
@@ -1025,6 +1005,7 @@ mod tests {
 
     #[test]
     fn test_mixed_staker_key_is_canonical() -> Result<()> {
+        use console::prelude::{SizeInBytes, ToBytes};
         use rand::RngExt;
 
         type N = console::network::MainnetV0;

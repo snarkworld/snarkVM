@@ -51,9 +51,74 @@ use crate::{
 };
 use console::{
     network::{error, prelude::*},
-    program::{Identifier, Register},
+    program::{AccountAddress, Identifier, Literal, LiteralType, Plaintext, PlaintextType, ProgramID, Register},
 };
 use snarkvm_synthesizer_error::FinalizeError;
+
+/// Normalizes tagged keys for statically resolved address mappings only.
+/// Ordinary byte-array mappings retain every byte, including an initial zero.
+fn static_mapping_key<N: Network>(
+    stack: &impl StackTrait<N>,
+    program: ProgramID<N>,
+    name: Identifier<N>,
+    key: Plaintext<N>,
+    height: u32,
+) -> Result<Plaintext<N>> {
+    if matches!(key, Plaintext::Literal(Literal::Transparent(_), _)) {
+        ensure!(
+            N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation),
+            "Transparent address keys are inactive"
+        );
+        return Ok(key);
+    }
+    if N::CREDITS_T_ACTIVATION_HEIGHT.is_none()
+        || !matches!(&key, Plaintext::Array(items, _) if items.len() == AccountAddress::<N>::SIZE_IN_BYTES)
+    {
+        return Ok(key);
+    }
+    let mapping = if program == *stack.program_id() {
+        stack.program().get_mapping(&name)?
+    } else {
+        stack.get_external_stack(&program)?.program().get_mapping(&name)?
+    };
+    if matches!(mapping.key().plaintext_type(), PlaintextType::Literal(LiteralType::Address)) {
+        return account_mapping_key(&key, height);
+    }
+    Ok(key)
+}
+
+fn account_mapping_key<N: Network>(key: &Plaintext<N>, height: u32) -> Result<Plaintext<N>> {
+    ensure!(
+        N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation),
+        "Tagged account keys are inactive"
+    );
+    AccountAddress::from_tagged_plaintext(key)?.mapping_key()
+}
+
+fn dynamic_mapping_key<N: Network>(
+    stack: &impl StackTrait<N>,
+    declared: &PlaintextType<N>,
+    key: Plaintext<N>,
+    height: u32,
+) -> Result<Plaintext<N>> {
+    if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+        && matches!(declared, PlaintextType::Literal(LiteralType::Address))
+        && matches!(key, Plaintext::Array(..))
+    {
+        return account_mapping_key(&key, height);
+    }
+    if matches!(key, Plaintext::Literal(Literal::Transparent(_), _)) {
+        ensure!(
+            N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation),
+            "Transparent address keys are inactive"
+        );
+    }
+    ensure!(
+        stack.matches_plaintext(&key, declared).is_ok(),
+        "Expected the key to be of type '{declared}', found '{key}'."
+    );
+    Ok(key)
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Command<N: Network> {

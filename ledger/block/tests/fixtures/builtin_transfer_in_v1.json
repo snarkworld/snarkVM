@@ -3,7 +3,7 @@
   "legacy_test_key_seed": 3,
   "legacy_signature_rng_seed": 1097622895,
   "signer": "aleo1mh5fxrzpkcw8cqgt7d7zftum8sj6ewr0r5j24ehdu2nfr6ta2gpqcjmrr3",
-  "recipient": "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl",
+  "recipient": "aleo1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mect554c87",
   "genesis": "ab1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqjw98qd",
   "state_root": "sr1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkyl2mt",
   "expires_at": 420,

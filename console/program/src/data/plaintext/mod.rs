@@ -29,6 +29,7 @@ mod to_fields;
 mod to_fields_raw;
 
 use crate::{Access, Ciphertext, Identifier, Literal, PlaintextType};
+use snarkvm_console_account::{PaymentAddress, TAddress};
 use snarkvm_console_network::Network;
 use snarkvm_console_types::prelude::*;
 
@@ -37,6 +38,92 @@ use std::{
     hash::{Hash, Hasher},
     sync::OnceLock,
 };
+
+/// The public identity of a legacy or transparent account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountAddress<N: Network> {
+    Legacy(Address<N>),
+    Transparent(TAddress),
+}
+
+impl<N: Network> From<PaymentAddress<N>> for AccountAddress<N> {
+    fn from(destination: PaymentAddress<N>) -> Self {
+        match destination {
+            PaymentAddress::Legacy(address) => Self::Legacy(address),
+            PaymentAddress::Short(identity) => Self::Transparent(identity),
+            PaymentAddress::Long(address) => Self::Transparent(address.signing_identity()),
+        }
+    }
+}
+
+impl<N: Network> FromStr for AccountAddress<N> {
+    type Err = Error;
+
+    /// Projects a wallet destination onto its public balance key before signing.
+    fn from_str(text: &str) -> Result<Self> {
+        Ok(text.parse::<PaymentAddress<N>>()?.into())
+    }
+}
+
+impl<N: Network> AccountAddress<N> {
+    /// The fixed-width program input includes a scheme tag and a 64-byte payload.
+    pub const SIZE_IN_BYTES: usize = TAddress::SIZE_IN_BYTES;
+
+    /// Encodes both account families for a single program input or native staking key.
+    pub fn to_tagged_plaintext(self) -> Result<Plaintext<N>> {
+        let mut bytes = [0; TAddress::SIZE_IN_BYTES];
+        match self {
+            Self::Legacy(address) => address.write_le(&mut &mut bytes[1..])?,
+            Self::Transparent(address) => bytes = *address.as_bytes(),
+        }
+        Ok(Plaintext::from(bytes.map(U8::new)))
+    }
+
+    /// Validates the scheme, legacy curve point and canonical zero padding.
+    pub fn from_tagged_plaintext(key: &Plaintext<N>) -> Result<Self> {
+        ensure!(
+            matches!(key, Plaintext::Array(items, _) if items.len() == Self::SIZE_IN_BYTES),
+            "Invalid account key length"
+        );
+        let bytes: [u8; TAddress::SIZE_IN_BYTES] =
+            key.as_byte_array()?.try_into().map_err(|_| anyhow!("Invalid account key"))?;
+        if bytes[0] != 0 {
+            return Ok(Self::Transparent(TAddress::try_from(bytes)?));
+        }
+        let (payload, padding) = bytes[1..].split_at(Address::<N>::size_in_bytes());
+        let address = Address::<N>::read_le(payload)?;
+        ensure!(padding.iter().all(|&b| b == 0) && address.to_bytes_le()? == payload, "Noncanonical legacy account");
+        Ok(Self::Legacy(address))
+    }
+
+    /// Keeps legacy mapping key IDs byte-for-byte stable. The tagged legacy input
+    /// must never create a second entry for the same account.
+    pub fn mapping_key(self) -> Result<Plaintext<N>> {
+        match self {
+            Self::Legacy(address) => Ok(Plaintext::from(Literal::Address(address))),
+            Self::Transparent(address) => {
+                ensure!(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), "Transparent address keys are inactive");
+                Ok(Plaintext::from(Literal::Transparent(address)))
+            }
+        }
+    }
+
+    /// Parses only the canonical public spelling used in signed messages.
+    pub fn from_canonical_string(encoded: &str) -> Result<Self> {
+        let address: Self = encoded.parse()?;
+        ensure!(address.to_string() == encoded, "Noncanonical built-in address");
+        Ok(address)
+    }
+}
+
+impl<N: Network> Display for AccountAddress<N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Legacy(address) => Display::fmt(address, f),
+            Self::Transparent(address) => Display::fmt(address, f),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum Plaintext<N: Network> {

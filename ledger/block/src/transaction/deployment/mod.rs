@@ -21,6 +21,7 @@ mod string;
 
 use crate::Transaction;
 use console::{
+    account::TAddress,
     network::prelude::*,
     program::{Address, Identifier, ProgramID},
     types::{Field, U8},
@@ -46,6 +47,7 @@ pub struct Deployment<N: Network> {
     /// Before the migration height where this feature is enabled, the owner will **not** be allowed.
     /// After the migration height where this feature is enabled, the owner will be required, except for V3 (amendment) deployments.
     program_owner: Option<Address<N>>,
+    alias_signer: Option<TAddress>,
 }
 
 impl<N: Network> PartialEq for Deployment<N> {
@@ -53,6 +55,7 @@ impl<N: Network> PartialEq for Deployment<N> {
         self.edition == other.edition
             && self.program_checksum == other.program_checksum
             && self.program_owner == other.program_owner
+            && self.alias_signer == other.alias_signer
             && self.verifying_keys == other.verifying_keys
             && self.program == other.program
     }
@@ -70,11 +73,35 @@ impl<N: Network> Deployment<N> {
         program_owner: Option<Address<N>>,
     ) -> Result<Self> {
         // Construct the deployment.
-        let deployment = Self { edition, program, verifying_keys, program_checksum, program_owner };
+        let deployment = Self { edition, program, verifying_keys, program_checksum, program_owner, alias_signer: None };
         // Ensure the deployment is ordered.
         deployment.check_is_ordered()?;
         // Return the deployment.
         Ok(deployment)
+    }
+
+    /// Includes the registered signing key in the deployment ID and fee authorization.
+    pub fn with_alias_signer(mut self, signer: Option<TAddress>) -> Result<Self> {
+        self.alias_signer = signer;
+        self.version()?;
+        Ok(self)
+    }
+
+    /// Returns the ML-DSA identity for a paired upgrade.
+    pub const fn alias_signer(&self) -> Option<TAddress> {
+        self.alias_signer
+    }
+
+    /// Checks that the owner certificate describes this program and signing identity.
+    pub fn check_alias(&self, owner: &console::program::ProgramOwner<N>) -> Result<()> {
+        ensure!(self.alias_signer == owner.alias_signer()?, "Mismatched program alias");
+        if let Some((_, program)) = owner.alias_scope() {
+            ensure!(
+                &program == self.program_id() && self.program_owner == Some(owner.address()),
+                "Mismatched alias scope"
+            );
+        }
+        Ok(())
     }
 
     /// Checks that the deployment is ordered.
@@ -379,6 +406,17 @@ impl<N: Network> Deployment<N> {
     /// Returns the implicit deployment version.
     /// This function implicitly checks that the deployment checksum and owner is well-formed.
     pub fn version(&self) -> Result<DeploymentVersion> {
+        if let Some(signer) = self.alias_signer {
+            ensure!(
+                N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+                    && signer.is_ml_dsa_65()
+                    && self.edition > 0
+                    && self.program_checksum.is_some()
+                    && self.program_owner.is_some(),
+                "Invalid paired program upgrade"
+            );
+            return Ok(DeploymentVersion::V4);
+        }
         match (self.program_checksum.is_some(), self.program_owner.is_some()) {
             // V1: No checksum, no owner.
             (false, false) => Ok(DeploymentVersion::V1),
@@ -406,6 +444,8 @@ pub enum DeploymentVersion {
     /// A deployment with a program checksum but without a program owner (V3).
     /// Active after consensus version >= V14. This is used for amendments.
     V3 = 3,
+    /// A dev-network upgrade with a program-specific ML-DSA signing key.
+    V4 = 4,
 }
 
 #[cfg(test)]

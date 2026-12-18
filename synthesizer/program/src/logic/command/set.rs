@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{FinalizeOperation, FinalizeStoreTrait, Opcode, Operand, RegistersTrait, StackTrait};
+use crate::{FinalizeOperation, FinalizeRegistersState, FinalizeStoreTrait, Opcode, Operand, StackTrait};
 use console::{
     network::prelude::*,
     program::{Identifier, Value},
@@ -73,7 +73,7 @@ impl<N: Network> Set<N> {
         &self,
         stack: &impl StackTrait<N>,
         store: &dyn FinalizeStoreTrait<N>,
-        registers: &mut impl RegistersTrait<N>,
+        registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<FinalizeOperation<N>> {
         // Ensure the mapping exists.
         if !store.contains_mapping_speculative(stack.program_id(), &self.mapping)? {
@@ -82,6 +82,8 @@ impl<N: Network> Set<N> {
 
         // Load the key operand as a plaintext.
         let key = registers.load_plaintext(stack, self.key())?;
+        let key =
+            super::static_mapping_key(stack, *stack.program_id(), self.mapping, key, registers.state().block_height())?;
         // Load the value operand as a plaintext.
         let value = Value::Plaintext(registers.load_plaintext(stack, self.value())?);
 

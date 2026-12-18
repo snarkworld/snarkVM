@@ -1,10 +1,87 @@
-# snarkVM-t-address
+# snarkvm-pq-address
 
-This fork of snarkVM adds transparent Aleo accounts, public transfers and staking on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+This development branch compares the two migration routes from the 18 December 2026 working draft. It builds on the [published T-address prototype](https://github.com/snarkworld/snarkVM/commit/d0075c8ef9776b5bab46dfbcd30b863d37ede847). The tests use disposable keys and local ledgers. No mainnet activation or migration deadline is set.
 
-At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal for the SHA-256 prototype exercised all six combinations and checked replay from genesis through block 1,679.
+## One prefix for three wallet inputs
 
-The account crate derives a 65-byte t-address as `scheme || BLAKE2b-512(scheme || public_key)`. The text form uses the Bech32m checksum and the prefix `aleot`. Its 116 characters exceed BIP-173’s 90-character limit, so decoders must allow that length. At 116 characters, four substitutions can preserve a valid checksum. Run the prototype on a fresh development ledger for this address format.
+| Input to `PaymentAddress<N>` | Payload | Bech32m text | Public account |
+| --- | --- | --- | --- |
+| Legacy | 32 bytes | 63 characters | Original `credits.aleo/account` key |
+| Short | Scheme byte and 64-byte BLAKE2b digest | 115 characters | 65-byte `credits.aleo/account` key |
+| Long | Short payload and 1,184-byte ML-KEM-768 encapsulation key | 2,010 characters | Same key as the short form |
+
+All three begin with `aleo1`. The short payload is `scheme || BLAKE2b-512(scheme || canonical_public_key)`. Each form has its own six-character checksum. The long form ends its data with three zero padding bits. Decode the address and re-encode its signing identity to recover the short form. Truncating the text loses the checksum. The long form exceeds even the default 1,023-character limit of the Rust Bech32 library. Both new forms use Aleo's extended-length Bech32m implementation. Test length limits and scanning on each wallet, exchange and device. Authenticate the complete destination independently of its checksum.
+
+For a public transfer, parse the wallet text as `BuiltinAddress<N>` and use it as the recipient of `BuiltinAction::Transfer`. The signer authorizes the public account key. The encryption key stays out of the signed intent. Signed transaction JSON requires the canonical short spelling for transparent accounts. The binary transaction format and staking keys match the published BLAKE2b prototype. The earlier `aleot1` spelling belongs to that branch.
+
+For an offline private payment, parse `PaymentAddress<N>` and call `private_destination()`. Legacy and short inputs require additional authenticated information. A saved short identity can verify a long destination using `verify_binding`, the signer's ML-DSA public key, network, genesis and an independently trusted revision. For a saved legacy identifier, obtain the linked identity from a trusted local registry with `registered_signer`. The sender still needs the signed long destination. A directly shared long address needs an authenticated channel.
+
+For a persistent receiving wallet, back up a fresh 64-byte ML-KEM seed independently of the signing key. Restore it with `RecordDecryptionKey::from_seed` and derive the long address with `destination`. Keep older seeds to read earlier payments. The signing identity stays the same when the encryption key rotates.
+
+The sender supplies a unique 32-byte payment context bound to the chain and calls `PrivatePayment::seal` with one destination and amount per output. The recipient obtains the envelope bytes and the authenticated delivery ID. Call `PrivatePayment::decode` to check the delivery and `open` to scan each output with the retained keys. The [two-recipient test](console/account/tests/private_payment.rs) shows the complete sequence.
+
+## One public balance mapping
+
+On a fresh development ledger, built-in transfers, fees, bonds and claims use `credits.aleo/account` for both families. Legacy entries keep their existing storage keys. The new account starts empty until funded. The long and short forms share one key, even after encryption-key rotation. Native staking metadata remains in `credits_t.aleo`. Start a fresh chain for this experiment. There is no migration from an earlier development ledger with a separate transparent balance mapping.
+
+The Rust `AccountAddress<N>` enum is also exported as `BuiltinAddress<N>`. Parse wallet text into this enum and call `mapping_key()` to get a native `address` plaintext. The VM and circuit represent legacy values as `Literal::Address` and short signing identities as `Literal::Transparent`. Legacy literals retain wire variant 0 and their 32-byte payload. Variant 18 carries all 65 bytes of the signing identity. Only the wallet accepts the long form. The optional `to_tagged_plaintext()` adapter supplies a fixed-width byte array to programs that declare an array parameter.
+
+### Proved public transfers
+
+On the default development schedule, a legacy signer can pay a short address through `credits.aleo/transfer_public` or `transfer_public_as_signer` from block 120. The recipient is the first public input. The VM uses that input to select the matching proof keys. It derives the extra keys locally from the credits program and a fixed example of the wider input. The same circuit constrains both supported scheme tags. Legacy recipients keep the existing proof keys. The [ledger test](ledger/src/tests.rs) checks the proof, fees, balances and replay on a second VM. To spend from the new balance, sign a built-in transfer with the corresponding ML-DSA or P-521 key.
+
+### Native addresses in Leo
+
+The companion patch targets Leo 4.5.0 at `593acddc4d8bfff132e40de5c27e0bf17c67b424`. Place the patched Leo checkout beside this checkout named `snarkvm-pq-address`. From the Leo checkout, run `cargo build --locked -p leo-lang --bin leo` and add its `target/debug` directory to the front of `PATH`. Run `leo new native_accounts`, replace `native_accounts/src/main.leo` with the following source and run `leo build --offline` inside that package.
+
+```leo
+program native_accounts.aleo {
+    @noupgrade
+    constructor() {}
+
+    mapping saved: address => u64;
+
+    fn same_account(public a: address, public b: address) -> bool {
+        return a == b;
+    }
+
+    fn is_destination(public owner: address) -> bool {
+        return owner == aleo1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxrgeav7v;
+    }
+
+    view fn balance_of(owner: address) -> u64 {
+        return saved.get_or_use(owner, 0u64);
+    }
+}
+```
+
+The [VM tests](synthesizer/src/vm/builtin.rs) check local authorization, equality, address literals and mapping reads. The two address families have different circuit layouts. The two public transfers and the private-to-public credits transfer have additional proof keys in this prototype. A user program can evaluate these inputs locally and use them in views. Proving such a program with a wider address argument requires a compatible deployment and key design. Curve operations, existing record ownership and the signer of a proved execution still use legacy keys. A balance lookup confers no spending authority.
+
+## What the comparison exercises
+
+- **Direct migration.** A development VM test transfers Maya's 40 credits from the legacy account into the short account using a long destination. The legacy account pays the network fee from a separate reserve. Maya spends from the short account with ML-DSA. Built-in validator and delegator tests check stake, eligibility, withdrawals and claims.
+- **Alias migration.** An in-memory registry accepts a legacy signature and an ML-DSA signature over the same chain and key pair. The legacy signature supplies the compute key that derives the saved address. Each identifier and each replacement signing key can appear only once. A depth-32 Poseidon tree commits to the owner and replacement identity. Actions bind the current root, owner, nonce and intent. The model disables the former key on registration and stops accepting all legacy authorization on closure. The VM test calls the transfer finalizer with the old mapping key after verifying the alias. It uses the existing transfer fee schedule for comparison. No alias transaction or proof fee has been added to consensus.
+- **Record ownership.** An alias could keep the original owner identifier if a proof linked it to the new signer. The [record circuit](circuit/program/src/request/verify.rs) also checks the commitment and serial number. Registering a key leaves the [legacy commitment](console/program/src/data/record/to_commitment.rs) unchanged. Whether existing commitments can remain valid under future security assumptions is open. Publishing a list of converted commitments could reveal which records remain unspent.
+- **Optional record conversion.** From development height 120, a legacy holder can prove `credits.aleo/transfer_private_to_public` with a short recipient at input 1. The amount and recipient become public. Change stays in a record owned by the legacy address. The [ledger test](ledger/src/tests.rs) creates a 10-credit record, checks that a local alias leaves it intact, spends it with the legacy key and checks both ledgers reject a second spend. The wallet registry has no authority over this proof. The separate exit-window model sets no consensus deadline.
+- **Program upgrades.** From the same height, [VM::deploy_with_program_alias](synthesizer/src/vm/deploy.rs) supports an existing program whose constructor consists of `assert.eq program_owner <admin>;`. Supply the legacy administrator key and ML-DSA key on the first paired upgrade. Later upgrades use the stored public certificate and a fresh ML-DSA signature. A separate legacy account can pay the public fee. The program address, original admin identifier and constructor stay fixed. This permanent assignment applies to one program. It confers no rights over other programs, records or balances. There is no key rotation or recovery path in this experiment.
+- **Deployment format.** The paired owner uses version 2 and binds the network, genesis, program, original admin and replacement signer. A version 4 deployment includes that signer in the deployment ID, which the ML-DSA key signs as part of the authorization. The VM compares the signer with the last accepted edition. Verification-key amendments retain the edition’s original authority. Ordinary deployments keep their existing wire formats.
+- **Private delivery.** The Rust wallet seals each output with a fresh ML-KEM-768 encapsulation. Its 32-byte shared secret keys one AES-256-GCM invocation. The authenticated data binds the domain, payment context, count, index, complete long address and encapsulation. The Rust tests check two independently encrypted outputs, wrong keys, tampering, missing delivery, rotation and ML-DSA spend authorization. A separate Node.js test decrypts an output produced by Rust. Each sample output has a 1,088-byte encapsulation, 12-byte nonce, 73-byte encrypted owner and amount, and a 16-byte tag. These are experimental wallet choices. The envelope adds 32 bytes of payment context and a two-byte count. The application must authenticate the BLAKE2b-512 delivery ID independently and check the required recipients. An intact envelope alone cannot prove that a malicious sender encrypted the right data.
+
+The general alias registry and encrypted delivery remain local models. The VM does not prove a private replacement record or an alias-authorized legacy record spend. A production design still needs authenticated key discovery and freshness, agreement on owner and commitment rules, a circuit for private outputs, a reviewed registry and a transition plan for deployed programs that depend on curve operations.
+
+Run the comparison from the repository root. Only the cross-language test needs Node.js 24.7 or newer with ML-KEM support.
+
+```sh
+cargo test --locked -p snarkvm-console-account --test t_address --test alias --test private_payment --test validator --features snarkvm-console-network/dev-network
+cargo test --locked -p snarkvm-console-account --lib private_output_authenticates
+cargo test --locked -p snarkvm-console-account --test private_payment -- --ignored private_payment_interop
+cargo test --locked -p snarkvm-circuit-program --features snarkvm-console/dev-network --lib -- test_account_address_constraints test_native_address_constraints
+cargo test --locked -p snarkvm-ledger-block --test builtin_transfer --features snarkvm-console/dev-network
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-synthesizer --features dev-network --lib -- vm::builtin::tests::
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network --lib test_builtin_public_transfers_on_local_ledger
+```
+
+## Signing schemes
 
 | Account scheme | Tag | Public-key encoding | Constructor |
 | --- | --- | --- | --- |
@@ -13,15 +90,9 @@ The account crate derives a 65-byte t-address as `scheme || BLAKE2b-512(scheme |
 
 For P-521 account authorization, pass the canonical unsigned body to `sign_p521_builtin_call` or `TAddress::verify_p521_builtin_call`. Both hash the ASCII prefix `aleo/builtin/v1` followed by the body with SHA-512. The signer returns 132 bytes, with `r` and low-`s` as 66-byte big-endian integers. The verifier checks the supplied public key against the claimed account and rejects high-`s` signatures. P-521 is a classical account scheme.
 
-Run the address conformance tests from the repository root.
+The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleo1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxrgeav7v`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
 
-```sh
-cargo test --locked -p snarkvm-console-account --test t_address
-```
-
-The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
-
-The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
+The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleo1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mect554c87`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
 
 ## ARC-0051 proof of concept
 
@@ -38,29 +109,11 @@ RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-synthesizer --features de
 
 ## Public transfers on a development ledger
 
-A legacy account signs `transfer_in` with its Aleo key and pays the fee from its public balance. A transparent account signs `transfer` or `transfer_out` with ML-DSA-65 or P-521 and pays from its transparent balance. ML-DSA-65 uses the pure FIPS 204 signing interface with the context `aleo/builtin/v1` and the canonical unsigned body as its message.
+A legacy account signs `transfer_in` with its Aleo key and pays the fee from its public balance. A transparent account signs `transfer` or `transfer_out` with ML-DSA-65 or P-521 and pays from its entry in the shared mapping. ML-DSA-65 uses the pure FIPS 204 signing interface with the context `aleo/builtin/v1` and the canonical unsigned body as its message.
 
-The `dev-network` build initializes the eight `credits_t.aleo` mappings at height 120. The development base-fee minimum is 1,000 microcredits plus the storage charge for the full signed transaction. The payer authorizes the amount, base fee, priority fee, network, genesis, state root, expiry and salt together. The transaction ID commits to this intent. A confirmed action failure keeps only the fee debit. Both confirmed outcomes keep the same intent ID. A failed admission can be resubmitted. If the ledger records an ID as aborted, the node's existing duplicate rules require a fresh salt and signature for another attempt.
+The `dev-network` build enables tagged account keys and initializes seven `credits_t.aleo` mappings at height 120. The development base-fee minimum is 1,000 microcredits plus the storage charge for the full signed transaction. The payer authorizes the amount, base fee, priority fee, network, genesis, state root, expiry and salt together. The transaction ID commits to this intent. A confirmed action failure keeps only the fee debit. Both confirmed outcomes keep the same intent ID. A failed admission can be resubmitted. If the ledger records an ID as aborted, the node's existing duplicate rules require a fresh salt and signature for another attempt.
 
-Run the canonical wire fixture and the local ledger test from this checkout. The ledger test exercises the activation boundary, both account schemes, replay and fee accounting. [100-credit transfer fixture](ledger/block/tests/fixtures/builtin_transfer_in_v1.json)
-
-```sh
-cargo test --locked -p snarkvm-ledger-block --test builtin_transfer
-RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network,rocks \
-  --lib test_builtin_public_transfers_on_local_ledger
-```
-
-The companion snarkOS branch provides the wallet commands and the REST acceptance test. Start a funded, disposable network-1 devnet from genesis with that build. Run the following test once the nodes reach height 121. The legacy key file contains an Aleo private key. The P-521 and ML-DSA-65 files contain a hex-encoded 66-byte scalar and 32-byte seed respectively.
-
-```sh
-cargo build --locked --features dev-network
-python3 .ci/test_t_transfers.py --snarkos target/debug/snarkos \
-  --endpoint http://127.0.0.1:3030 --observer http://127.0.0.1:3031 \
-  --observer http://127.0.0.1:3032 --observer http://127.0.0.1:3033 --legacy-key legacy.key \
-  --p521-key p521.key --ml-dsa-key ml-dsa-65.key
-```
-
-The test funds each scheme with 100 credits, sends 10 to the other scheme, and returns 1 to legacy. It reconciles both rounds of payments and fees against the three account balances. Each observer must return the same confirmed transactions, block hashes, state roots and finalize roots at the recorded heights, including blocks 119, 120 and 121. Staking and validator signing are subsequent milestones.
+The [100-credit transfer fixture](ledger/block/tests/fixtures/builtin_transfer_in_v1.json) fixes the binary intent and transaction ID. The four-validator results from the SHA-256 prototype and the original companion snarkOS scripts cover earlier formats. This branch requires an updated companion wallet for a live network rehearsal.
 
 <p align="center">
     <img alt="snarkVM" width="1412" src=".resources/snarkVM-banner.png">

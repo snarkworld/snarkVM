@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{FinalizeStoreTrait, Opcode, Operand, RegistersTrait, StackTrait};
+use crate::{FinalizeRegistersState, FinalizeStoreTrait, Opcode, Operand, StackTrait};
 use console::{
     network::prelude::*,
     program::{Identifier, Literal, Plaintext, ProgramID, Register, Value},
@@ -80,7 +80,7 @@ impl<N: Network> ContainsDynamic<N> {
         &self,
         stack: &impl StackTrait<N>,
         store: &dyn FinalizeStoreTrait<N>,
-        registers: &mut impl RegistersTrait<N>,
+        registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<()> {
         // Get the program name.
         let program_name = match registers.load(stack, self.program_name_operand())? {
@@ -124,11 +124,7 @@ impl<N: Network> ContainsDynamic<N> {
         let mapping = stack.get_stack_global(&program_id)?.program().get_mapping(&mapping_name)?;
         // Get the key type.
         let mapping_key_type = mapping.key().plaintext_type();
-        // Ensure the key operand matches the mapping key type.
-        ensure!(
-            stack.matches_plaintext(&key, mapping_key_type).is_ok(),
-            "Expected the key to be of type '{mapping_key_type}', found '{key}'."
-        );
+        let key = super::super::dynamic_mapping_key(stack, mapping_key_type, key, registers.state().block_height())?;
 
         // Determine if the key exists in the mapping.
         let contains_key = store.contains_key_speculative(program_id, mapping_name, &key)?;

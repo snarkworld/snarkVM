@@ -42,6 +42,8 @@ use console::LiteralType;
 pub enum Literal<A: Aleo> {
     /// The Aleo address type.
     Address(Address<A>),
+    /// A transparent address has a scheme byte and the full 512-bit digest.
+    Transparent(Box<[U8<A>; console::TAddress::SIZE_IN_BYTES]>),
     /// The boolean type.
     Boolean(Boolean<A>),
     /// The field type (base field).
@@ -103,12 +105,28 @@ impl<A: Aleo> From<Signature<A>> for Literal<A> {
     }
 }
 
+impl<A: Aleo> Literal<A> {
+    /// Enforces exactly one of the two supported signing tags without branching on a witness.
+    fn transparent(bytes: [U8<A>; console::TAddress::SIZE_IN_BYTES]) -> Self {
+        if <A::Network as console::Network>::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+            return A::halt("Transparent address literals are inactive");
+        }
+        let tag = bytes[0].to_bits_le();
+        Boolean::assert_bits_are_zero(&tag[2..]);
+        A::assert(&tag[0] ^ &tag[1]).expect("Invalid transparent address scheme");
+        Self::Transparent(Box::new(bytes))
+    }
+}
+
 impl<A: Aleo> Inject for Literal<A> {
     type Primitive = console::Literal<A::Network>;
 
     /// Initializes a new literal from a primitive.
     fn new(mode: Mode, value: Self::Primitive) -> Self {
         match value {
+            Self::Primitive::Transparent(address) => {
+                Self::transparent(address.as_bytes().map(|b| U8::new(mode, console::U8::new(b))))
+            }
             Self::Primitive::Address(address) => Self::Address(Address::new(mode, address)),
             Self::Primitive::Boolean(boolean) => Self::Boolean(Boolean::new(mode, *boolean)),
             Self::Primitive::Field(field) => Self::Field(Field::new(mode, field)),
@@ -139,6 +157,7 @@ impl<A: Aleo> Eject for Literal<A> {
     /// Ejects the mode of the literal.
     fn eject_mode(&self) -> Mode {
         match self {
+            Self::Transparent(bytes) => bytes.as_slice().eject_mode(),
             Self::Address(literal) => literal.eject_mode(),
             Self::Boolean(literal) => literal.eject_mode(),
             Self::Field(literal) => literal.eject_mode(),
@@ -163,6 +182,12 @@ impl<A: Aleo> Eject for Literal<A> {
     /// Ejects the literal into its primitive.
     fn eject_value(&self) -> Self::Primitive {
         match self {
+            Self::Transparent(bytes) => {
+                let raw: [u8; console::TAddress::SIZE_IN_BYTES] = std::array::from_fn(|i| *bytes[i].eject_value());
+                Self::Primitive::Transparent(
+                    console::TAddress::try_from(raw).unwrap_or_else(|err| A::halt(err.to_string())),
+                )
+            }
             Self::Address(literal) => Self::Primitive::Address(literal.eject_value()),
             Self::Boolean(literal) => Self::Primitive::Boolean(console::Boolean::new(literal.eject_value())),
             Self::Field(literal) => Self::Primitive::Field(literal.eject_value()),
@@ -190,7 +215,13 @@ impl<A: Aleo> Parser for Literal<A> {
     #[inline]
     fn parse(string: &str) -> ParserResult<'_, Self> {
         alt((
-            map(Address::parse, |literal| Self::Address(literal)),
+            map(Address::parse, Self::Address),
+            map(
+                pair(console::Literal::<A::Network>::parse_transparent, opt(pair(tag("."), Mode::parse))),
+                |(address, mode)| {
+                    Self::new(mode.map_or(Mode::Constant, |(_, mode)| mode), console::Literal::Transparent(address))
+                },
+            ),
             map(Boolean::parse, |literal| Self::Boolean(literal)),
             map(Field::parse, |literal| Self::Field(literal)),
             map(Group::parse, |literal| Self::Group(literal)),
@@ -234,7 +265,7 @@ impl<A: Aleo> Literal<A> {
     /// Returns the type name of the literal.
     pub fn type_name(&self) -> &str {
         match self {
-            Self::Address(..) => Address::<A>::type_name(),
+            Self::Address(..) | Self::Transparent(..) => Address::<A>::type_name(),
             Self::Boolean(..) => Boolean::<A>::type_name(),
             Self::Field(..) => Field::<A>::type_name(),
             Self::Group(..) => Group::<A>::type_name(),
@@ -265,6 +296,7 @@ impl<A: Aleo> Debug for Literal<A> {
 impl<A: Aleo> Display for Literal<A> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
+            Self::Transparent(..) => write!(f, "{}.{}", self.eject_value(), self.eject_mode()),
             Self::Address(literal) => Display::fmt(literal, f),
             Self::Boolean(literal) => Display::fmt(literal, f),
             Self::Field(literal) => Display::fmt(literal, f),

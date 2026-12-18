@@ -16,6 +16,24 @@
 use super::*;
 use snarkvm_utilities::{VmHalt, try_vm_runtime};
 
+/// A deployment key fixes the input layout, including addresses inside aggregates.
+fn contains_transparent_address<N: Network>(value: &Value<N>) -> bool {
+    fn contains<N: Network>(value: &Plaintext<N>) -> bool {
+        match value {
+            Plaintext::Literal(literal, _) => matches!(literal, Literal::Transparent(_)),
+            Plaintext::Struct(fields, _) => fields.values().any(contains),
+            Plaintext::Array(items, _) => items.iter().any(contains),
+        }
+    }
+    match value {
+        Value::Plaintext(value) => contains(value),
+        Value::Record(record) => record.data().values().any(|entry| match entry {
+            Entry::Constant(value) | Entry::Public(value) | Entry::Private(value) => contains(value),
+        }),
+        Value::Future(_) | Value::DynamicFuture(_) | Value::DynamicRecord(_) => false,
+    }
+}
+
 impl<N: Network> Stack<N> {
     /// Executes a program closure on the given inputs.
     ///
@@ -262,6 +280,28 @@ impl<N: Network> Stack<N> {
 
         // Retrieve the function from the program.
         let function = self.get_function(console_request.function_name())?;
+        let recipient = Transition::transparent_recipient_index(self.program_id(), function.name());
+        let transparent_transfer = matches!(
+            recipient.and_then(|index| console_request.inputs().get(index)),
+            Some(Value::Plaintext(Plaintext::Literal(Literal::Transparent(_), _)))
+        );
+        // Only the credits transfers have a second trusted circuit layout. Authorization and
+        // local evaluation do not create proof keys for user programs.
+        if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+            && (self.program_id() == &ProgramID::credits()
+                || matches!(call_stack, CallStack::Execute(..) | CallStack::Synthesize(..)))
+        {
+            for (index, input) in console_request.inputs().iter().enumerate() {
+                if !(transparent_transfer && Some(index) == recipient) && contains_transparent_address(input) {
+                    return Err(anyhow!(
+                        "Unsupported transparent address in input {index} of '{}/{}'",
+                        self.program_id(),
+                        function.name()
+                    )
+                    .into());
+                }
+            }
+        }
         // Retrieve the number of inputs.
         let num_inputs = function.inputs().len();
         // Ensure the number of inputs matches the number of input statements.
@@ -610,7 +650,14 @@ impl<N: Network> Stack<N> {
         // If the circuit is in `Synthesize` or `Execute` mode, synthesize the circuit key, if it does not exist.
         if matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::Execute(..)) {
             // If the proving key does not exist, then synthesize it.
-            if !self.contains_proving_key(function.name()) {
+            if transparent_transfer {
+                if matches!(registers.call_stack_ref(), CallStack::Synthesize(..)) {
+                    let keys = self.universal_srs.to_circuit_key(&function.name().to_string(), &assignment)?;
+                    self.transparent_transfers.write().entry(*function.name()).or_insert(keys);
+                } else {
+                    self.synthesize_transparent_transfer::<A, R>(function.name(), rng)?;
+                }
+            } else if !self.contains_proving_key(function.name()) {
                 // Add the circuit key to the mapping.
                 self.synthesize_from_assignment(function.name(), &assignment)?;
                 timing_event!("Synthesize the {} circuit key", function.name());
@@ -666,7 +713,16 @@ impl<N: Network> Stack<N> {
             )?;
 
             // Retrieve the proving key.
-            let proving_key = self.get_proving_key(function.name())?;
+            let proving_key = if transparent_transfer {
+                self.transparent_transfers
+                    .read()
+                    .get(function.name())
+                    .ok_or_else(|| anyhow!("Missing transparent transfer proving key"))?
+                    .0
+                    .clone()
+            } else {
+                self.get_proving_key(function.name())?
+            };
             // Construct the call metrics.
             let metrics = CallMetrics {
                 program_id: *self.program_id(),

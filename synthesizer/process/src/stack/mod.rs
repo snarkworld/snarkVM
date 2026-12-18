@@ -334,6 +334,8 @@ pub struct Stack<N: Network> {
     /// The mapping of function name or record name to verifying key.
     /// Function names map to function verifying keys, record names map to translation verifying keys.
     verifying_keys: Arc<RwLock<IndexMap<Identifier<N>, VerifyingKey<N>>>>,
+    /// Transfer circuits for transparent recipients have a distinct input hash and future layout.
+    transparent_transfers: Arc<RwLock<IndexMap<Identifier<N>, (ProvingKey<N>, VerifyingKey<N>)>>>,
     /// The program address.
     program_address: Address<N>,
     /// The program checksum.
@@ -522,6 +524,14 @@ impl<N: Network> Stack<N> {
             Some(view_types) => Ok(view_types.clone()),
             None => bail!("View types for '{name}' do not exist"),
         }
+    }
+
+    pub(crate) fn transparent_transfer_verifier(&self, name: &Identifier<N>) -> Result<VerifyingKey<N>> {
+        self.transparent_transfers
+            .read()
+            .get(name)
+            .map(|keys| keys.1.clone())
+            .ok_or_else(|| anyhow!("Missing transparent transfer verifier for '{name}'"))
     }
 
     /// Returns the proving keys this stack holds, by function or record name, without loading any.

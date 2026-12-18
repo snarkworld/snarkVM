@@ -50,7 +50,7 @@ impl<N: Network> Process<N> {
 
         // Load the deployment based on its version.
         let stack = match version {
-            DeploymentVersion::V1 | DeploymentVersion::V2 => {
+            DeploymentVersion::V1 | DeploymentVersion::V2 | DeploymentVersion::V4 => {
                 // Compute the program stack.
                 let mut stack = Stack::new(self, deployment.program())?;
                 timing_event!("Compute the stack");

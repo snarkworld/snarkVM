@@ -481,7 +481,8 @@ finalize foo:
             .unwrap();
         let insufficient_fee = ledger.vm.execute_fee_authorization(insufficient_fee_authorization, None, rng).unwrap();
         let insufficient_fee_transaction =
-            Transaction::from_deployment(*transaction.owner().unwrap(), deployment.clone(), insufficient_fee).unwrap();
+            Transaction::from_deployment(transaction.owner().unwrap().clone(), deployment.clone(), insufficient_fee)
+                .unwrap();
         assert!(ledger.check_transaction_basic(&insufficient_fee_transaction, None, rng).is_err());
     }
 }
@@ -1371,7 +1372,7 @@ function create_duplicate_record:
 
         // Extract the deployment and owner.
         let deployment = transaction.deployment().unwrap().clone();
-        let owner = *transaction.owner().unwrap();
+        let owner = transaction.owner().unwrap().clone();
 
         // Create a new fee for the execution.
         let fee_authorization = ledger
@@ -3960,6 +3961,8 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let pq_first_address = TAddress::from_ml_dsa_65_public_key(&pq_first.public_key())?;
     let pq_second_address = TAddress::from_ml_dsa_65_public_key(&pq_second.public_key())?;
 
+    let migration_key = MlDsa65SigningKey::from_seed(&[9; 32]);
+    let migration_address = TAddress::from_ml_dsa_65_public_key(&migration_key.public_key())?;
     let state_root = ledger.latest_state_root();
     let body = |signer, recipient, amount, salt| -> Result<_> {
         let mut body = BuiltinBody {
@@ -3977,7 +3980,8 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         Ok(body)
     };
     let p521_in = body(legacy_signer, BuiltinAddress::Transparent(p521_first_address), 100 * CREDIT, 1)?;
-    let pq_in = body(legacy_signer, BuiltinAddress::Transparent(pq_first_address), 100 * CREDIT, 2)?;
+    let deposit = console::account::ZAddress::new(pq_first_address, [0x11; 1184])?;
+    let pq_in = body(legacy_signer, deposit.to_string().parse()?, 100 * CREDIT, 2)?;
     let p521_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(p521_in.clone(), &private_key, rng)?)?;
     let pq_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(pq_in, &private_key, rng)?)?;
     let fee = |transaction: &Transaction<CurrentNetwork>| -> Result<u64> {
@@ -4030,9 +4034,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             _ => bail!("Invalid account balance"),
         }
     };
-    let transparent_key = |address: TAddress| -> Result<Plaintext<CurrentNetwork>> {
-        format!("[{}]", address.as_bytes().iter().map(|byte| format!("{byte}u8")).join(", ")).parse()
-    };
+    let transparent_key = |address: TAddress| -> Result<Plaintext<CurrentNetwork>> { address.to_string().parse() };
 
     while ledger.latest_height() < activation - 2 {
         let block = prepare(vec![], rng)?;
@@ -4041,6 +4043,18 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     }
 
     assert!(ledger.check_transaction_basic(&p521_in_tx, None, rng).is_err());
+    let prove = |function: &str, recipient: String, amount: u64, rng: &mut TestRng| -> Result<_> {
+        let inputs = [recipient.parse::<Value<CurrentNetwork>>()?, format!("{amount}u64").parse()?];
+        let tx = ledger.vm.execute(&private_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
+        ensure!(matches!(&tx, Transaction::Execute(..)), "Expected a proved execution");
+        let decoded = Transaction::from_bytes_le(&tx.to_bytes_le()?)?;
+        assert_eq!(tx, decoded);
+        assert_eq!(tx, serde_json::from_str(&serde_json::to_string(&tx)?)?);
+        Ok(decoded)
+    };
+    let migration = prove("transfer_public", migration_address.to_string(), 40 * CREDIT, rng)?;
+    let error = replay.vm.check_transaction(&migration, None, rng).expect_err("Transfers are inactive");
+    assert!(format!("{error:#}").contains("Transparent transfers are inactive"), "{error:#}");
     let pre_activation = prepare(vec![p521_in_tx.clone()], rng)?;
     assert!(pre_activation.transactions().is_empty());
     assert_eq!(pre_activation.aborted_transaction_ids(), &[p521_in_tx.id()]);
@@ -4063,8 +4077,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         .filter(|op| matches!(op, FinalizeOperation::InitializeMapping(_)))
         .collect::<Vec<_>>();
     let schema = ledger.get_program(credits_t)?;
-    let expected_mappings =
-        ["account", "bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
+    let expected_mappings = ["bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
     assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
     assert!(!ledger.vm.process().contains_program(&credits_t));
     let expected_initializers = schema
@@ -4079,8 +4092,9 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     assert_eq!(initializers, expected_initializers);
+    assert!(!ledger.vm.finalize_store().contains_mapping_confirmed(&credits_t, &account)?);
     for transparent in [p521_first_address, pq_first_address] {
-        assert_eq!(balance(&ledger, credits_t, &transparent_key(transparent)?)?, 100 * CREDIT);
+        assert_eq!(balance(&ledger, ProgramID::credits(), &transparent_key(transparent)?)?, 100 * CREDIT);
     }
     assert_eq!(ledger.get_confirmed_transaction(p521_in_tx.id())?.id(), p521_in_tx.id());
 
@@ -4112,11 +4126,9 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         body(pq_second_account, payout, 100 * CREDIT, 8)?,
         &pq_second,
     )?)?;
-    let unfunded = MlDsa65SigningKey::from_seed(&[9; 32]);
-    let unpayable_address = TAddress::from_ml_dsa_65_public_key(&unfunded.public_key())?;
     let unpayable = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
-        body(BuiltinAddress::Transparent(unpayable_address), payout, CREDIT, 9)?,
-        &unfunded,
+        body(BuiltinAddress::Transparent(migration_address), payout, CREDIT, 9)?,
+        &migration_key,
     )?)?;
 
     assert!(ledger.check_transaction_basic(&p521_in_tx, None, rng).is_err());
@@ -4169,20 +4181,193 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         let payout_key = Plaintext::from(Literal::Address(legacy_recipient));
         assert_eq!(balance(ledger, ProgramID::credits(), &payout_key)?, 2 * CREDIT);
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(p521_first_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(p521_first_address)?)?,
             90 * CREDIT - fee(&p521_transfer)?
         );
-        assert_eq!(balance(ledger, credits_t, &transparent_key(pq_first_address)?)?, 90 * CREDIT - fee(&pq_transfer)?);
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(p521_second_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(pq_first_address)?)?,
+            90 * CREDIT - fee(&pq_transfer)?
+        );
+        assert_eq!(
+            balance(ledger, ProgramID::credits(), &transparent_key(p521_second_address)?)?,
             9 * CREDIT - fee(&p521_out)? - fee(&self_transfer)?
         );
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(pq_second_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
             9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
         );
-        assert_eq!(balance(ledger, credits_t, &transparent_key(unpayable_address)?)?, 0);
+        assert_eq!(balance(ledger, ProgramID::credits(), &transparent_key(migration_address)?)?, 0);
     }
+    // Prove the same credits function with each recipient layout. The replay VM has no sender keys.
+    let before = balance(&ledger, ProgramID::credits(), &legacy_key)?;
+    let mut spent = 0;
+    for (tx, amount) in [
+        (migration, 40 * CREDIT),
+        (prove("transfer_public", legacy_recipient.to_string(), CREDIT, rng)?, CREDIT),
+        (prove("transfer_public_as_signer", p521_first_address.to_string(), CREDIT, rng)?, CREDIT),
+    ] {
+        replay.vm.check_transaction(&tx, None, rng)?;
+        spent += amount + fee(&tx)?;
+        let block = prepare(vec![tx], rng)?;
+        assert_eq!(block.transactions().len(), 1);
+        verify_and_apply(&block, rng)?;
+    }
+    let migrated_key = transparent_key(migration_address)?;
+    for ledger in [&ledger, &replay] {
+        assert_eq!(balance(ledger, ProgramID::credits(), &legacy_key)?, before - spent);
+        assert_eq!(balance(ledger, ProgramID::credits(), &migrated_key)?, 40 * CREDIT);
+        assert_eq!(
+            balance(ledger, ProgramID::credits(), &transparent_key(p521_first_address)?)?,
+            91 * CREDIT - fee(&p521_transfer)?
+        );
+    }
+    // Only the ML-DSA signer controls the newly credited entry.
+    let spend = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+        body(BuiltinAddress::Transparent(migration_address), payout, CREDIT, 12)?,
+        &migration_key,
+    )?)?;
+    let remaining = 39 * CREDIT - fee(&spend)?;
+    replay.vm.check_transaction(&spend, None, rng)?;
+    verify_and_apply(&prepare(vec![spend], rng)?, rng)?;
+    for ledger in [&ledger, &replay] {
+        assert_eq!(balance(ledger, ProgramID::credits(), &migrated_key)?, remaining);
+        assert_eq!(
+            balance(ledger, ProgramID::credits(), &Plaintext::from(Literal::Address(legacy_recipient)))?,
+            4 * CREDIT
+        );
+    }
+    let accept = |tx: Transaction<CurrentNetwork>, rng: &mut TestRng| -> Result<()> {
+        assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
+        assert_eq!(tx, serde_json::from_str(&serde_json::to_string(&tx)?)?);
+        replay.vm.check_transaction(&tx, None, rng)?;
+        let block = prepare(vec![tx.clone()], rng)?;
+        assert_eq!(block.transactions().num_accepted(), 1, "{}", block.transactions());
+        verify_and_apply(&block, rng)?;
+        assert_eq!(replay.get_unconfirmed_transaction(&tx.id())?, tx);
+        Ok(())
+    };
+
+    // A wallet alias leaves the existing record and its spend status unchanged.
+    let mint = prove("transfer_public_to_private", address.to_string(), 10 * CREDIT, rng)?;
+    let start = balance(&ledger, ProgramID::credits(), &legacy_key)?;
+    let mint_fee = fee(&mint)?;
+    let minted = *mint.commitments().next().context("No minted record")?;
+    accept(mint, rng)?;
+    let view = ViewKey::try_from(&private_key)?;
+    let microcredits = Identifier::from_str("microcredits")?;
+    let find = || -> Result<_> {
+        Ok(ledger
+            .find_records(&view, RecordsFilter::SlowUnspent(private_key))?
+            .find(|(commitment, _)| *commitment == minted))
+    };
+    let (commitment, record) = find()?.context("Missing legacy record")?;
+    assert!(matches!(record.data().get(&microcredits),
+        Some(Entry::Private(Plaintext::Literal(Literal::U64(amount),_))) if **amount == 10*CREDIT));
+    let mut registry = console::account::AliasRegistry::<CurrentNetwork>::new(genesis.hash())?;
+    registry.register(&console::account::AliasRegistration::sign(
+        genesis.hash(),
+        &private_key,
+        &migration_key,
+        rng,
+    )?)?;
+    registry.close();
+    assert_eq!(registry.registered_signer(address), Some(migration_address));
+    assert_eq!(find()?, Some((commitment, record.clone())));
+    let inputs =
+        [Value::Record(record), migration_address.to_string().parse()?, format!("{}u64", 10 * CREDIT).parse()?];
+    let exit = |priority, rng: &mut TestRng| {
+        ledger.vm.execute(
+            &private_key,
+            ("credits.aleo", "transfer_private_to_public"),
+            inputs.iter(),
+            None,
+            priority,
+            None,
+            rng,
+        )
+    };
+    let payment = exit(1, rng)?;
+    let duplicate = exit(2, rng)?;
+    let serial = *payment.serial_numbers().next().context("No serial number")?;
+    assert_ne!(payment.id(), duplicate.id());
+    assert_eq!(duplicate.serial_numbers().next(), Some(&serial));
+    let total = 10 * CREDIT + mint_fee + fee(&payment)?;
+    accept(payment, rng)?;
+    for chain in [&ledger, &replay] {
+        assert_eq!(balance(chain, ProgramID::credits(), &legacy_key)?, start - total);
+        assert_eq!(balance(chain, ProgramID::credits(), &migrated_key)?, remaining + 10 * CREDIT);
+        assert!(chain.contains_serial_number(&serial)?);
+        assert!(chain.vm.check_transaction(&duplicate, None, rng).is_err());
+    }
+    assert!(find()?.is_none());
+
+    // A separate account pays for the upgrades after the administrator registers a signing key.
+    let admin = PrivateKey::<CurrentNetwork>::new(rng)?;
+    let admin_id = Address::try_from(&admin)?;
+    accept(prove("transfer_public", admin_id.to_string(), 10000 * CREDIT, rng)?, rng)?;
+    let edition = |extra: &str| {
+        Program::from_str(&format!(
+            "program mayaregistry.aleo;
+        function sum:
+            input r0 as u8.public;
+            add r0 1u8 into r1;
+            output r1 as u8.public;
+        {extra}
+        constructor:
+            assert.eq program_owner {admin_id};"
+        ))
+    };
+    let initial = edition("")?;
+    let program_id = *initial.id();
+    let program_address = program_id.to_address()?;
+    accept(ledger.vm.deploy(&admin, &initial, None, 0, None, rng)?, rng)?;
+    let dependent = Program::from_str(
+        "import mayaregistry.aleo;
+        program mayaclient.aleo;
+        function run:
+            input r0 as u8.public;
+            call mayaregistry.aleo/sum r0 into r1;
+            output r1 as u8.public;
+        constructor:
+            assert.eq edition 0u16;",
+    )?;
+    accept(ledger.vm.deploy(&private_key, &dependent, None, 0, None, rng)?, rng)?;
+    let first = edition("function first:")?;
+    let pairing = ledger.vm.deploy_with_program_alias(&private_key, Some(&admin), &migration_key, &first, rng)?;
+    let paired = pairing.deployment().context("Expected a deployment")?;
+    assert_eq!(paired.program_owner(), Some(admin_id));
+    assert_eq!(paired.alias_signer(), Some(migration_address));
+    assert_ne!(paired.to_deployment_id()?, paired.clone().with_alias_signer(None)?.to_deployment_id()?);
+    let fork = console::program::ProgramOwner::pair(
+        &admin,
+        &migration_key,
+        ledger.latest_hash(),
+        program_id,
+        paired.to_deployment_id()?,
+        rng,
+    )?;
+    let fork_tx = Transaction::from_deployment(fork, paired.clone(), pairing.fee_transition().context("Missing fee")?)?;
+    let error = replay.vm.check_transaction(&fork_tx, None, rng).expect_err("Wrong genesis");
+    assert!(format!("{error:#}").contains("Incorrect program alias genesis"), "{error:#}");
+    accept(pairing, rng)?;
+    let second = edition("function first: function second:")?;
+    let old = ledger.vm.deploy(&admin, &second, None, 0, None, rng)?;
+    let error = replay.vm.check_transaction(&old, None, rng).expect_err("A paired program requires ML-DSA");
+    assert!(format!("{error:#}").contains("Registered program signer"), "{error:#}");
+    assert!(ledger.vm.deploy_with_program_alias(&private_key, None, &pq_first, &second, rng).is_err());
+    assert!(ledger.vm.deploy_with_program_alias(&private_key, Some(&admin), &pq_first, &second, rng).is_err());
+    let upgrade = ledger.vm.deploy_with_program_alias(&private_key, None, &migration_key, &second, rng)?;
+    let upgrade_id = upgrade.id();
+    accept(upgrade, rng)?;
+    for chain in [&ledger, &replay] {
+        assert_eq!(chain.get_program(program_id)?.id().to_address()?, program_address);
+        let stored = chain.get_unconfirmed_transaction(&upgrade_id)?;
+        let owner = stored.owner().context("Missing program owner")?;
+        assert_eq!(owner.address(), admin_id);
+        assert_eq!(owner.alias_signer()?, Some(migration_address));
+    }
+    let inputs = [Value::<CurrentNetwork>::from_str("3u8")?];
+    accept(ledger.vm.execute(&private_key, ("mayaclient.aleo", "run"), inputs.iter(), None, 0, None, rng)?, rng)?;
     #[cfg(feature = "rocks")]
     {
         drop(replay);
@@ -4191,7 +4376,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         assert_eq!(reopened.get_program(credits_t)?, schema);
         assert_eq!(reopened.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
         assert_eq!(
-            balance(&reopened, credits_t, &transparent_key(pq_second_address)?)?,
+            balance(&reopened, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
             9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
         );
     }

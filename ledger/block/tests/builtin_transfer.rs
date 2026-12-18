@@ -38,7 +38,7 @@ type CurrentTransaction = Transaction<CurrentNetwork>;
 
 const LEGACY_TEST_KEY_SEED: u64 = 3;
 const LEGACY_SIGNATURE_RNG_SEED: u64 = 0x416c_656f;
-const GOLDEN_RECIPIENT: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
+const GOLDEN_RECIPIENT: &str = "aleo1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mect554c87";
 
 fn hex(bytes: &[u8]) -> String {
     let digits = b"0123456789abcdef";
@@ -797,5 +797,165 @@ fn legacy_delegation_receipts_enforce_action_limits() -> Result<()> {
             assert!(ConfirmedTransaction::<CurrentNetwork>::read_le_unchecked(bytes.as_slice()).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn long_destination_has_one_canonical_public_intent() -> Result<()> {
+    use snarkvm_console::account::ZAddress;
+    let (expected, key) = golden_body()?;
+    let short: TAddress = GOLDEN_RECIPIENT.parse()?;
+    let long = ZAddress::new(short, [0x11; 1184])?.to_string();
+    let mut body = expected.clone();
+    body.action = BuiltinAction::Transfer { recipient: long.parse()?, amount: 100_000_000 };
+    assert_eq!(body, expected);
+    assert_eq!(body.to_bytes_le()?, expected.to_bytes_le()?);
+    assert_eq!(body.intent_field()?, expected.intent_field()?);
+    assert_eq!(body.minimum_base_fee()?, expected.minimum_base_fee()?);
+    let signed = SignedBuiltin::sign_legacy(body, &key, &mut TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED))?;
+    let tx = CurrentTransaction::from_builtin(signed)?;
+    let mut json = serde_json::to_value(&tx)?;
+    assert_eq!(json["builtin"]["body"]["recipient"], GOLDEN_RECIPIENT);
+    json["builtin"]["body"]["recipient"] = json!(long);
+    assert!(serde_json::from_value::<CurrentTransaction>(json).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_record_exit_is_separate_from_alias_registration() -> Result<()> {
+    use snarkvm_console::{
+        account::{AliasRegistration, AliasRegistry},
+        program::{Plaintext, ProgramID, Record},
+    };
+    type Credits = Record<CurrentNetwork, Plaintext<CurrentNetwork>>;
+    let (body, maya) = golden_body()?;
+    let owner = Address::try_from(&maya)?;
+    let replacement = MlDsa65SigningKey::from_seed(&[34; 32]);
+    let record = |amount: u64| -> Result<Credits> {
+        format!("{{ owner: {owner}.private, microcredits: {amount}u64.private, _nonce: 0group.public }}").parse()
+    };
+    let commitment =
+        |opening: &Credits| opening.to_commitment(&ProgramID::credits(), &"credits".parse()?, &CurrentField::zero());
+    let original = record(10_000_000)?;
+    let expected = commitment(&original)?;
+    let mut aliases = AliasRegistry::<CurrentNetwork>::new(body.genesis)?;
+    aliases.register(&AliasRegistration::sign(body.genesis, &maya, &replacement, &mut TestRng::fixed(9))?)?;
+    assert_eq!(**original.owner(), owner);
+    assert_eq!(commitment(&original)?, expected);
+    let serial = Credits::serial_number(maya, expected)?;
+    let mut spent = std::collections::HashSet::new();
+    let mut exit = |open: bool, key: PrivateKey<CurrentNetwork>, opening: &Credits| -> Result<bool> {
+        if !open || Address::try_from(&key)? != **opening.owner() || commitment(opening)? != expected {
+            return Ok(false);
+        }
+        Ok(spent.insert(Credits::serial_number(key, expected)?))
+    };
+    assert!(!exit(true, maya, &record(11_000_000)?)?);
+    assert!(!exit(true, PrivateKey::new(&mut TestRng::fixed(45))?, &original)?);
+    assert!(!exit(false, maya, &original)?);
+    assert!(exit(true, maya, &original)?);
+    assert!(!exit(true, maya, &original)?);
+    assert!(spent.contains(&serial));
+    Ok(())
+}
+
+#[test]
+fn upgrades_keep_the_callee_and_change_who_can_act() -> Result<()> {
+    use snarkvm_console::{
+        account::{AliasRegistration, AliasRegistry},
+        program::{ProgramID, ProgramOwner},
+    };
+    let (body, maya) = golden_body()?;
+    let mut rng = TestRng::fixed(91);
+    let old = Address::try_from(&maya)?;
+    let new = MlDsa65SigningKey::from_seed(&[8; 32]);
+    let identity = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    let callee = "maya.aleo".parse::<ProgramID<CurrentNetwork>>()?.to_address()?;
+    let caller = "caller.aleo".parse::<ProgramID<CurrentNetwork>>()?.to_address()?;
+    let deployment = CurrentField::from_u64(71);
+    let next = CurrentField::from_u64(72);
+    let original = ProgramOwner::new(&maya, deployment, &mut rng)?;
+    assert!(original.verify(deployment));
+    let upgrade =
+        [b"upgrade".as_slice(), &callee.to_bytes_le()?, &deployment.to_bytes_le()?, &next.to_bytes_le()?].concat();
+    let transfer = [
+        b"transfer-owner".as_slice(),
+        &body.genesis.to_bytes_le()?,
+        &callee.to_bytes_le()?,
+        &deployment.to_bytes_le()?,
+        identity.as_bytes(),
+    ]
+    .concat();
+    let assignment = maya.sign_bytes(&transfer, &mut rng)?;
+    let former = ProgramOwner::new(&maya, next, &mut rng)?;
+    for keep_identifier in [false, true] {
+        let mut registry = AliasRegistry::<CurrentNetwork>::new(body.genesis)?;
+        let mut owner = BuiltinAddress::Legacy(original.address());
+        let mut programs = std::collections::HashMap::from([(callee, deployment)]);
+        let references = std::collections::HashMap::from([(caller, callee)]);
+        if keep_identifier {
+            registry.register(&AliasRegistration::sign(body.genesis, &maya, &new, &mut rng)?)?;
+        } else {
+            assert!(registry.allows_legacy(old) && assignment.verify_bytes(&old, &transfer));
+            assert!(!assignment.verify_bytes(&old, &upgrade));
+            owner = BuiltinAddress::Transparent(identity);
+        }
+        let legacy_allowed =
+            owner == BuiltinAddress::Legacy(former.address()) && registry.allows_legacy(former.address());
+        assert!(!(legacy_allowed && former.verify(next)));
+        registry.close();
+        match owner {
+            BuiltinAddress::Legacy(address) => {
+                let proof = registry.prove(address, &new, &upgrade)?;
+                assert!(registry.authorize(address, &transfer, &proof).is_err());
+                registry.authorize(address, &upgrade, &proof)?;
+            }
+            BuiltinAddress::Transparent(address) => {
+                let signature = new.sign_owner_action::<CurrentNetwork>(body.genesis, &upgrade)?;
+                let verify = |intent| {
+                    address.verify_owner_action::<CurrentNetwork>(body.genesis, &new.public_key(), intent, &signature)
+                };
+                assert!(verify(&transfer).is_err());
+                verify(&upgrade)?;
+            }
+        }
+        assert_eq!(programs.insert(callee, next), Some(deployment));
+        assert_eq!(programs[&references[&caller]], next);
+    }
+    Ok(())
+}
+
+#[test]
+fn program_alias_signatures_bind_program_chain_and_deployment() -> Result<()> {
+    use snarkvm_console::program::{ProgramID, ProgramOwner};
+    if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+        return Ok(());
+    }
+    let (body, legacy) = golden_body()?;
+    let program = "maya.aleo".parse::<ProgramID<CurrentNetwork>>()?;
+    let key = MlDsa65SigningKey::from_seed(&[36; 32]);
+    let other = MlDsa65SigningKey::from_seed(&[37; 32]);
+    let id = CurrentField::from_u64(7);
+    let next = CurrentField::from_u64(8);
+    let owner = ProgramOwner::pair(&legacy, &key, body.genesis, program, id, &mut TestRng::fixed(17))?;
+    assert_eq!(owner.address(), Address::try_from(&legacy)?);
+    assert_eq!(owner.alias_signer()?, Some(TAddress::from_ml_dsa_65_public_key(&key.public_key())?));
+    assert!(owner.verify(id));
+    assert!(!owner.verify(next));
+    assert!(owner.authorize_upgrade(&other, next).is_err());
+    let upgraded = owner.authorize_upgrade(&key, next)?;
+    assert!(upgraded.verify(next));
+    assert!(!upgraded.verify(id));
+    assert_eq!(upgraded, ProgramOwner::from_bytes_le(&upgraded.to_bytes_le()?)?);
+    assert_eq!(upgraded, upgraded.to_string().parse::<ProgramOwner<CurrentNetwork>>()?);
+    let mut wrong = serde_json::to_value(&upgraded)?;
+    wrong["program"] = "other.aleo".into();
+    assert!(!serde_json::from_value::<ProgramOwner<CurrentNetwork>>(wrong)?.verify(next));
+    let mut wrong = serde_json::to_value(&upgraded)?;
+    wrong["genesis"] = serde_json::to_value(<CurrentNetwork as Network>::BlockHash::rand(&mut TestRng::fixed(90)))?;
+    assert!(!serde_json::from_value::<ProgramOwner<CurrentNetwork>>(wrong)?.verify(next));
+    let mut bytes = upgraded.to_bytes_le()?;
+    bytes.pop();
+    assert!(ProgramOwner::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
     Ok(())
 }

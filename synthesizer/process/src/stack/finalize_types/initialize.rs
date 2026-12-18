@@ -18,6 +18,19 @@ use snarkvm_synthesizer_program::types_equivalent;
 use super::*;
 
 impl<N: Network> FinalizeTypes<N> {
+    /// Only address keys accept a tagged account. Values and curve operands keep their declared types.
+    fn mapping_key_matches(stack: &Stack<N>, declared: &PlaintextType<N>, key: &PlaintextType<N>) -> Result<bool> {
+        if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+            && matches!(declared, PlaintextType::Literal(LiteralType::Address))
+            && let PlaintextType::Array(array) = key
+            && matches!(array.next_element_type(), PlaintextType::Literal(LiteralType::U8))
+            && **array.length() as usize == console::program::AccountAddress::<N>::SIZE_IN_BYTES
+        {
+            return Ok(true);
+        }
+        types_equivalent(stack, declared, stack, key)
+    }
+
     /// Initializes a new instance of `FinalizeTypes` for the given constructor.
     /// Checks that the given constructor is well-formed for the given stack.
     #[inline]
@@ -416,7 +429,7 @@ impl<N: Network> FinalizeTypes<N> {
             FinalizeType::DynamicFuture => bail!("A dynamic future cannot be used as a key in a `contains` command"),
         };
         // Check that the key type in the mapping is equivalent to the key type in the instruction.
-        if !types_equivalent(stack, &mapping_key_type, stack, &key_type)? {
+        if !Self::mapping_key_matches(stack, &mapping_key_type, &key_type)? {
             bail!(
                 "Key type in `contains` '{key_type}' does not match the key type in the mapping '{mapping_key_type}'."
             )
@@ -538,7 +551,7 @@ impl<N: Network> FinalizeTypes<N> {
             FinalizeType::DynamicFuture => bail!("A dynamic future cannot be used as a key in a `get` command"),
         };
         // Check that the key type in the mapping is equivalent to the key type in the instruction.
-        if !types_equivalent(stack, &mapping_key_type, stack, &key_type)? {
+        if !Self::mapping_key_matches(stack, &mapping_key_type, &key_type)? {
             bail!("Key type in `get` '{key_type}' does not match the key type in the mapping '{mapping_key_type}'.")
         }
         // Get the destination register.
@@ -654,7 +667,7 @@ impl<N: Network> FinalizeTypes<N> {
             FinalizeType::DynamicFuture => bail!("A dynamic future cannot be used as a key in a `get.or_use` command"),
         };
         // Check that the key type in the mapping is equivalent to the key type.
-        if !types_equivalent(stack, &mapping_key_type, stack, &key_type)? {
+        if !Self::mapping_key_matches(stack, &mapping_key_type, &key_type)? {
             bail!(
                 "Key type in `get.or_use` '{key_type}' does not match the key type in the mapping '{mapping_key_type}'."
             )
@@ -794,7 +807,7 @@ impl<N: Network> FinalizeTypes<N> {
             FinalizeType::DynamicFuture => bail!("A dynamic future cannot be used as a key in a `set` command"),
         };
         // Check that the key type in the mapping is equivalent the key type.
-        if !types_equivalent(stack, mapping_key_type, stack, &key_type)? {
+        if !Self::mapping_key_matches(stack, mapping_key_type, &key_type)? {
             bail!("Key type in `set` '{key_type}' does not match the key type in the mapping '{mapping_key_type}'.")
         }
         // Retrieve the type of the value.
@@ -837,7 +850,7 @@ impl<N: Network> FinalizeTypes<N> {
             FinalizeType::DynamicFuture => bail!("A dynamic future cannot be used as a key in a `remove` command"),
         };
         // Check that the key type in the mapping is equivalent the key type.
-        if !types_equivalent(stack, mapping_key_type, stack, &key_type)? {
+        if !Self::mapping_key_matches(stack, mapping_key_type, &key_type)? {
             bail!("Key type in `remove` '{key_type}' does not match the key type in the mapping '{mapping_key_type}'.")
         }
         Ok(())

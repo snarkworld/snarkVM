@@ -24,6 +24,15 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 
 mod address;
 
+mod alias;
+pub use alias::{AliasAuthorization, AliasRegistration, AliasRegistry};
+
+mod payment_address;
+pub use payment_address::{PaymentAddress, ZAddress};
+
+mod private_payment;
+pub use private_payment::{PrivatePayment, RecordDecryptionKey};
+
 mod t_address;
 pub use t_address::{
     MlDsa65SigningKey,

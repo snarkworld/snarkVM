@@ -44,12 +44,7 @@ const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
 const P521_PUBLIC_KEY_SIZE: usize = 67;
 const P521_SIGNATURE_SIZE: usize = 132;
 
-/// An account in a built-in public call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltinAddress<N: Network> {
-    Legacy(Address<N>),
-    Transparent(TAddress),
-}
+pub use console::program::AccountAddress as BuiltinAddress;
 
 /// The typed arguments to a built-in public call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

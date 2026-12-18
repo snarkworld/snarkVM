@@ -279,6 +279,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     "Cannot deploy, upgrade or amend '{PROTOCOL_CONTROLS_PROGRAM_ID}'"
                 );
                 // Verify the signature corresponds to the transaction ID.
+                self.check_program_alias(deployment, owner)?;
                 ensure!(owner.verify(*deployment_id), "Invalid owner signature for deployment transaction '{id}'");
 
                 // Get the deployment version.
@@ -949,6 +950,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             false => InclusionVersion::V1,
         };
 
+        for transfer in execution.transitions().filter(|transition| transition.is_transparent_transfer()) {
+            let height = block_height.checked_add(1).context("Candidate height overflow")?;
+            ensure!(
+                N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation),
+                "Transparent transfers are inactive"
+            );
+            macro_rules! prepare_transfer {
+                ($process:expr, $network:path, $aleo:path) => {{
+                    let stack = $process.get_stack(ProgramID::<$network>::credits())?;
+                    let name = cast_ref!((*transfer.function_name()) as Identifier<$network>);
+                    stack.synthesize_transparent_transfer::<$aleo, _>(name, &mut rand::rng())
+                }};
+            }
+            process!(self, prepare_transfer)?;
+        }
+
         // Perform checks if the execution contains `credits.aleo/upgrade`.
         if execution.transitions().any(|t| t.is_upgrade()) {
             // Do not allow `credits.aleo/upgrade` calls on the previous inclusion version or until after the migration block has passed.
@@ -1221,7 +1238,7 @@ function identity:
             rng,
         )?;
         let fee = vm.execute_fee_authorization(authorization, None, rng)?;
-        let upgraded_deploy = Transaction::from_deployment(*owner, deployment.as_ref().clone(), fee)?;
+        let upgraded_deploy = Transaction::from_deployment(owner.clone(), deployment.as_ref().clone(), fee)?;
         vm.check_transaction(&upgraded_deploy, None, rng)?;
         let block = test_helpers::sample_next_block(&vm, &private_key, &[upgraded, upgraded_deploy], rng)?;
         assert_eq!(block.transactions().num_accepted(), 2);

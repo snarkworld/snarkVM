@@ -22,6 +22,9 @@ impl<A: Aleo> Equal<Self> for Literal<A> {
     fn is_equal(&self, other: &Self) -> Self::Output {
         match (self, other) {
             (Self::Address(a), Self::Address(b)) => a.is_equal(b),
+            (Self::Transparent(a), Self::Transparent(b)) => {
+                a.iter().zip_eq(b.iter()).fold(Boolean::constant(true), |acc, (a, b)| acc & a.is_equal(b))
+            }
             (Self::Boolean(a), Self::Boolean(b)) => a.is_equal(b),
             (Self::Field(a), Self::Field(b)) => a.is_equal(b),
             (Self::Group(a), Self::Group(b)) => a.is_equal(b),
@@ -47,6 +50,7 @@ impl<A: Aleo> Equal<Self> for Literal<A> {
     fn is_not_equal(&self, other: &Self) -> Self::Output {
         match (self, other) {
             (Self::Address(a), Self::Address(b)) => a.is_not_equal(b),
+            (Self::Transparent(_), Self::Transparent(_)) => !self.is_equal(other),
             (Self::Boolean(a), Self::Boolean(b)) => a.is_not_equal(b),
             (Self::Field(a), Self::Field(b)) => a.is_not_equal(b),
             (Self::Group(a), Self::Group(b)) => a.is_not_equal(b),

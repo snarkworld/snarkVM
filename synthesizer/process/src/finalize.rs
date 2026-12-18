@@ -45,7 +45,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
 
         // Finalize the deployment based on its version.
         match version {
-            DeploymentVersion::V1 | DeploymentVersion::V2 => {
+            DeploymentVersion::V1 | DeploymentVersion::V2 | DeploymentVersion::V4 => {
                 // Compute the program stack.
                 let mut stack = Stack::new(self.process, deployment.program()).into_indexed(
                     Some((*deploy_program_id, deployment.edition())),

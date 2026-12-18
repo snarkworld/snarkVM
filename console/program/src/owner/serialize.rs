@@ -22,9 +22,16 @@ impl<N: Network> Serialize for ProgramOwner<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut owner = serializer.serialize_struct("ProgramOwner", 2)?;
+                let mut owner =
+                    serializer.serialize_struct("ProgramOwner", if self.alias.is_some() { 6 } else { 2 })?;
                 owner.serialize_field("address", &self.address)?;
                 owner.serialize_field("signature", &self.signature)?;
+                if let Some(alias) = &self.alias {
+                    owner.serialize_field("genesis", &alias.genesis)?;
+                    owner.serialize_field("program", &alias.program)?;
+                    owner.serialize_field("public_key", alias.public_key.as_slice())?;
+                    owner.serialize_field("authorization", alias.authorization.as_slice())?;
+                }
                 owner.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -41,13 +48,34 @@ impl<'de, N: Network> Deserialize<'de> for ProgramOwner<N> {
                 let mut owner = serde_json::Value::deserialize(deserializer)?;
 
                 // Recover the program owner.
-                let owner = Self::from(
+                let alias =
+                    if ["genesis", "program", "public_key", "authorization"].iter().any(|k| owner.get(k).is_some()) {
+                        if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() || owner.as_object().map(|v| v.len()) != Some(6) {
+                            return Err(de::Error::custom("Invalid program alias"));
+                        }
+                        let public_key: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut owner, "public_key")?;
+                        let authorization: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut owner, "authorization")?;
+                        Some(Box::new(ProgramAlias {
+                            genesis: DeserializeExt::take_from_value::<D>(&mut owner, "genesis")?,
+                            program: DeserializeExt::take_from_value::<D>(&mut owner, "program")?,
+                            public_key: public_key
+                                .try_into()
+                                .map_err(|_| de::Error::custom("Invalid ML-DSA public key length"))?,
+                            authorization: authorization
+                                .try_into()
+                                .map_err(|_| de::Error::custom("Invalid ML-DSA signature length"))?,
+                        }))
+                    } else {
+                        None
+                    };
+                let mut owner = Self::from(
                     // Retrieve the address.
                     DeserializeExt::take_from_value::<D>(&mut owner, "address")?,
                     // Retrieve the signature.
                     DeserializeExt::take_from_value::<D>(&mut owner, "signature")?,
                 );
 
+                owner.alias = alias;
                 Ok(owner)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "program owner"),

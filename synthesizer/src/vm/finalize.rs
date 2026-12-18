@@ -683,7 +683,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                         Transaction::from_fee(fee.clone()).map(|fee_tx| (fee_tx, finalize))
                                     })
                                     .map(|(fee_tx, finalize)| {
-                                        let rejected = Rejected::new_deployment(*program_owner, deployment);
+                                        let rejected = Rejected::new_deployment(program_owner.clone(), deployment);
                                         ConfirmedTransaction::rejected_deploy(counter, fee_tx, rejected, finalize)
                                             .and_then(|confirmed_tx| {
                                                 // Store the rejection reason.
@@ -1304,6 +1304,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         if let Err(error) = Self::ensure_credits_t_namespace(transaction) {
+            return ShouldAbortResult::Abort(error.to_string());
+        }
+
+        if let Transaction::Deploy(_, _, owner, deployment, _) = transaction
+            && let Err(error) = self.check_program_alias(deployment, owner)
+        {
             return ShouldAbortResult::Abort(error.to_string());
         }
 
@@ -2822,7 +2828,12 @@ finalize transfer_public:
                     Plaintext::from(Literal::Address(legacy_address)),
                     balance.clone(),
                 )?;
-                store.update_key_value(native, account, transparent_staker_key(native_address), balance)?;
+                store.update_key_value(
+                    legacy,
+                    account,
+                    Plaintext::from(Literal::Transparent(native_address)),
+                    balance,
+                )?;
                 if delegation {
                     let count = Value::from(Plaintext::from(Literal::U32(U32::new(MAX_DELEGATORS - 1))));
                     store.update_key_value(legacy, metadata, legacy_delegators.clone(), count)?;
@@ -2978,7 +2989,7 @@ finalize transfer_public:
             let store = vm.finalize_store();
             let balance = Value::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE)));
             store.update_key_value(legacy, account, legacy_staker_key.clone(), balance.clone())?;
-            store.update_key_value(native, account, transparent_staker_key(validator), balance)?;
+            store.update_key_value(legacy, account, Plaintext::from(Literal::Transparent(validator)), balance)?;
 
             let (function, inputs) = if delegate {
                 let committee = store.get_mapping_confirmed(legacy, "committee".parse()?)?;
