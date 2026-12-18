@@ -26,9 +26,6 @@ use snarkvm_ledger_store::FinalizeStorage;
 /// The protocol-owned program ID for native transparent credits.
 pub const CREDITS_T_PROGRAM_ID: &str = "credits_t.aleo";
 
-/// The maximum number of confirmed built-in calls in a block.
-pub(super) const MAX_BUILTINS_PER_BLOCK: usize = 64;
-
 const CREDITS_T_SCHEMA: &str = r"
 program credits_t.aleo;
 
@@ -128,19 +125,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .collect()
     }
 
-    pub(super) fn ensure_builtin_limit(transactions: &Transactions<N>) -> Result<()> {
-        ensure!(
-            transactions.iter().filter(|tx| tx.is_builtin()).take(MAX_BUILTINS_PER_BLOCK + 1).count()
-                <= MAX_BUILTINS_PER_BLOCK,
-            "Exceeds native transaction limit"
-        );
-        Ok(())
-    }
-
     /// Checks native calls against the current chain before the candidate enters block storage.
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
-        Self::ensure_builtin_limit(transactions)?;
-        for transaction in transactions.iter() {
+        cfg_iter!(transactions).try_for_each(|transaction| {
             let transaction = transaction.transaction();
             Self::ensure_credits_t_namespace(transaction)?;
             if let Transaction::Builtin(id, signed) = transaction {
@@ -150,8 +137,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 );
                 self.check_builtin_at(transaction, signed, height)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Checks that a signed native transaction can be included at the candidate height.

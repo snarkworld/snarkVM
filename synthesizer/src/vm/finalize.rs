@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::{
-    builtin::{BuiltinOutcome, CREDITS_T_PROGRAM_ID, MAX_BUILTINS_PER_BLOCK},
+    builtin::{BuiltinOutcome, CREDITS_T_PROGRAM_ID},
     *,
 };
 
@@ -271,8 +271,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 transaction.id()
             );
         }
-
-        Self::ensure_builtin_limit(transactions)?;
 
         // Retrieve the transactions and their rejected IDs.
         let transactions_and_rejected_ids = cfg_iter!(transactions)
@@ -832,8 +830,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 || builtin_ids.contains(id)
                             {
                                 Some("Duplicate built-in transaction ID")
-                            } else if builtin_ids.len() >= MAX_BUILTINS_PER_BLOCK {
-                                Some("Exceeds native transaction limit")
                             } else {
                                 None
                             };
@@ -1534,17 +1530,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_spend_limit =
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
-        let mut num_builtins = 0;
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
         for transaction in transactions.iter() {
-            if transaction.is_builtin() {
-                if num_builtins >= MAX_BUILTINS_PER_BLOCK {
-                    aborted_transactions.push((*transaction, "Exceeds native transaction limit".to_string()));
-                    continue;
-                }
-                num_builtins += 1;
-            }
-
             match self.should_abort_transaction(
                 transaction,
                 &candidate_transaction_details,

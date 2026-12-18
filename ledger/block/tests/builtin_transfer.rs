@@ -49,6 +49,32 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Returns the minimum base fee: one microcredit per wire byte, the finalize cost of the `credits.aleo` function with the
+/// same state changes, and the discounted cost of the finalize opcode for the signer's scheme.
+fn expected_base_fee(
+    function: &str,
+    signer: BuiltinAddress<CurrentNetwork>,
+    body_len: usize,
+    wire_len: usize,
+) -> Result<u64> {
+    let finalize_cost = match function {
+        "transfer_in" | "transfer" | "transfer_out" => 1_305,
+        "bond_validator" => 4_702,
+        "bond_public" | "bond_legacy" => 4_102,
+        "unbond_public" | "unbond_legacy" => 9_397,
+        "claim_unbond_public" | "claim_legacy" => 1_735,
+        "set_validator_state" => 714,
+        _ => bail!("Unknown built-in function '{function}'"),
+    };
+    let message_len = u64::try_from(b"aleo/builtin/v1".len() + body_len)?;
+    let signature_cost = match signer {
+        BuiltinAddress::Legacy(_) => 40_000 + 75 * message_len,
+        BuiltinAddress::Transparent(address) if address.is_ml_dsa_65() => 115_000 + 30 * message_len,
+        BuiltinAddress::Transparent(_) => 540_000 + 30 * message_len,
+    } / 25;
+    Ok(u64::try_from(wire_len)? + finalize_cost + signature_cost)
+}
+
 fn golden_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwork>)> {
     let key = PrivateKey::try_from(CurrentField::from_u64(LEGACY_TEST_KEY_SEED))?;
     let body = BuiltinBody {
@@ -138,7 +164,10 @@ fn golden_legacy_transfer_in() -> Result<()> {
 
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, 1_421);
+    assert_eq!(
+        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.minimum_base_fee()?),
+        (421, 1_305, 2_323, 4_049)
+    );
     let signed = SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED))?;
     let signed_wire = [unsigned, authorization.clone()].concat();
     assert_eq!(signed.to_bytes_le()?, signed_wire);
@@ -274,7 +303,10 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 1);
     assert_eq!(wire.len(), 493);
-    assert_eq!(body.base_fee, 1_493);
+    assert_eq!(
+        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.base_fee),
+        (493, 1_305, 21_928, 23_726)
+    );
     assert_eq!(wire[293], 2);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
 
@@ -287,7 +319,10 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 2);
     assert_eq!(wire.len(), 5_522);
-    assert_eq!(body.base_fee, 7_098);
+    assert_eq!(
+        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.base_fee),
+        (5_522, 1_305, 4_889, 11_716)
+    );
     assert_eq!(wire[260], 1);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
     let json = serde_json::to_value(&transaction)?;
@@ -453,8 +488,7 @@ fn staking_arguments_and_authorization_are_canonical() -> Result<()> {
             let transaction = CurrentTransaction::from_builtin(signed)?;
             let wire = transaction.to_bytes_le()?;
             assert_eq!(wire.len(), 34 + expected_body.len() + if is_p521 { 200 } else { 5262 });
-            let size = u64::try_from(wire.len())?;
-            assert_eq!(body.base_fee, 1_000 + if is_p521 { size } else { size * size / 5_000 });
+            assert_eq!(body.base_fee, expected_base_fee(name, body.signer, expected_body.len(), wire.len())?);
             assert_eq!(&wire[34..34 + expected_body.len()], expected_body);
             assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
             let json = serde_json::to_value(&transaction)?;
@@ -558,13 +592,7 @@ fn legacy_delegation_encoding_and_signer_directions() -> Result<()> {
             };
             let body_len = 121 + arguments.len() + signer_bytes.len();
             let wire_len = 34 + body_len + auth_size;
-            let size = u64::try_from(wire_len)?;
-            body.base_fee = 1_000
-                + if size <= CurrentNetwork::EXECUTION_STORAGE_PENALTY_THRESHOLD {
-                    size
-                } else {
-                    size * size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
-                };
+            body.base_fee = expected_base_fee(name, signer, body_len, wire_len)?;
             let expected_body = [
                 &[1, 1, 0][..],
                 &body.genesis.to_bytes_le()?,

@@ -4183,6 +4183,22 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         );
         assert_eq!(balance(ledger, credits_t, &transparent_key(unpayable_address)?)?, 0);
     }
+
+    // Built-in transactions have no count limit of their own.
+    let transfers = (100..165)
+        .map(|salt| {
+            Transaction::from_builtin(SignedBuiltin::sign_p521(
+                body(p521_first_account, p521_second_account, CREDIT, salt)?,
+                &p521_first,
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let many_builtins = prepare(transfers, rng)?;
+    assert!(many_builtins.aborted_transaction_ids().is_empty());
+    assert_eq!(many_builtins.transactions().len(), 65);
+    assert!(many_builtins.transactions().iter().all(|transaction| !transaction.is_rejected()));
+    verify_and_apply(&many_builtins, rng)?;
+
     #[cfg(feature = "rocks")]
     {
         drop(replay);

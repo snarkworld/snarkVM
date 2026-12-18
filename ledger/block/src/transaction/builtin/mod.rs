@@ -34,7 +34,22 @@ use console::{
 const CALL_VERSION: u8 = 1;
 const CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
-const OPERATION_COST: u64 = 1_000;
+// The finalize costs, after the ARC-5 discount, of the `credits.aleo` functions that make the same state changes.
+// `snarkvm-synthesizer-process` checks them against `credits.aleo`.
+const TRANSFER_PUBLIC_FINALIZE_COST: u64 = 1_305;
+const BOND_VALIDATOR_FINALIZE_COST: u64 = 4_702;
+const BOND_PUBLIC_FINALIZE_COST: u64 = 4_102;
+const UNBOND_PUBLIC_FINALIZE_COST: u64 = 9_397;
+const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_735;
+const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 714;
+// The base and per-byte costs, before the ARC-5 discount, of the finalize opcodes for each signature scheme:
+// `sign.verify`, `mldsa65.verify` and `ecdsa.verify.p521.sha512`.
+// `snarkvm-synthesizer-process` checks them against its opcode costs.
+const LEGACY_VERIFY_BASE_COST: u64 = 40_000;
+const LEGACY_VERIFY_PER_BYTE_COST: u64 = 75;
+const ML_DSA_65_VERIFY_BASE_COST: u64 = 115_000;
+const P521_VERIFY_BASE_COST: u64 = 540_000;
+const T_ADDRESS_VERIFY_PER_BYTE_COST: u64 = 30;
 const LEGACY_AUTH: u8 = 0;
 const ML_DSA_65_AUTH: u8 = 1;
 const P521_AUTH: u8 = 2;
@@ -103,6 +118,17 @@ impl BuiltinFunction {
             Self::ClaimLegacy => "claim_legacy",
         }
     }
+
+    const fn finalize_cost(self) -> u64 {
+        match self {
+            Self::TransferIn | Self::Transfer | Self::TransferOut => TRANSFER_PUBLIC_FINALIZE_COST,
+            Self::BondValidator => BOND_VALIDATOR_FINALIZE_COST,
+            Self::BondPublic | Self::BondLegacy => BOND_PUBLIC_FINALIZE_COST,
+            Self::UnbondPublic | Self::UnbondLegacy => UNBOND_PUBLIC_FINALIZE_COST,
+            Self::ClaimUnbondPublic | Self::ClaimLegacy => CLAIM_UNBOND_PUBLIC_FINALIZE_COST,
+            Self::SetValidatorState => SET_VALIDATOR_STATE_FINALIZE_COST,
+        }
+    }
 }
 
 /// The canonical unsigned intent for a built-in public call.
@@ -120,17 +146,47 @@ pub struct BuiltinBody<N: Network> {
 }
 
 impl<N: Network> BuiltinBody<N> {
-    /// Returns the fee quote for the complete transaction under the development schedule.
+    /// Returns the minimum base fee: the storage, finalize and signature costs.
     pub fn minimum_base_fee(&self) -> Result<u64> {
+        let (storage, finalize, signature) = (self.storage_cost()?, self.finalize_cost()?, self.signature_cost()?);
+        storage
+            .checked_add(finalize)
+            .and_then(|cost| cost.checked_add(signature))
+            .ok_or_else(|| anyhow!("Built-in fee quote overflow"))
+    }
+
+    /// Returns the storage cost: one microcredit per byte of the complete transaction.
+    ///
+    /// Every field of a built-in transaction has a fixed size, so the quadratic penalty that executions pay above
+    /// `N::EXECUTION_STORAGE_PENALTY_THRESHOLD` does not apply. An action with a variable-length field would need a
+    /// size limit or that penalty.
+    pub fn storage_cost(&self) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
-        let size = u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size())?;
-        let storage_cost = if size <= N::EXECUTION_STORAGE_PENALTY_THRESHOLD {
-            size
-        } else {
-            size.checked_mul(size).ok_or_else(|| anyhow!("Built-in storage charge overflow"))?
-                / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
+        Ok(u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size())?)
+    }
+
+    /// Returns the finalize cost of the action, which counts toward the transaction and block spend limits.
+    pub fn finalize_cost(&self) -> Result<u64> {
+        Ok(self.function()?.finalize_cost())
+    }
+
+    /// Returns the cost of checking the signature, at the price of the finalize opcode for the same scheme.
+    ///
+    /// Nodes check the signature with the other transactions before finalize, so it adds nothing to the spend limits.
+    pub fn signature_cost(&self) -> Result<u64> {
+        let message_size = u64::try_from(CALL_DOMAIN.len() + self.to_bytes_le()?.len())?;
+        let (base_cost, per_byte_cost) = match self.signer {
+            BuiltinAddress::Legacy(_) => (LEGACY_VERIFY_BASE_COST, LEGACY_VERIFY_PER_BYTE_COST),
+            BuiltinAddress::Transparent(address) if address.is_ml_dsa_65() => {
+                (ML_DSA_65_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST)
+            }
+            BuiltinAddress::Transparent(_) => (P521_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST),
         };
-        Ok(OPERATION_COST + storage_cost)
+        Ok(per_byte_cost
+            .checked_mul(message_size)
+            .and_then(|cost| cost.checked_add(base_cost))
+            .ok_or_else(|| anyhow!("Built-in signature cost overflow"))?
+            / N::ARC_0005_COMPUTE_DISCOUNT)
     }
 
     /// Returns the checked sum of the fees in microcredits.

@@ -241,8 +241,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
-        // Native transactions have a separate per-block limit.
-        Transaction::Builtin(..) => Ok(0),
+        Transaction::Builtin(_, signed) => signed.body.finalize_cost(),
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
@@ -1799,6 +1798,109 @@ finalize verify:
                 assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * (message_bytes + context_bytes), "{command}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_builtin_costs_match_credits_and_opcodes() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, TAddress, p521_builtin_public_key};
+        use snarkvm_ledger_block::{
+            BuiltinAction::{self, *},
+            BuiltinAddress::{self, Legacy, Transparent},
+            BuiltinBody,
+            SignedBuiltin,
+        };
+
+        type N = MainnetV0;
+        let rng = &mut TestRng::default();
+        let legacy_key = PrivateKey::<N>::new(rng)?;
+        let legacy = Address::try_from(&legacy_key)?;
+        let ml_dsa_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let ml_dsa = TAddress::from_ml_dsa_65_public_key(&ml_dsa_key.public_key())?;
+        let mut scalar = [0; 66];
+        scalar[65] = 1;
+        let p521_key = P521SigningKey::from_slice(&scalar)?;
+        let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_key))?;
+
+        let mut cases: Vec<(BuiltinAddress<N>, BuiltinAction<N>, &str)> = vec![
+            (Legacy(legacy), Transfer { recipient: Transparent(ml_dsa), amount: 1 }, "transfer_public"),
+            (Transparent(ml_dsa), Transfer { recipient: Transparent(p521), amount: 1 }, "transfer_public"),
+            (Transparent(p521), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
+            (Transparent(ml_dsa), BondValidator { withdrawal: p521, amount: 1, commission: 0 }, "bond_validator"),
+            (Transparent(p521), BondPublic { validator: ml_dsa, withdrawal: p521, amount: 1 }, "bond_public"),
+            (Transparent(p521), UnbondPublic { staker: p521, amount: 1 }, "unbond_public"),
+            (Transparent(p521), ClaimUnbondPublic { staker: p521 }, "claim_unbond_public"),
+            (Transparent(ml_dsa), SetValidatorState { is_open: false }, "set_validator_state"),
+        ];
+        if N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some() {
+            cases.extend([
+                (
+                    Legacy(legacy),
+                    BondLegacy { validator: ml_dsa, withdrawal: Legacy(legacy), amount: 1 },
+                    "bond_public",
+                ),
+                (Transparent(p521), UnbondLegacy { staker: legacy, amount: 1 }, "unbond_public"),
+                (Legacy(legacy), ClaimLegacy { staker: legacy }, "claim_unbond_public"),
+            ]);
+        }
+
+        let process = Process::<N>::load()?;
+        let credits = process.get_stack(ProgramID::<N>::from_str("credits.aleo")?)?;
+        let version = ConsensusVersion::latest();
+        let mut mismatches = Vec::new();
+        for (signer, action, function) in cases {
+            let mut body = BuiltinBody {
+                network: N::ID,
+                genesis: Default::default(),
+                state_root: Default::default(),
+                expires_at: 1,
+                base_fee: 0,
+                priority_fee: 0,
+                salt: [0; 32],
+                signer,
+                action,
+            };
+            body.base_fee = body.minimum_base_fee()?;
+            let name = body.function_name()?;
+
+            let credits_cost =
+                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(version))?;
+            if body.finalize_cost()? != credits_cost {
+                mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
+            }
+
+            let message_size = (b"aleo/builtin/v1".len() + body.to_bytes_le()?.len()) as u64;
+            let (base_cost, per_byte_cost) = match signer {
+                Legacy(_) => (HASH_PSD_BASE_COST, HASH_PSD_PER_BYTE_COST),
+                Transparent(address) if address.is_ml_dsa_65() => (MLDSA65_VERIFY_BASE_COST, HASH_PER_BYTE_COST),
+                Transparent(_) => (ECDSA_VERIFY_P521_SHA512_BASE_COST, HASH_PER_BYTE_COST),
+            };
+            let signature_cost = (base_cost + per_byte_cost * message_size) / N::ARC_0005_COMPUTE_DISCOUNT;
+            if body.signature_cost()? != signature_cost {
+                mismatches.push(format!("{name}: signature {} != {signature_cost}", body.signature_cost()?));
+            }
+
+            let signed = match signer {
+                Legacy(_) => SignedBuiltin::sign_legacy(body.clone(), &legacy_key, rng)?,
+                Transparent(address) if address.is_ml_dsa_65() => {
+                    SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?
+                }
+                Transparent(_) => SignedBuiltin::sign_p521(body.clone(), &p521_key)?,
+            };
+            let transaction = Transaction::from_builtin(signed)?;
+            assert_eq!(body.storage_cost()?, transaction.to_bytes_le()?.len() as u64, "{name}");
+            assert_eq!(
+                body.minimum_base_fee()?,
+                body.storage_cost()? + body.finalize_cost()? + body.signature_cost()?,
+                "{name}"
+            );
+            assert_eq!(
+                transaction_compute_spend_in_microcredits(&process, &transaction, version)?,
+                body.finalize_cost()?,
+                "{name}"
+            );
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
         Ok(())
     }
 
