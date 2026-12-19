@@ -23,6 +23,7 @@ use console::{
 use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, SignedBuiltin};
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
+use snarkvm_synthesizer_snark::RecordOpening;
 
 /// The protocol-owned program ID for native transparent credits.
 pub const CREDITS_T_PROGRAM_ID: &str = "credits_t.aleo";
@@ -84,6 +85,10 @@ mapping alias_signers:
 
 mapping alias_root:
     key as u8.public;
+    value as field.public;
+
+mapping protected_records:
+    key as field.public;
     value as field.public;
 ";
 
@@ -195,17 +200,47 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    /// All ordinary record inputs, including fees, must respect an earlier protection.
+    pub(super) fn ensure_records_unlocked(&self, tx: &Transaction<N>, speculative: bool) -> Result<()> {
+        if N::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() || tx.is_builtin() {
+            return Ok(());
+        }
+        let store = self.finalize_store();
+        for serial in tx.serial_numbers() {
+            let key = Plaintext::from(Literal::Field(RecordOpening::<N>::lock(*serial)?));
+            let program = CREDITS_T_PROGRAM_ID.parse()?;
+            let name = "protected_records".parse()?;
+            let value = if speculative {
+                store.get_value_speculative(program, name, &key)?
+            } else {
+                store.get_value_confirmed(program, name, &key)?
+            };
+            ensure!(value.is_none(), "Cannot use a protected record without alias authorization");
+        }
+        Ok(())
+    }
+
     /// Checks native calls against the current chain before the candidate enters block storage.
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
         Self::ensure_builtin_limit(transactions)?;
+        let mut locks = std::collections::HashSet::new();
         for transaction in transactions.iter() {
             let transaction = transaction.transaction();
             Self::ensure_credits_t_namespace(transaction)?;
+            self.ensure_records_unlocked(transaction, false)?;
+            if !locks.is_empty() {
+                for serial in transaction.serial_numbers() {
+                    ensure!(!locks.contains(&RecordOpening::<N>::lock(*serial)?), "Record protected earlier in block");
+                }
+            }
             if let Transaction::Builtin(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,
                     "Built-in transaction '{id}' already exists in the ledger"
                 );
+                if let BuiltinAction::ProtectRecord { lock, .. } = signed.body.action {
+                    locks.insert(lock);
+                }
                 self.check_builtin_at(transaction, signed, height)?;
             }
         }
@@ -220,6 +255,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         height: u32,
     ) -> Result<()> {
         Self::ensure_builtin_active(signed, height)?;
+        if signed.record_transition().is_some() {
+            self.check_transition_uniqueness(transaction)?;
+        }
         let body = &signed.body;
         ensure!(body.network == N::ID, "Invalid built-in network");
         ensure!(self.block_store().get_block_hash(0)? == Some(body.genesis), "Invalid built-in genesis");
@@ -254,6 +292,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             BuiltinAction::RegisterAlias { replacement } => {
                 paired.is_none() && lookup("alias_signers", &t_key(&replacement))?.is_none()
             }
+            BuiltinAction::ProtectRecord { replacement, lock, .. } => {
+                paired == Some(Value::from(t_key(&replacement)))
+                    && lookup("protected_records", &Plaintext::from(Literal::Field(lock)))?.is_none()
+            }
+            BuiltinAction::TransferPrivateAlias { replacement, root, seal, .. } => {
+                let serial = signed
+                    .record_transition()
+                    .and_then(|t| t.serial_numbers().next())
+                    .context("Missing record input")?;
+                let key = Plaintext::from(Literal::Field(RecordOpening::<N>::lock(*serial)?));
+                paired == Some(Value::from(t_key(&replacement)))
+                    && lookup("alias_root", &count_key(0))? == Some(Value::from(Plaintext::from(Literal::Field(root))))
+                    && lookup("protected_records", &key)? == Some(Value::from(Plaintext::from(Literal::Field(seal))))
+            }
             BuiltinAction::TransferAlias { replacement, root, .. } => {
                 paired == Some(Value::from(t_key(&replacement)))
                     && lookup("alias_root", &count_key(0))? == Some(Value::from(Plaintext::from(Literal::Field(root))))
@@ -287,7 +339,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             BuiltinAction::RegisterAlias { .. } => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height < h), "Alias registration closed")
             }
-            BuiltinAction::TransferAlias { .. } => {
+            BuiltinAction::ProtectRecord { .. } => {
+                ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases disabled")
+            }
+            BuiltinAction::TransferPrivateAlias { .. } | BuiltinAction::TransferAlias { .. } => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height > h), "Alias tree has not frozen")
             }
             BuiltinAction::BondLegacy { .. }
@@ -350,6 +405,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         store.atomic_checkpoint();
         let action = match &body.action {
+            BuiltinAction::ProtectRecord { lock, seal, .. } => store
+                .insert_key_value(
+                    CREDITS_T_PROGRAM_ID.parse()?,
+                    "protected_records".parse()?,
+                    Plaintext::from(Literal::Field(*lock)),
+                    Value::from(Plaintext::from(Literal::Field(*seal))),
+                )
+                .map(|op| Some(vec![op])),
+            BuiltinAction::TransferPrivateAlias { .. } => {
+                let serial = signed
+                    .record_transition()
+                    .and_then(|t| t.serial_numbers().next())
+                    .context("Missing record serial")?;
+                let key = Plaintext::from(Literal::Field(RecordOpening::<N>::lock(*serial)?));
+                store
+                    .remove_key_value(CREDITS_T_PROGRAM_ID.parse()?, "protected_records".parse()?, &key)
+                    .and_then(|op| Ok(Some(vec![op.context("Missing protected record")?])))
+            }
             BuiltinAction::RegisterAlias { replacement } => {
                 self.finalize_registration(payer_key, replacement).map(Some)
             }
@@ -1042,7 +1115,7 @@ mod tests {
         let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
         let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing development transfer height")?;
         let staking = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing development staking height")?;
-        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 10);
+        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 11);
         Ok((vm, staking))
     }
 
@@ -1438,7 +1511,8 @@ mod tests {
             "pool",
             "aliases",
             "alias_signers",
-            "alias_root"
+            "alias_root",
+            "protected_records"
         ]);
         let address_type: console::program::PlaintextType<CurrentNetwork> =
             format!("[u8; {}u32]", TAddress::SIZE_IN_BYTES).parse()?;

@@ -155,6 +155,7 @@ impl<N: Network> ConfirmedTransaction<N> {
         let Transaction::Builtin(_, call) = transaction else { bail!("Expected a built-in transaction") };
         Ok(match call.body.action {
             BuiltinAction::Transfer { .. } | BuiltinAction::TransferAlias { .. } => 1..=3,
+            BuiltinAction::ProtectRecord { .. } | BuiltinAction::TransferPrivateAlias { .. } => 2..=2,
             BuiltinAction::RegisterAlias { .. } => 3..=3,
             BuiltinAction::BondValidator { .. } => 5..=7,
             BuiltinAction::BondPublic { .. } => 4..=6,
@@ -174,6 +175,7 @@ impl<N: Network> ConfirmedTransaction<N> {
         operations: Vec<FinalizeOperation<N>>,
     ) -> Result<Self> {
         ensure!(matches!(transaction, Transaction::Builtin(..)), "Expected a built-in transaction");
+        ensure!(transaction.transitions().next().is_none(), "A rejected native call cannot carry a record transition");
         ensure!(operations.len() == 1 && Self::is_balance_write(&operations[0]), "Expected one built-in fee debit");
         Ok(Self::RejectedBuiltin(index, transaction, operations))
     }

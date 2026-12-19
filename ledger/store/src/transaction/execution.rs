@@ -307,6 +307,17 @@ impl<N: Network, E: ExecutionStorage<N>> ExecutionStore<N, E> {
         Self { storage, _phantom: PhantomData }
     }
 
+    /// A private native call shares the record indexes with executions, but stores its proof in the built-in envelope.
+    pub(super) fn index_native(&self, id: N::TransactionID, transition: &Transition<N>) -> Result<()> {
+        self.storage.reverse_id_map().insert(*transition.id(), id)?;
+        self.storage.transition_store().insert(transition)
+    }
+
+    pub(super) fn unindex_native(&self, id: &N::TransitionID) -> Result<()> {
+        self.storage.reverse_id_map().remove(id)?;
+        self.storage.transition_store().remove(id)
+    }
+
     /// Stores the given `execution transaction` into storage.
     pub fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
         self.storage.insert(transaction)

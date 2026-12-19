@@ -33,6 +33,8 @@ pub use certificate::Certificate;
 
 mod alias;
 pub use alias::AliasStatement;
+mod alias_record;
+pub use alias_record::{RecordOpening, RecordPayment};
 
 mod proof;
 pub use proof::{Proof, proof_size};

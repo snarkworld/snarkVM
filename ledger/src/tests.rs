@@ -4088,6 +4088,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         "aliases",
         "alias_signers",
         "alias_root",
+        "protected_records",
     ];
     assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
     assert!(!ledger.vm.process().contains_program(&credits_t));
@@ -4546,5 +4547,150 @@ fn test_frozen_account_alias_ledger() -> Result<()> {
         assert_eq!(balance(chain, BuiltinAddress::Transparent(replacement))?, 0);
         assert_eq!(chain.vm.alias_witness(address)?.0, root);
     }
+    Ok(())
+}
+
+#[cfg(feature = "dev-network")]
+#[test]
+fn test_alias_private_record_spend() -> Result<()> {
+    use console::account::{MlDsa65SigningKey, TAddress};
+    use snarkvm_ledger_block::{AliasRecord, RecordCall, SignedBuiltin};
+    let rng = &mut TestRng::fixed(371);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, view_key, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.latest_block();
+    let replay = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None))?;
+    let next = |transactions, rng: &mut TestRng| -> Result<_> {
+        let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
+            &private_key,
+            vec![],
+            vec![],
+            transactions,
+            ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+            rng,
+        )?;
+        ledger.advance_to_next_block(&block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(block)
+    };
+    let start = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("activation")?;
+    let close = CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.context("freeze")?;
+    while ledger.latest_height() < start {
+        next(vec![], rng)?;
+    }
+    let inputs = [address.to_string().parse::<Value<CurrentNetwork>>()?, "10000000u64".parse()?];
+    let mint = ledger.vm.execute(
+        &private_key,
+        ("credits.aleo", "transfer_public_to_private"),
+        inputs.iter(),
+        None,
+        1,
+        None,
+        rng,
+    )?;
+    let commitment = *mint.commitments().next().context("missing mint")?;
+    assert_eq!(next(vec![mint], rng)?.transactions().num_accepted(), 1);
+    let find = |chain: &CurrentLedger, filter| -> Result<_> {
+        Ok(chain.find_records(&view_key, filter)?.find(|(cm, _)| *cm == commitment))
+    };
+    let (_, record) = find(&ledger, RecordsFilter::Unspent)?.context("missing input")?;
+    let recipient_key = PrivateKey::new(rng)?;
+    let recipient = Address::try_from(&recipient_key)?;
+    let recipient_view = ViewKey::try_from(&recipient_key)?;
+    let legacy_inputs = [Value::Record(record.clone()), "4000000u64".parse()?];
+    let legacy =
+        ledger.vm.execute(&private_key, ("credits.aleo", "split"), legacy_inputs.iter(), None, 0, None, rng)?;
+    ledger.check_transaction_basic(&legacy, None, rng)?;
+    let serial = *legacy.serial_numbers().next().context("missing serial")?;
+    let tag = *legacy.tags().next().context("missing tag")?;
+    let new = MlDsa65SigningKey::generate(rng);
+    let id = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    let call = |salt| RecordCall {
+        genesis: genesis.hash(),
+        state_root: ledger.latest_state_root(),
+        expires_at: close + 30,
+        salt: [salt; 32],
+        priority_fee: 1,
+    };
+    let registration = call(1).registration(address, id)?;
+    let register = Transaction::from_builtin(SignedBuiltin::register_alias(registration, &private_key, &new, rng)?)?;
+    assert_eq!(next(vec![register], rng)?.transactions().num_accepted(), 1);
+    let path = ledger.get_state_path_for_commitment(&commitment)?;
+    assert!(AliasRecord::protect(call(2), &recipient_key, &new, &record, &path, rng).is_err());
+    let (lock, ticket) = AliasRecord::protect(call(2), &private_key, &new, &record, &path, rng)?;
+    let mut wrong_lock = lock.clone();
+    wrong_lock.body.salt[0] ^= 1;
+    assert!(wrong_lock.verify().is_err());
+    let backup = ticket.recovery_serial();
+    assert_eq!(backup, serial);
+    assert!(AliasRecord::restore(&lock.body, &recipient_view, &record, backup).is_err());
+    assert!(AliasRecord::restore(&lock.body, &view_key, &record, backup + console::types::Field::one()).is_err());
+    let restored = AliasRecord::restore(&lock.body, &view_key, &record, backup)?;
+    let protect = Transaction::from_builtin(lock)?;
+    ledger.check_transaction_basic(&protect, None, rng)?;
+    assert_eq!(protect, serde_json::from_str(&serde_json::to_string(&protect)?)?);
+    let concurrent =
+        ledger.vm.execute(&private_key, ("credits.aleo", "split"), legacy_inputs.iter(), None, 0, None, rng)?;
+    assert_ne!(concurrent.id(), legacy.id());
+    ledger.check_transaction_basic(&concurrent, None, rng)?;
+    let conflict = next(vec![protect, concurrent.clone()], rng)?;
+    assert_eq!(conflict.transactions().num_accepted(), 1);
+    assert_eq!(conflict.aborted_transaction_ids(), &[concurrent.id()]);
+    assert_eq!(find(&ledger, RecordsFilter::Unspent)?, Some((commitment, record)));
+    assert!(!ledger.contains_serial_number(&serial)?);
+    let error = ledger.check_transaction_basic(&legacy, None, rng).expect_err("Protected record");
+    assert!(format!("{error:#}").contains("protected record"), "{error:#}");
+    while ledger.latest_height() < close {
+        next(vec![], rng)?;
+    }
+    let witness = ledger.vm.alias_witness(address)?;
+    let wrong = MlDsa65SigningKey::generate(rng);
+    assert!(ticket.transfer(call(3), &wrong, &witness, recipient, 4_000_000, rng).is_err());
+    assert!(ticket.transfer(call(3), &new, &witness, recipient, 10_000_001, rng).is_err());
+    let signed = ticket.transfer(call(3), &new, &witness, recipient, 4_000_000, rng)?;
+    let tx = Transaction::from_builtin(signed)?;
+    assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
+    assert_eq!(tx, serde_json::from_str(&serde_json::to_string(&tx)?)?);
+    assert_eq!(tx.serial_numbers().next(), Some(&serial));
+    assert_eq!(tx.tags().next(), Some(&tag));
+    let mut corrupted = tx.to_bytes_le()?;
+    let last = corrupted.last_mut().context("Missing ciphertext")?;
+    *last ^= 1;
+    assert!(Transaction::<CurrentNetwork>::from_bytes_le(&corrupted).is_err());
+    let outputs = tx.commitments().copied().collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 2);
+    let again = Transaction::from_builtin(restored.transfer(call(4), &new, &witness, address, 1, rng)?)?;
+    assert_ne!(again.id(), tx.id());
+    ledger.check_transaction_basic(&tx, None, rng)?;
+    let block = next(vec![tx.clone(), again.clone()], rng)?;
+    assert_eq!(block.transactions().num_accepted(), 1);
+    for chain in [&ledger, &replay] {
+        assert_eq!(chain.get_unconfirmed_transaction(&tx.id())?, tx);
+        assert!(chain.contains_serial_number(&serial)? && chain.contains_tag(&tag)?);
+        assert!(find(chain, RecordsFilter::Unspent)?.is_none());
+        assert!(find(chain, RecordsFilter::SlowUnspent(private_key))?.is_none());
+        for denied in [&legacy, &tx, &again] {
+            assert!(chain.check_transaction_basic(denied, None, rng).is_err());
+        }
+        for (i, view, expected) in [(0, &recipient_view, 4_000_000), (1, &view_key, 6_000_000)] {
+            let (_, output) = chain
+                .find_records(view, RecordsFilter::Unspent)?
+                .find(|(cm, _)| *cm == outputs[i])
+                .context("missing alias output")?;
+            assert!(
+                matches!(output.data().get(&Identifier::from_str("microcredits")?),Some(Entry::Private(Plaintext::Literal(Literal::U64(amount),_))) if **amount==expected)
+            );
+            chain.get_state_path_for_commitment(&outputs[i])?.verify(true, console::types::Field::zero())?;
+        }
+    }
+    let (_, received) = ledger
+        .find_records(&recipient_view, RecordsFilter::Unspent)?
+        .find(|(cm, _)| *cm == outputs[0])
+        .context("recipient record")?;
+    let inputs = [Value::Record(received), "1000000u64".parse()?];
+    let spend = ledger.vm.execute(&recipient_key, ("credits.aleo", "split"), inputs.iter(), None, 0, None, rng)?;
+    replay.check_transaction_basic(&spend, None, rng)?;
+    assert_eq!(next(vec![spend], rng)?.transactions().num_accepted(), 1);
     Ok(())
 }

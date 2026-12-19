@@ -1045,6 +1045,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Note: This will abort the entire atomic batch.
                     return Err(format!("Mismatch in {} transaction index", transaction.variant()));
                 }
+                self.ensure_records_unlocked(transaction.transaction(), true).map_err(|e| e.to_string())?;
                 // Process the transaction in an isolated atomic batch.
                 // - If the transaction succeeds, the finalize operations are stored.
                 // - If the transaction fails, the atomic batch is aborted and no finalize operations are stored.
@@ -1307,6 +1308,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
         }
 
+        if let Err(error) = self.ensure_records_unlocked(transaction, true) {
+            return ShouldAbortResult::Abort(error.to_string());
+        }
         if let Err(error) = Self::ensure_credits_t_namespace(transaction) {
             return ShouldAbortResult::Abort(error.to_string());
         }

@@ -90,11 +90,18 @@ impl<N: Network> Transaction<N> {
                 bail!("Transition ID not found in fee transaction");
             }
             Self::Builtin(_, signed) => {
+                if let BuiltinAction::TransferPrivateAlias { transition, .. } = signed.body.action
+                    && *id == transition
+                {
+                    return Ok(TransactionLeaf::new_execution(1, transition));
+                }
                 let intent = signed.body.intent_field()?;
-                ensure!(
-                    *id == intent,
-                    "Built-in transactions have no execution transitions. Expected the intent field"
-                );
+                if *id != intent {
+                    if signed.record_transition().is_some() {
+                        bail!("Expected the built-in intent or its private transition ID")
+                    }
+                    bail!("This built-in transaction has no execution transitions. Expected the intent field")
+                }
                 Ok(TransactionLeaf::new_builtin(intent))
             }
         }
@@ -202,9 +209,15 @@ impl<N: Network> Transaction<N> {
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 
-    /// Returns the single-leaf Merkle tree for a built-in transaction.
+    /// Commits to the signed intent and any private record transition.
     pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
         let leaf = TransactionLeaf::new_builtin(body.intent_field()?).to_bits_le();
+        if let BuiltinAction::TransferPrivateAlias { transition, .. } = body.action {
+            return N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[
+                leaf,
+                TransactionLeaf::<N>::new_execution(1, transition).to_bits_le(),
+            ]);
+        }
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 

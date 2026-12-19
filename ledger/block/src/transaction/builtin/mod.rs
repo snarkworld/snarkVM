@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod record;
+pub use record::{AliasRecord, RecordCall};
 mod bytes;
 pub(crate) mod serialize;
 
@@ -43,6 +45,8 @@ const ML_DSA_65_AUTH: u8 = 1;
 const P521_AUTH: u8 = 2;
 const REGISTER_ALIAS_AUTH: u8 = 3;
 const TRANSFER_ALIAS_AUTH: u8 = 4;
+const PROTECT_AUTH: u8 = 5;
+const PRIVATE_AUTH: u8 = 6;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
 const ML_DSA_65_PUBLIC_KEY_SIZE: usize = 1952;
 const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
@@ -51,20 +55,66 @@ const P521_SIGNATURE_SIZE: usize = 132;
 
 pub use console::program::AccountAddress as BuiltinAddress;
 
-/// The typed arguments to a built-in public call.
+/// The typed arguments to a built-in call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
-    Transfer { recipient: BuiltinAddress<N>, amount: u64 },
-    BondValidator { withdrawal: TAddress, amount: u64, commission: u8 },
-    BondPublic { validator: TAddress, withdrawal: TAddress, amount: u64 },
-    UnbondPublic { staker: TAddress, amount: u64 },
-    ClaimUnbondPublic { staker: TAddress },
-    SetValidatorState { is_open: bool },
-    BondLegacy { validator: TAddress, withdrawal: BuiltinAddress<N>, amount: u64 },
-    UnbondLegacy { staker: Address<N>, amount: u64 },
-    ClaimLegacy { staker: Address<N> },
-    RegisterAlias { replacement: TAddress },
-    TransferAlias { replacement: TAddress, root: Field<N>, recipient: BuiltinAddress<N>, amount: u64 },
+    Transfer {
+        recipient: BuiltinAddress<N>,
+        amount: u64,
+    },
+    BondValidator {
+        withdrawal: TAddress,
+        amount: u64,
+        commission: u8,
+    },
+    BondPublic {
+        validator: TAddress,
+        withdrawal: TAddress,
+        amount: u64,
+    },
+    UnbondPublic {
+        staker: TAddress,
+        amount: u64,
+    },
+    ClaimUnbondPublic {
+        staker: TAddress,
+    },
+    SetValidatorState {
+        is_open: bool,
+    },
+    BondLegacy {
+        validator: TAddress,
+        withdrawal: BuiltinAddress<N>,
+        amount: u64,
+    },
+    UnbondLegacy {
+        staker: Address<N>,
+        amount: u64,
+    },
+    ClaimLegacy {
+        staker: Address<N>,
+    },
+    RegisterAlias {
+        replacement: TAddress,
+    },
+    ProtectRecord {
+        replacement: TAddress,
+        lock: Field<N>,
+        seal: Field<N>,
+    },
+    TransferPrivateAlias {
+        replacement: TAddress,
+        root: Field<N>,
+        seal: Field<N>,
+        transition: Field<N>,
+        payload: Field<N>,
+    },
+    TransferAlias {
+        replacement: TAddress,
+        root: Field<N>,
+        recipient: BuiltinAddress<N>,
+        amount: u64,
+    },
 }
 
 impl<N: Network> BuiltinAction<N> {
@@ -89,6 +139,8 @@ enum BuiltinFunction {
     ClaimLegacy = 10,
     RegisterAlias = 11,
     TransferAlias = 12,
+    ProtectRecord = 13,
+    TransferPrivateAlias = 14,
 }
 
 impl BuiltinFunction {
@@ -106,6 +158,8 @@ impl BuiltinFunction {
             Self::UnbondLegacy => "unbond_legacy",
             Self::ClaimLegacy => "claim_legacy",
             Self::RegisterAlias => "register_alias",
+            Self::ProtectRecord => "protect_record",
+            Self::TransferPrivateAlias => "transfer_private_alias",
             Self::TransferAlias => "transfer_alias",
         }
     }
@@ -174,17 +228,24 @@ impl<N: Network> BuiltinBody<N> {
             (BondLegacy { .. }, Transparent(_)) => bail!("Legacy delegation requires a legacy bond signer"),
             (UnbondLegacy { .. }, _) => Ok(BuiltinFunction::UnbondLegacy),
             (ClaimLegacy { .. }, _) => Ok(BuiltinFunction::ClaimLegacy),
-            (RegisterAlias { replacement } | TransferAlias { replacement, .. }, signer) => {
+            (
+                RegisterAlias { replacement }
+                | TransferAlias { replacement, .. }
+                | ProtectRecord { replacement, .. }
+                | TransferPrivateAlias { replacement, .. },
+                signer,
+            ) => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases are disabled on this network");
                 ensure!(
                     matches!(signer, Legacy(_)) && replacement.is_ml_dsa_65(),
                     "Aliases require a legacy owner and an ML-DSA-65 key"
                 );
-                if matches!(self.action, RegisterAlias { .. }) {
-                    Ok(BuiltinFunction::RegisterAlias)
-                } else {
-                    Ok(BuiltinFunction::TransferAlias)
-                }
+                Ok(match self.action {
+                    RegisterAlias { .. } => BuiltinFunction::RegisterAlias,
+                    ProtectRecord { .. } => BuiltinFunction::ProtectRecord,
+                    TransferPrivateAlias { .. } => BuiltinFunction::TransferPrivateAlias,
+                    _ => BuiltinFunction::TransferAlias,
+                })
             }
             (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
             (BondValidator { .. }, Transparent(address)) => {
@@ -202,8 +263,11 @@ impl<N: Network> BuiltinBody<N> {
     }
 
     fn alias_statement(&self) -> Result<AliasStatement<N>> {
-        let (BuiltinAddress::Legacy(owner), BuiltinAction::TransferAlias { root, replacement, .. }) =
-            (self.signer, self.action)
+        let (
+            BuiltinAddress::Legacy(owner),
+            BuiltinAction::TransferAlias { root, replacement, .. }
+            | BuiltinAction::TransferPrivateAlias { root, replacement, .. },
+        ) = (self.signer, self.action)
         else {
             bail!("Expected an alias payment")
         };
@@ -217,7 +281,12 @@ impl<N: Network> BuiltinBody<N> {
         let ml = ML_DSA_65_PUBLIC_KEY_SIZE + ML_DSA_65_SIGNATURE_SIZE;
         match self.action {
             BuiltinAction::RegisterAlias { .. } => return Ok(1 + LEGACY_SIGNATURE_SIZE + ml),
-            BuiltinAction::TransferAlias { .. } => return Ok(1 + ml + AliasStatement::<N>::proof_size()?),
+            BuiltinAction::TransferPrivateAlias { .. } => {
+                return Ok(1 + ml + 2 * AliasStatement::<N>::proof_size()? + record::RECORD_WIRE_SIZE);
+            }
+            BuiltinAction::TransferAlias { .. } | BuiltinAction::ProtectRecord { .. } => {
+                return Ok(1 + ml + AliasStatement::<N>::proof_size()?);
+            }
             _ => (),
         }
         Ok(1 + match self.signer {
@@ -256,12 +325,14 @@ struct MlDsa65Authorization {
 enum BuiltinAuthorization<N: Network> {
     Legacy(Signature<N>),
     RegisterAlias(Signature<N>, Box<MlDsa65Authorization>),
+    ProtectRecord(Box<MlDsa65Authorization>, Box<Proof<N>>),
+    TransferPrivateAlias(Box<MlDsa65Authorization>, Box<Proof<N>>, Box<Proof<N>>, Box<Transition<N>>),
     TransferAlias(Box<MlDsa65Authorization>, Box<Proof<N>>),
     MlDsa65(Box<MlDsa65Authorization>),
     P521 { public_key: [u8; P521_PUBLIC_KEY_SIZE], signature: [u8; P521_SIGNATURE_SIZE] },
 }
 
-/// A built-in public call with one authorization for the action and its fees.
+/// A built-in call with one authorization for the action and its fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
@@ -312,7 +383,13 @@ impl<N: Network> SignedBuiltin<N> {
     pub fn sign_legacy<R: Rng + CryptoRng>(body: BuiltinBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
         body.validate()?;
         ensure!(
-            !matches!(body.action, BuiltinAction::RegisterAlias { .. } | BuiltinAction::TransferAlias { .. }),
+            !matches!(
+                body.action,
+                BuiltinAction::ProtectRecord { .. }
+                    | BuiltinAction::TransferPrivateAlias { .. }
+                    | BuiltinAction::RegisterAlias { .. }
+                    | BuiltinAction::TransferAlias { .. }
+            ),
             "Alias requires ML-DSA-65 authorization"
         );
         ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
@@ -351,6 +428,9 @@ impl<N: Network> SignedBuiltin<N> {
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
         match (self.body.action, &self.authorization) {
+            (BuiltinAction::ProtectRecord { .. } | BuiltinAction::TransferPrivateAlias { .. }, _) => {
+                return self.verify_record();
+            }
             (BuiltinAction::RegisterAlias { replacement }, BuiltinAuthorization::RegisterAlias(signature, auth)) => {
                 let BuiltinAddress::Legacy(owner) = self.body.signer else { bail!("Expected legacy owner") };
                 ensure!(

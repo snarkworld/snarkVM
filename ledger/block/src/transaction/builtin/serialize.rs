@@ -137,6 +137,18 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["amount"] = json!(amount);
             }
             BuiltinAction::RegisterAlias { replacement } => fields["replacement"] = json!(replacement),
+            BuiltinAction::ProtectRecord { replacement, lock, seal } => {
+                fields["replacement"] = json!(replacement);
+                fields["lock"] = json!(lock);
+                fields["seal"] = json!(seal);
+            }
+            BuiltinAction::TransferPrivateAlias { replacement, root, seal, transition, payload } => {
+                fields["replacement"] = json!(replacement);
+                fields["root"] = json!(root);
+                fields["seal"] = json!(seal);
+                fields["transition"] = json!(transition);
+                fields["payload"] = json!(payload);
+            }
             BuiltinAction::TransferAlias { replacement, root, recipient, amount } => {
                 fields["replacement"] = json!(replacement);
                 fields["root"] = json!(root);
@@ -202,6 +214,14 @@ impl<N: Network> BuiltinAction<N> {
             Ok(address)
         }
 
+        let field = |fields: &mut Value, name: &str| -> Result<Field<N>, D::Error> {
+            let text: String = DeserializeExt::take_from_value::<D>(fields, name)?;
+            let value: Field<N> = text.parse().map_err(de::Error::custom)?;
+            if value.to_string() != text {
+                return Err(de::Error::custom("Noncanonical field"));
+            }
+            Ok(value)
+        };
         let (action, arguments): (_, &[_]) = match function {
             "transfer_in" | "transfer" | "transfer_out" => {
                 let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
@@ -262,13 +282,27 @@ impl<N: Network> BuiltinAction<N> {
             "register_alias" => {
                 (Self::RegisterAlias { replacement: t_address::<D>(fields, "replacement")? }, &["replacement"])
             }
+            "protect_record" => (
+                Self::ProtectRecord {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    lock: field(fields, "lock")?,
+                    seal: field(fields, "seal")?,
+                },
+                &["replacement", "lock", "seal"],
+            ),
+            "transfer_private_alias" => (
+                Self::TransferPrivateAlias {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    root: field(fields, "root")?,
+                    seal: field(fields, "seal")?,
+                    transition: field(fields, "transition")?,
+                    payload: field(fields, "payload")?,
+                },
+                &["replacement", "root", "seal", "transition", "payload"],
+            ),
             "transfer_alias" => {
                 let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
-                let text: String = DeserializeExt::take_from_value::<D>(fields, "root")?;
-                let root: Field<N> = text.parse().map_err(de::Error::custom)?;
-                if root.to_string() != text {
-                    return Err(de::Error::custom("Noncanonical alias root"));
-                }
+                let root = field(fields, "root")?;
                 (
                     Self::TransferAlias {
                         replacement: t_address::<D>(fields, "replacement")?,

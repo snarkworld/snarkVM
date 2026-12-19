@@ -59,7 +59,7 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
-    /// The built-in transaction authorizes a native public call and its fees.
+    /// The built-in transaction authorizes a native call and its fees.
     Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
 }
 
@@ -310,7 +310,7 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
-            Self::Builtin(..) => false,
+            Self::Builtin(_, call) => call.record_transition().is_some_and(|t| t.id() == transition_id),
         }
     }
 
@@ -346,7 +346,7 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
-            Self::Builtin(..) => None,
+            Self::Builtin(_, call) => call.record_transition().filter(|t| t.id() == transition_id),
         }
     }
 
@@ -380,7 +380,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
             Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
+            Self::Builtin(_, call) => IterWrap::SingleTransition(call.record_transition().into_iter()),
         }
     }
 
@@ -448,7 +448,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
             Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.into_transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
+            Self::Builtin(_, call) => IterWrap::SingleTransition(call.into_record_transition().into_iter()),
         }
     }
 

@@ -165,6 +165,9 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 Transaction::Builtin(id, _) => {
                     ensure!(!self.id_map().contains_key_speculative(id)?, "Built-in intent '{id}' already stored");
                     self.id_map().insert(*id, TransactionType::Builtin)?;
+                    for transition in transaction.transitions() {
+                        self.execution_store().index_native(*id, transition)?;
+                    }
                     self.builtin_map().insert(*id, transaction.clone())?;
                 }
                 Transaction::Deploy(..) => {
@@ -208,7 +211,16 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 TransactionType::Execute => self.execution_store().remove(transaction_id)?,
                 // Remove the fee transaction.
                 TransactionType::Fee => self.fee_store().remove(transaction_id)?,
-                TransactionType::Builtin => self.builtin_map().remove(transaction_id)?,
+                TransactionType::Builtin => {
+                    let transaction = self
+                        .builtin_map()
+                        .get_confirmed(transaction_id)?
+                        .ok_or_else(|| anyhow!("Missing built-in transaction"))?;
+                    for transition in transaction.transitions() {
+                        self.execution_store().unindex_native(transition.id())?;
+                    }
+                    self.builtin_map().remove(transaction_id)?;
+                }
             }
             Ok(())
         })

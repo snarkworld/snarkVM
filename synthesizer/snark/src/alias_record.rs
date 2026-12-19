@@ -1,0 +1,370 @@
+// Copyright (c) 2019-2026 Provable Inc.
+// This file is part of the snarkVM library.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at:
+
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use circuit::{
+    Aleo,
+    Inject,
+    Mode,
+    environment::prelude::{One as _, ToBits as _, ToField as _, Zero as _},
+};
+use console::{
+    account::{GraphKey, PrivateKey, ViewKey},
+    program::{Ciphertext, Entry, Identifier, Literal, Owner, Plaintext, ProgramID, Record, StatePath},
+    types::{Address, Field, Scalar, U8, U64},
+};
+use snarkvm_algorithms::snark::varuna::VarunaVersion;
+use std::any::Any;
+
+const PROTECT: &str = "credits_t.aleo/protect_record";
+const PAY: &str = "credits_t.aleo/transfer_private_alias";
+const VERSION: VarunaVersion = VarunaVersion::V3;
+type Keys<N> = (ProvingKey<N>, VerifyingKey<N>);
+type Credits<N> = Record<N, Plaintext<N>>;
+type EncryptedOutput<N> = (Field<N>, Record<N, Ciphertext<N>>, Field<N>);
+
+fn cast<T: Any>(value: &dyn Any) -> Result<&T> {
+    value.downcast_ref().ok_or_else(|| anyhow!("Invalid alias record network"))
+}
+
+macro_rules! dispatch {
+    ($n:ident,$assign:ident) => {{
+        let result: Box<dyn Any> = match $n::ID {
+            MainnetV0::ID => Box::new($assign!(MainnetV0, circuit::AleoV0)),
+            TestnetV0::ID => Box::new($assign!(TestnetV0, circuit::AleoTestnetV0)),
+            _ => bail!("Unsupported alias record network"),
+        };
+        result.downcast::<circuit::Assignment<$n::Field>>().map(|a| *a).map_err(|_| anyhow!("Invalid assignment field"))
+    }};
+}
+
+macro_rules! cached_keys {
+    ($n:ident,$name:ident,$assignment:block) => {{
+        static MAIN: OnceLock<Result<Keys<MainnetV0>>> = OnceLock::new();
+        static TEST: OnceLock<Result<Keys<TestnetV0>>> = OnceLock::new();
+        let cache: &dyn Any = match $n::ID {
+            MainnetV0::ID => &MAIN,
+            TestnetV0::ID => &TEST,
+            _ => bail!("Unsupported alias record network"),
+        };
+        cast::<OnceLock<Result<Keys<$n>>>>(cache)?
+            .get_or_init(|| {
+                let assignment = $assignment;
+                UniversalSRS::load()?.to_circuit_key($name, &assignment)
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("Record circuit setup: {e}"))
+    }};
+}
+
+fn credits<N: Network>(owner: Address<N>, amount: u64, randomizer: Scalar<N>) -> Result<Credits<N>> {
+    let data =
+        [("microcredits".parse::<Identifier<N>>()?, Entry::Private(Plaintext::from(Literal::U64(U64::new(amount)))))];
+    Credits::from_plaintext(
+        Owner::Private(Plaintext::from(Literal::Address(owner))),
+        data.into_iter().collect(),
+        N::g_scalar_multiply(&randomizer),
+        U8::new(1),
+    )
+}
+
+/// Secret wallet material for one protected credits record. It contains no account signing key.
+pub struct RecordOpening<N: Network> {
+    pub owner: Address<N>,
+    pub serial: Field<N>,
+    pub tag: Field<N>,
+    amount: u64,
+    blind: Field<N>,
+}
+
+impl<N: Network> RecordOpening<N> {
+    pub fn lock(serial: Field<N>) -> Result<Field<N>> {
+        N::hash_psd2(&[N::serial_number_domain(), serial])
+    }
+
+    pub fn seal(&self) -> Result<Field<N>> {
+        N::hash_psd8(&[self.owner.to_field()?, self.serial, self.tag, Field::from_u64(self.amount), self.blind])
+    }
+
+    /// Restores the opening from the original wallet and its unchanged plaintext record.
+    pub fn recover(key: &PrivateKey<N>, record: &Credits<N>) -> Result<(Field<N>, Self)> {
+        Self::open(ViewKey::try_from(key)?, record, |cm| Credits::serial_number(*key, cm))
+    }
+
+    /// Reconstructs the wallet opening with the saved serial instead of the signing key.
+    pub fn restore(view: ViewKey<N>, record: &Credits<N>, serial: Field<N>) -> Result<Self> {
+        Ok(Self::open(view, record, |_| Ok(serial))?.1)
+    }
+
+    fn open(
+        view: ViewKey<N>,
+        record: &Credits<N>,
+        serial_for: impl FnOnce(Field<N>) -> Result<Field<N>>,
+    ) -> Result<(Field<N>, Self)> {
+        let owner = view.to_address();
+        ensure!(
+            matches!(record.owner(), Owner::Private(Plaintext::Literal(Literal::Address(address), _)) if *address == owner)
+                && **record.version() == 1,
+            "Expected the owner's hiding credits record"
+        );
+        let Some(Entry::Private(Plaintext::Literal(Literal::U64(amount), _))) =
+            record.data().get(&"microcredits".parse::<Identifier<N>>()?)
+        else {
+            bail!("Expected private microcredits")
+        };
+        ensure!(record.data().len() == 1, "Unexpected record fields");
+        let blind = (*record.nonce() * *view).to_x_coordinate();
+        let cm = record.to_commitment(&ProgramID::credits(), &"credits".parse()?, &blind)?;
+        Ok((cm, Self {
+            owner,
+            serial: serial_for(cm)?,
+            tag: Credits::tag(GraphKey::try_from(view)?.sk_tag(), cm)?,
+            amount: **amount,
+            blind,
+        }))
+    }
+
+    fn synthesize<A: Aleo<Network = N>>(
+        key: &PrivateKey<N>,
+        record: &Credits<N>,
+        path: &StatePath<N>,
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| {
+            let (_, opening) = Self::recover(key, record)?;
+            let path = circuit::StatePath::<A>::new(Mode::Private, path.clone());
+            let owner = circuit::Field::<A>::new(Mode::Public, opening.owner.to_field()?);
+            let lock = circuit::Field::<A>::new(Mode::Public, Self::lock(opening.serial)?);
+            let seal = circuit::Field::<A>::new(Mode::Public, opening.seal()?);
+            let key = circuit::PrivateKey::<A>::new(Mode::Private, *key);
+            let view = key.to_view_key();
+            let input = circuit::Record::<A, circuit::Plaintext<A>>::new(Mode::Private, record.clone());
+            A::assert_eq(view.to_address().to_field(), &owner)?;
+            A::assert_eq(input.owner().to_field(), &owner)?;
+            A::assert(input.version().is_equal(&circuit::U8::one()))?;
+            let blind = (input.nonce() * &*view).to_x_coordinate();
+            let program = circuit::ProgramID::constant(ProgramID::credits());
+            let name = circuit::Identifier::constant(Identifier::from_str("credits")?);
+            let cm = input.to_commitment(&program, &name, &blind);
+            A::assert_eq(path.transition_leaf().id(), &cm)?;
+            A::assert(path.verify(&circuit::Boolean::constant(true), &circuit::Field::zero()))?;
+            let gamma = A::hash_to_group_psd2(&[A::serial_number_domain(), cm.clone()]) * key.sk_sig();
+            let serial = circuit::Record::<A, circuit::Plaintext<A>>::serial_number_from_gamma(&gamma, cm.clone());
+            let sk_tag = A::hash_psd4(&[A::graph_key_domain(), view.to_field(), circuit::Field::zero()]);
+            let tag = A::hash_psd2(&[sk_tag, cm]);
+            A::assert_eq(A::hash_psd2(&[A::serial_number_domain(), serial.clone()]), lock)?;
+            let Some(circuit::Entry::Private(circuit::Plaintext::Literal(circuit::Literal::U64(amount), _))) =
+                input.data().values().next()
+            else {
+                bail!("Invalid credits input")
+            };
+            A::assert_eq(A::hash_psd8(&[owner, serial, tag, amount.to_field(), blind]), seal)?;
+            ensure!(A::is_satisfied(), "Invalid record witness");
+            Ok(A::eject_assignment_and_reset())
+        })
+    }
+
+    fn assignment(
+        key: &PrivateKey<N>,
+        record: &Credits<N>,
+        path: &StatePath<N>,
+    ) -> Result<circuit::Assignment<N::Field>> {
+        macro_rules! assign {
+            ($network:ty,$aleo:ty) => {{ RecordOpening::<$network>::synthesize::<$aleo>(cast(key)?, cast(record)?, cast(path)?)? }};
+        }
+        dispatch!(N, assign)
+    }
+
+    fn keys() -> Result<&'static Keys<N>> {
+        cached_keys!(N, PROTECT, {
+            let key = PrivateKey::<N>::try_from(Field::one())?;
+            let record = credits(Address::try_from(&key)?, 1, Scalar::one())?;
+            let (cm, _) = Self::recover(&key, &record)?;
+            let path = StatePath::single_record(cm, Field::zero(), Default::default())?;
+            Self::assignment(&key, &record, &path)?
+        })
+    }
+
+    pub fn protect<R: Rng + CryptoRng>(
+        key: &PrivateKey<N>,
+        record: &Credits<N>,
+        path: &StatePath<N>,
+        rng: &mut R,
+    ) -> Result<(Self, Proof<N>)> {
+        let (cm, opening) = Self::recover(key, record)?;
+        ensure!(*path.transition_leaf().id() == *cm, "Incorrect input commitment");
+        path.verify(true, Field::zero())?;
+        let assignment = Self::assignment(key, record, path)?;
+        Ok((opening, Self::keys()?.0.prove(PROTECT, VERSION, &assignment, rng)?))
+    }
+
+    pub fn verify(
+        root: N::StateRoot,
+        owner: Address<N>,
+        lock: Field<N>,
+        seal: Field<N>,
+        proof: &Proof<N>,
+    ) -> Result<()> {
+        let inputs = [N::Field::one(), **root, *owner.to_field()?, *lock, *seal];
+        ensure!(Self::keys()?.1.verify(PROTECT, VERSION, &inputs, proof), "Invalid record protection proof");
+        Ok(())
+    }
+}
+
+/// Public output commitments, ciphertext checksums and encrypted sender identifiers.
+pub struct RecordPayment<N: Network> {
+    pub outputs: [EncryptedOutput<N>; 2],
+}
+
+impl<N: Network> RecordPayment<N> {
+    fn synthesize<A: Aleo<Network = N>>(
+        opening: &RecordOpening<N>,
+        records: &[Credits<N>; 2],
+        coins: &[Scalar<N>; 2],
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| {
+            let owner = circuit::Field::<A>::new(Mode::Public, opening.owner.to_field()?);
+            let serial = circuit::Field::<A>::new(Mode::Public, opening.serial);
+            let tag = circuit::Field::<A>::new(Mode::Public, opening.tag);
+            let seal = circuit::Field::<A>::new(Mode::Public, opening.seal()?);
+            let blind = circuit::Field::<A>::new(Mode::Private, opening.blind);
+            let amount = circuit::U64::<A>::new(Mode::Private, U64::new(opening.amount));
+            A::assert_eq(A::hash_psd8(&[owner.clone(), serial, tag, amount.to_field(), blind]), seal)?;
+            let program = circuit::ProgramID::constant(ProgramID::credits());
+            let name = circuit::Identifier::constant(Identifier::from_str("credits")?);
+            let mut total = circuit::Field::zero();
+            for (index, (output, coin)) in records.iter().zip_eq(coins).enumerate() {
+                let record = circuit::Record::<A, circuit::Plaintext<A>>::new(Mode::Private, output.clone());
+                let Some(circuit::Entry::Private(circuit::Plaintext::Literal(circuit::Literal::U64(value), _))) =
+                    record.data().values().next()
+                else {
+                    bail!("Malformed record output")
+                };
+                if index == 1 {
+                    A::assert_eq(record.owner().to_field(), &owner)?;
+                }
+                A::assert(record.version().is_equal(&circuit::U8::one()))?;
+                total += value.to_field();
+                let (cipher, rvk) = record.encrypt_symmetric(&circuit::Scalar::new(Mode::Private, *coin));
+                let cm = record.to_commitment(&program, &name, &rvk);
+                let checksum = A::hash_bhp1024(&cipher.to_bits_le());
+                let sender = &owner + A::hash_psd4(&[A::encryption_domain(), rvk, circuit::Field::one()]);
+                for field in [cm, checksum, sender] {
+                    use circuit::Eject;
+                    A::assert_eq(&field, circuit::Field::<A>::new(Mode::Public, field.eject_value()))?;
+                }
+            }
+            // Both addends are constrained to 64 bits. Their sum cannot wrap in the base field.
+            A::assert_eq(total, amount.to_field())?;
+            ensure!(A::is_satisfied(), "Invalid record payment");
+            Ok(A::eject_assignment_and_reset())
+        })
+    }
+
+    fn assignment(
+        opening: &RecordOpening<N>,
+        records: &[Credits<N>; 2],
+        coins: &[Scalar<N>; 2],
+    ) -> Result<circuit::Assignment<N::Field>> {
+        macro_rules! assign {
+            ($network:ty,$aleo:ty) => {{ RecordPayment::<$network>::synthesize::<$aleo>(cast(opening)?, cast(records)?, cast(coins)?)? }};
+        }
+        dispatch!(N, assign)
+    }
+
+    fn keys() -> Result<&'static Keys<N>> {
+        cached_keys!(N, PAY, {
+            let owner = Address::try_from(&PrivateKey::<N>::try_from(Field::one())?)?;
+            let opening =
+                RecordOpening { owner, serial: Field::one(), tag: Field::one(), amount: 2, blind: Field::one() };
+            let sample = credits(owner, 1, Scalar::one())?;
+            Self::assignment(&opening, &[sample.clone(), sample], &[Scalar::one(); 2])?
+        })
+    }
+
+    pub fn prove<R: Rng + CryptoRng>(
+        opening: &RecordOpening<N>,
+        recipient: Address<N>,
+        amount: u64,
+        rng: &mut R,
+    ) -> Result<(Self, Proof<N>)> {
+        ensure!(amount > 0, "Expected a nonzero payment");
+        let change = opening.amount.checked_sub(amount).ok_or_else(|| anyhow!("Insufficient record balance"))?;
+        let coins = [Scalar::rand(rng), Scalar::rand(rng)];
+        let records = [credits(recipient, amount, coins[0])?, credits(opening.owner, change, coins[1])?];
+        let assignment = Self::assignment(opening, &records, &coins)?;
+        let output = |i: usize| -> Result<_> {
+            let (cipher, rvk) = records[i].encrypt_symmetric(coins[i])?;
+            let cm = records[i].to_commitment(&ProgramID::credits(), &"credits".parse()?, &rvk)?;
+            let sender = opening.owner.to_field()? + N::hash_psd4(&[N::encryption_domain(), rvk, Field::one()])?;
+            Ok((cm, cipher, sender))
+        };
+        Ok((Self { outputs: [output(0)?, output(1)?] }, Self::keys()?.0.prove(PAY, VERSION, &assignment, rng)?))
+    }
+
+    pub fn verify(
+        owner: Address<N>,
+        serial: Field<N>,
+        tag: Field<N>,
+        seal: Field<N>,
+        outputs: [[Field<N>; 3]; 2],
+        proof: &Proof<N>,
+    ) -> Result<()> {
+        let mut inputs = vec![N::Field::one(), *owner.to_field()?, *serial, *tag, *seal];
+        inputs.extend(outputs.into_iter().flatten().map(|f| *f));
+        ensure!(Self::keys()?.1.verify(PAY, VERSION, &inputs, proof), "Invalid alias payment outputs");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_private_alias_conservation_and_ownership() -> Result<()> {
+        type N = MainnetV0;
+        let rng = &mut TestRng::fixed(41);
+        let key = PrivateKey::<N>::new(rng)?;
+        let owner = Address::try_from(&key)?;
+        let recipient = Address::try_from(&PrivateKey::new(rng)?)?;
+        let record = credits(owner, 10, Scalar::rand(rng))?;
+        let (cm, opening) = RecordOpening::recover(&key, &record)?;
+        let path = StatePath::single_record(cm, Field::zero(), Default::default())?;
+        let (saved, proof) = RecordOpening::protect(&key, &record, &path, rng)?;
+        let seal = opening.seal()?;
+        let lock = RecordOpening::<N>::lock(opening.serial)?;
+        assert_eq!(saved.seal()?, seal);
+        RecordOpening::verify(path.global_state_root(), owner, lock, seal, &proof)?;
+        assert!(RecordOpening::verify(path.global_state_root(), recipient, lock, seal, &proof).is_err());
+        assert!(RecordOpening::verify(path.global_state_root(), owner, lock, seal + Field::one(), &proof).is_err());
+        let coins = [Scalar::one(); 2];
+        let outputs = [credits(recipient, 4, coins[0])?, credits(owner, 6, coins[1])?];
+        let n = RecordPayment::assignment(&opening, &outputs, &coins)?.num_constraints();
+        let more = [outputs[0].clone(), credits(owner, 7, coins[1])?];
+        assert!(RecordPayment::assignment(&opening, &more, &coins).is_err());
+        let stolen = [outputs[0].clone(), credits(recipient, 6, coins[1])?];
+        assert!(RecordPayment::assignment(&opening, &stolen, &coins).is_err());
+        let other = [credits(owner, 3, coins[0])?, credits(owner, 7, coins[1])?];
+        assert_eq!(n, RecordPayment::assignment(&opening, &other, &coins)?.num_constraints());
+        let (payment, proof) = RecordPayment::prove(&opening, recipient, 4, rng)?;
+        let mut fields = payment.outputs.map(|(cm, cipher, sender)| {
+            [cm, N::hash_bhp1024(&cipher.to_bits_le()).expect("Valid fixed credits ciphertext"), sender]
+        });
+        RecordPayment::verify(owner, opening.serial, opening.tag, seal, fields, &proof)?;
+        fields[0][1] += Field::one();
+        assert!(RecordPayment::verify(owner, opening.serial, opening.tag, seal, fields, &proof).is_err());
+        Ok(())
+    }
+}

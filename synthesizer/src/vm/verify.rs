@@ -138,6 +138,40 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    pub(super) fn check_transition_uniqueness(&self, transaction: &Transaction<N>) -> Result<()> {
+        /* Transition */
+
+        // Ensure the transition IDs are unique.
+        ensure_is_unique!("transition ID", self, contains_transition_id, transaction.transition_ids());
+
+        /* Input */
+
+        // Ensure the input IDs are unique.
+        ensure_is_unique!("input ID", self, contains_input_id, transaction.input_ids());
+        // Ensure the serial numbers are unique.
+        ensure_is_unique!("serial number", self, contains_serial_number, transaction.serial_numbers());
+        // Ensure the tags are unique.
+        ensure_is_unique!("tag", self, contains_tag, transaction.tags());
+
+        /* Output */
+
+        // Ensure the output IDs are unique.
+        ensure_is_unique!("output ID", self, contains_output_id, transaction.output_ids());
+        // Ensure the commitments are unique.
+        ensure_is_unique!("commitment", self, contains_commitment, transaction.commitments());
+        // Ensure the nonces are unique.
+        ensure_is_unique!("nonce", self, contains_nonce, transaction.nonces());
+
+        /* Metadata */
+
+        // Ensure the transition public keys are unique.
+        ensure_is_unique!("transition public key", self, contains_tpk, transaction.transition_public_keys());
+        // Ensure the transition commitments are unique.
+        ensure_is_unique!("transition commitment", self, contains_tcm, transaction.transition_commitments());
+
+        Ok(())
+    }
+
     /// Verifies the transaction in the VM. On failure, returns an error.
     #[inline]
     pub fn check_transaction<R: CryptoRng + Rng>(
@@ -184,36 +218,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Verify the transaction ID");
 
-        /* Transition */
-
-        // Ensure the transition IDs are unique.
-        ensure_is_unique!("transition ID", self, contains_transition_id, transaction.transition_ids());
-
-        /* Input */
-
-        // Ensure the input IDs are unique.
-        ensure_is_unique!("input ID", self, contains_input_id, transaction.input_ids());
-        // Ensure the serial numbers are unique.
-        ensure_is_unique!("serial number", self, contains_serial_number, transaction.serial_numbers());
-        // Ensure the tags are unique.
-        ensure_is_unique!("tag", self, contains_tag, transaction.tags());
-
-        /* Output */
-
-        // Ensure the output IDs are unique.
-        ensure_is_unique!("output ID", self, contains_output_id, transaction.output_ids());
-        // Ensure the commitments are unique.
-        ensure_is_unique!("commitment", self, contains_commitment, transaction.commitments());
-        // Ensure the nonces are unique.
-        ensure_is_unique!("nonce", self, contains_nonce, transaction.nonces());
-
-        /* Metadata */
-
-        // Ensure the transition public keys are unique.
-        ensure_is_unique!("transition public key", self, contains_tpk, transaction.transition_public_keys());
-        // Ensure the transition commitments are unique.
-        ensure_is_unique!("transition commitment", self, contains_tcm, transaction.transition_commitments());
-
+        self.ensure_records_unlocked(transaction, false)?;
+        self.check_transition_uniqueness(transaction)?;
         timing_event!("Check for duplicate elements");
 
         // Get the consensus version.

@@ -159,6 +159,60 @@ impl<N: Network> StatePath<N> {
         }
     }
 
+    /// Constructs a one-record tree for synthesizing the global inclusion circuit.
+    pub fn single_record(commitment: Field<N>, tcm: Field<N>, previous_block_hash: N::BlockHash) -> Result<Self> {
+        // Construct the transition path and transaction leaf.
+        let transition_leaf = TransitionLeaf::new(0, 3, commitment);
+        let transition_tree: TransitionTree<N> = N::merkle_tree_bhp(&[transition_leaf.to_bits_le()])?;
+        let transition_root = *transition_tree.root();
+        let transition_id = N::hash_bhp512(&(transition_root, tcm).to_bits_le())?;
+        let transition_path = transition_tree.prove(0, &transition_leaf.to_bits_le())?;
+
+        // Construct the transaction path and transaction leaf.
+        let transaction_leaf = TransactionLeaf::new_execution(0, transition_id);
+        let transaction_tree: TransactionTree<N> = N::merkle_tree_bhp(&[transaction_leaf.to_bits_le()])?;
+        let transaction_id = *transaction_tree.root();
+        let transaction_path = transaction_tree.prove(0, &transaction_leaf.to_bits_le())?;
+
+        // Construct the transactions path.
+        let transactions_tree: TransactionsTree<N> = N::merkle_tree_bhp(&[transaction_id.to_bits_le()])?;
+        let transactions_root = transactions_tree.root();
+        let transactions_path = transactions_tree.prove(0, &transaction_id.to_bits_le())?;
+
+        // Construct the block header path.
+        let header_leaf = HeaderLeaf::<N>::new(1, *transactions_root);
+        let header_tree: HeaderTree<N> =
+            N::merkle_tree_bhp(&[Field::<N>::zero().to_bits_le(), header_leaf.to_bits_le()])?;
+        let header_root = header_tree.root();
+        let header_path = header_tree.prove(1, &header_leaf.to_bits_le())?;
+
+        let preimage = (*previous_block_hash).to_bits_le().into_iter().chain(header_root.to_bits_le());
+        let block_hash = N::hash_bhp1024(&preimage.collect::<Vec<_>>())?;
+
+        // Construct the global state root and block path.
+        let block_tree: BlockTree<N> = N::merkle_tree_bhp(&[block_hash.to_bits_le()])?;
+        let global_state_root = *block_tree.root();
+        let block_path = block_tree.prove(0, &block_hash.to_bits_le())?;
+
+        Ok(StatePath::<N>::from(
+            global_state_root.into(),
+            block_path,
+            block_hash.into(),
+            previous_block_hash,
+            *header_root,
+            header_path,
+            header_leaf,
+            transactions_path,
+            transaction_id.into(),
+            transaction_path,
+            transaction_leaf,
+            transition_root,
+            tcm,
+            transition_path,
+            transition_leaf,
+        ))
+    }
+
     /// Returns the global state root.
     pub const fn global_state_root(&self) -> N::StateRoot {
         self.global_state_root
@@ -256,57 +310,7 @@ pub mod test_helpers {
         // Prepare the tcm.
         let tcm = Field::rand(rng);
 
-        // Construct the transition path and transaction leaf.
-        let transition_leaf = TransitionLeaf::new(0, 3, commitment);
-        let transition_tree: TransitionTree<N> = N::merkle_tree_bhp(&[transition_leaf.to_bits_le()])?;
-        let transition_root = *transition_tree.root();
-        let transition_id = N::hash_bhp512(&(transition_root, tcm).to_bits_le())?;
-        let transition_path = transition_tree.prove(0, &transition_leaf.to_bits_le())?;
-
-        // Construct the transaction path and transaction leaf.
-        let transaction_leaf = TransactionLeaf::new_execution(0, transition_id);
-        let transaction_tree: TransactionTree<N> = N::merkle_tree_bhp(&[transaction_leaf.to_bits_le()])?;
-        let transaction_id = *transaction_tree.root();
-        let transaction_path = transaction_tree.prove(0, &transaction_leaf.to_bits_le())?;
-
-        // Construct the transactions path.
-        let transactions_tree: TransactionsTree<N> = N::merkle_tree_bhp(&[transaction_id.to_bits_le()])?;
-        let transactions_root = transactions_tree.root();
-        let transactions_path = transactions_tree.prove(0, &transaction_id.to_bits_le())?;
-
-        // Construct the block header path.
-        let header_leaf = HeaderLeaf::<N>::new(1, *transactions_root);
-        let header_tree: HeaderTree<N> =
-            N::merkle_tree_bhp(&[Field::<N>::zero().to_bits_le(), header_leaf.to_bits_le()])?;
-        let header_root = header_tree.root();
-        let header_path = header_tree.prove(1, &header_leaf.to_bits_le())?;
-
-        let previous_block_hash: N::BlockHash = Field::<N>::rand(rng).into();
-        let preimage = (*previous_block_hash).to_bits_le().into_iter().chain(header_root.to_bits_le());
-        let block_hash = N::hash_bhp1024(&preimage.collect::<Vec<_>>())?;
-
-        // Construct the global state root and block path.
-        let block_tree: BlockTree<N> = N::merkle_tree_bhp(&[block_hash.to_bits_le()])?;
-        let global_state_root = *block_tree.root();
-        let block_path = block_tree.prove(0, &block_hash.to_bits_le())?;
-
-        Ok(StatePath::<N>::from(
-            global_state_root.into(),
-            block_path,
-            block_hash.into(),
-            previous_block_hash,
-            *header_root,
-            header_path,
-            header_leaf,
-            transactions_path,
-            transaction_id.into(),
-            transaction_path,
-            transaction_leaf,
-            transition_root,
-            tcm,
-            transition_path,
-            transition_leaf,
-        ))
+        StatePath::single_record(commitment, tcm, Field::<N>::rand(rng).into())
     }
 
     /// Randomly sample a state path to a local state root.

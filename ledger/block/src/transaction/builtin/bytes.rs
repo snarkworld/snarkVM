@@ -70,6 +70,8 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             9 => BuiltinFunction::UnbondLegacy,
             10 => BuiltinFunction::ClaimLegacy,
             11 => BuiltinFunction::RegisterAlias,
+            13 => BuiltinFunction::ProtectRecord,
+            14 => BuiltinFunction::TransferPrivateAlias,
             12 => BuiltinFunction::TransferAlias,
             _ => return Err(error("Invalid built-in function tag")),
         };
@@ -133,6 +135,18 @@ impl<N: Network> BuiltinAction<N> {
             }
             Self::ClaimLegacy { staker } => staker.write_le(writer),
             Self::RegisterAlias { replacement } => replacement.write_le(writer),
+            Self::ProtectRecord { replacement, lock, seal } => {
+                replacement.write_le(&mut writer)?;
+                lock.write_le(&mut writer)?;
+                seal.write_le(writer)
+            }
+            Self::TransferPrivateAlias { replacement, root, seal, transition, payload } => {
+                replacement.write_le(&mut writer)?;
+                root.write_le(&mut writer)?;
+                seal.write_le(&mut writer)?;
+                transition.write_le(&mut writer)?;
+                payload.write_le(writer)
+            }
             Self::TransferAlias { replacement, root, recipient, amount } => {
                 replacement.write_le(&mut writer)?;
                 root.write_le(&mut writer)?;
@@ -176,6 +190,18 @@ impl<N: Network> BuiltinAction<N> {
                 Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
             }
             BuiltinFunction::RegisterAlias => Self::RegisterAlias { replacement: TAddress::read_le(reader)? },
+            BuiltinFunction::ProtectRecord => Self::ProtectRecord {
+                replacement: TAddress::read_le(&mut reader)?,
+                lock: Field::read_le(&mut reader)?,
+                seal: Field::read_le(&mut reader)?,
+            },
+            BuiltinFunction::TransferPrivateAlias => Self::TransferPrivateAlias {
+                replacement: TAddress::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                seal: Field::read_le(&mut reader)?,
+                transition: Field::read_le(&mut reader)?,
+                payload: Field::read_le(&mut reader)?,
+            },
             BuiltinFunction::TransferAlias => Self::TransferAlias {
                 replacement: TAddress::read_le(&mut reader)?,
                 root: Field::read_le(&mut reader)?,
@@ -196,7 +222,34 @@ impl<N: Network> BuiltinAuthorization<N> {
                 signature: <[u8; ML_DSA_65_SIGNATURE_SIZE]>::read_le(r)?,
             }))
         };
+        let read_proof = |reader: &mut R| -> IoResult<Proof<N>> {
+            let mut bytes = vec![0u8; AliasStatement::<N>::proof_size().map_err(|e| error(e.to_string()))?];
+            reader.read_exact(&mut bytes)?;
+            // An alias proof always contains one circuit with one instance.
+            let mut header = bytes.as_slice();
+            if u8::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1 {
+                return Err(error("Invalid alias proof header"));
+            }
+            let proof = Proof::read_le(bytes.as_slice())?;
+            if proof.to_bytes_le().map_err(|e| error(e.to_string()))? != bytes {
+                return Err(error("Noncanonical alias proof"));
+            }
+            Ok(proof)
+        };
         match (tag, body.signer) {
+            (PROTECT_AUTH, BuiltinAddress::Legacy(_)) if matches!(body.action, BuiltinAction::ProtectRecord { .. }) => {
+                Ok(Self::ProtectRecord(read_ml(&mut reader)?, Box::new(read_proof(&mut reader)?)))
+            }
+            (PRIVATE_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::TransferPrivateAlias { .. }) =>
+            {
+                Ok(Self::TransferPrivateAlias(
+                    read_ml(&mut reader)?,
+                    Box::new(read_proof(&mut reader)?),
+                    Box::new(read_proof(&mut reader)?),
+                    Box::new(record::read_transition(reader)?),
+                ))
+            }
             (REGISTER_ALIAS_AUTH, BuiltinAddress::Legacy(_))
                 if matches!(body.action, BuiltinAction::RegisterAlias { .. }) =>
             {
@@ -206,18 +259,7 @@ impl<N: Network> BuiltinAuthorization<N> {
                 if matches!(body.action, BuiltinAction::TransferAlias { .. }) =>
             {
                 let auth = read_ml(&mut reader)?;
-                let mut bytes = vec![0u8; AliasStatement::<N>::proof_size().map_err(|e| error(e.to_string()))?];
-                reader.read_exact(&mut bytes)?;
-                // An alias proof always contains one circuit with one instance.
-                let mut header = bytes.as_slice();
-                if u8::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1 || u64::read_le(&mut header)? != 1
-                {
-                    return Err(error("Invalid alias proof header"));
-                }
-                let proof = Proof::read_le(bytes.as_slice())?;
-                if proof.to_bytes_le().map_err(|e| error(e.to_string()))? != bytes {
-                    return Err(error("Noncanonical alias proof"));
-                }
+                let proof = read_proof(&mut reader)?;
                 Ok(Self::TransferAlias(auth, Box::new(proof)))
             }
             (LEGACY_AUTH, BuiltinAddress::Legacy(address)) => {
@@ -245,8 +287,17 @@ impl<N: Network> BuiltinAuthorization<N> {
                 auth.public_key.write_le(&mut writer)?;
                 auth.signature.write_le(writer)
             }
-            (Self::TransferAlias(auth, proof), BuiltinAddress::Legacy(_)) => {
-                TRANSFER_ALIAS_AUTH.write_le(&mut writer)?;
+            (Self::TransferPrivateAlias(auth, membership, proof, transition), BuiltinAddress::Legacy(_)) => {
+                PRIVATE_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                membership.write_le(&mut writer)?;
+                proof.write_le(&mut writer)?;
+                record::write_transition(transition, writer)
+            }
+            (Self::TransferAlias(auth, proof) | Self::ProtectRecord(auth, proof), BuiltinAddress::Legacy(_)) => {
+                let tag = if matches!(self, Self::ProtectRecord(..)) { PROTECT_AUTH } else { TRANSFER_ALIAS_AUTH };
+                tag.write_le(&mut writer)?;
                 auth.public_key.write_le(&mut writer)?;
                 auth.signature.write_le(&mut writer)?;
                 proof.write_le(writer)
