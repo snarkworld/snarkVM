@@ -24,6 +24,12 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 
 mod address;
 
+mod z_address;
+pub use z_address::{ZAddress, ZViewKey};
+
+mod z_payment;
+pub use z_payment::{ZAuthorization, ZNote, ZOpening, ZPayment, ZRecord, ZSigningKey};
+
 mod t_address;
 pub use t_address::{
     MlDsa65SigningKey,

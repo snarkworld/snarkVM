@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod z_transfer;
+pub use z_transfer::{ZInput, ZTransfer};
+
 mod bytes;
 pub(crate) mod serialize;
 
@@ -78,6 +81,7 @@ pub enum BuiltinAction<N: Network> {
     BondLegacy { validator: TAddress, withdrawal: BuiltinAddress<N>, amount: u64 },
     UnbondLegacy { staker: Address<N>, amount: u64 },
     ClaimLegacy { staker: Address<N> },
+    ZTransfer { digest: Field<N>, length: u16 },
 }
 
 impl<N: Network> BuiltinAction<N> {
@@ -100,6 +104,7 @@ enum BuiltinFunction {
     BondLegacy = 8,
     UnbondLegacy = 9,
     ClaimLegacy = 10,
+    ZTransfer = 11,
 }
 
 impl BuiltinFunction {
@@ -116,6 +121,7 @@ impl BuiltinFunction {
             Self::BondLegacy => "bond_legacy",
             Self::UnbondLegacy => "unbond_legacy",
             Self::ClaimLegacy => "claim_legacy",
+            Self::ZTransfer => "z_transfer",
         }
     }
 
@@ -127,6 +133,7 @@ impl BuiltinFunction {
             Self::UnbondPublic | Self::UnbondLegacy => UNBOND_PUBLIC_FINALIZE_COST,
             Self::ClaimUnbondPublic | Self::ClaimLegacy => CLAIM_UNBOND_PUBLIC_FINALIZE_COST,
             Self::SetValidatorState => SET_VALIDATOR_STATE_FINALIZE_COST,
+            Self::ZTransfer => 100_000,
         }
     }
 }
@@ -157,12 +164,14 @@ impl<N: Network> BuiltinBody<N> {
 
     /// Returns the storage cost: one microcredit per byte of the complete transaction.
     ///
-    /// Every field of a built-in transaction has a fixed size, so the quadratic penalty that executions pay above
-    /// `N::EXECUTION_STORAGE_PENALTY_THRESHOLD` does not apply. An action with a variable-length field would need a
-    /// size limit or that penalty.
+    /// The Z payload is bounded separately. Other actions have fixed-size fields.
     pub fn storage_cost(&self) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
-        Ok(u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size())?)
+        let extra = match self.action {
+            BuiltinAction::ZTransfer { length, .. } => usize::from(length),
+            _ => 0,
+        };
+        Ok(u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size() + extra)?)
     }
 
     /// Returns the finalize cost of the action, which counts toward the transaction and block spend limits.
@@ -224,6 +233,13 @@ impl<N: Network> BuiltinBody<N> {
             (BondLegacy { .. }, Transparent(_)) => bail!("Legacy delegation requires a legacy bond signer"),
             (UnbondLegacy { .. }, _) => Ok(BuiltinFunction::UnbondLegacy),
             (ClaimLegacy { .. }, _) => Ok(BuiltinFunction::ClaimLegacy),
+            (ZTransfer { length, .. }, Transparent(_)) => {
+                ensure!(
+                    N::CREDITS_Z_ACTIVATION_HEIGHT.is_some() && (1..=8192).contains(&length),
+                    "Invalid or disabled Z transfer"
+                );
+                Ok(BuiltinFunction::ZTransfer)
+            }
             (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
             (BondValidator { .. }, Transparent(address)) => {
                 ensure!(
@@ -284,6 +300,7 @@ enum BuiltinAuthorization<N: Network> {
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
     authorization: BuiltinAuthorization<N>,
+    z_transfer: Option<Box<ZTransfer<N>>>,
 }
 
 impl<N: Network> SignedBuiltin<N> {
@@ -292,7 +309,7 @@ impl<N: Network> SignedBuiltin<N> {
         body.validate()?;
         ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
         let signature = key.sign_bytes(&body.legacy_signing_input()?, rng)?;
-        Ok(Self { body, authorization: BuiltinAuthorization::Legacy(signature) })
+        Ok(Self { body, z_transfer: None, authorization: BuiltinAuthorization::Legacy(signature) })
     }
 
     /// Signs a public call from a P-521 transparent account.
@@ -304,7 +321,7 @@ impl<N: Network> SignedBuiltin<N> {
             "P-521 key does not match the signer"
         );
         let signature = sign_p521_builtin_call(key, &body.to_bytes_le()?)?;
-        Ok(Self { body, authorization: BuiltinAuthorization::P521 { public_key, signature } })
+        Ok(Self { body, z_transfer: None, authorization: BuiltinAuthorization::P521 { public_key, signature } })
     }
 
     /// Signs a public call from an ML-DSA-65 transparent account.
@@ -318,6 +335,7 @@ impl<N: Network> SignedBuiltin<N> {
         let signature = sign_ml_dsa_65_builtin_call(key, &body.to_bytes_le()?)?;
         Ok(Self {
             body,
+            z_transfer: None,
             authorization: BuiltinAuthorization::MlDsa65(Box::new(MlDsa65Authorization { public_key, signature })),
         })
     }
@@ -325,6 +343,7 @@ impl<N: Network> SignedBuiltin<N> {
     /// Verifies the intent and its authorization. Inclusion checks use the candidate ledger state.
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
+        self.check_z_payload()?;
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {
                 ensure!(

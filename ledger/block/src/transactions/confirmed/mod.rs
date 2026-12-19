@@ -163,6 +163,16 @@ impl<N: Network> ConfirmedTransaction<N> {
             BuiltinAction::BondLegacy { .. } => 4..=6,
             BuiltinAction::UnbondLegacy { .. } => 4..=10,
             BuiltinAction::ClaimLegacy { .. } => 3..=4,
+            BuiltinAction::ZTransfer { .. } => {
+                let z = call.z_transfer().ok_or_else(|| anyhow!("Missing Z payload"))?;
+                let n = z.outputs().len();
+                let count = 1
+                    + usize::from(z.deposit() == 0)
+                    + 2 * usize::from(z.withdrawal() > 0 || z.deposit() > 0)
+                    + 2 * usize::from(n > 0)
+                    + 2 * n;
+                count..=count
+            }
         })
     }
 

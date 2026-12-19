@@ -78,8 +78,8 @@ impl<N: Network> FromBytes for FramedConfirmedTransaction<N> {
 
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         let receipt = ConfirmedTransaction::read_le_with_unchecked(&mut reader, unchecked)?;
-        if receipt.transaction().is_legacy_delegation() && reader.read(&mut [0])? != 0 {
-            return Err(error("Trailing bytes in legacy delegation receipt"));
+        if receipt.transaction().requires_strict_receipt() && reader.read(&mut [0])? != 0 {
+            return Err(error("Trailing bytes in built-in receipt"));
         }
         Ok(Self(receipt))
     }

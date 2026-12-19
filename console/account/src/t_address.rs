@@ -53,7 +53,7 @@ const T_ADDRESS_BYTES: usize = 1 + 64;
 const T_ADDRESS_TEXT_LENGTH: usize = 116;
 const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleot");
 const ML_DSA_65: u8 = 0x01;
-const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
+pub(super) const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 const P521: u8 = 0x02;
 const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
 
@@ -127,7 +127,26 @@ pub(super) fn parse_ml_dsa_65_signature(signature: &[u8]) -> Result<MlDsaSignatu
     MlDsaSignature::try_from(signature).map_err(|_| anyhow!("Invalid ML-DSA-65 signature encoding"))
 }
 
-fn verify_p521_signature(key: &P521VerifyingKey, message: &[u8], domain: &[u8], signature: &[u8]) -> Result<()> {
+pub(super) fn verify_ml_dsa_65_signature(
+    public_key: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let public_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
+        .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
+    let signature = parse_ml_dsa_65_signature(signature)?;
+    let key = VerifyingKey::decode(&public_key);
+    ensure!(key.verify_with_context(message, context, &signature), "Invalid ML-DSA-65 signature");
+    Ok(())
+}
+
+pub(super) fn verify_p521_signature(
+    key: &P521VerifyingKey,
+    message: &[u8],
+    domain: &[u8],
+    signature: &[u8],
+) -> Result<()> {
     Ok(key.multipart_verify(&[domain, message], &parse_p521_signature(signature)?)?)
 }
 
@@ -163,12 +182,7 @@ impl TAddress {
         signature: &[u8],
     ) -> Result<()> {
         ensure!(*self == Self::from_ml_dsa_65_public_key(public_key)?, "ML-DSA-65 key does not match the t-address");
-        let public_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
-            .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
-        let signature = parse_ml_dsa_65_signature(signature)?;
-        let key = VerifyingKey::decode(&public_key);
-        ensure!(key.verify_with_context(message, context, &signature), "Invalid ML-DSA-65 signature");
-        Ok(())
+        verify_ml_dsa_65_signature(public_key, message, context, signature)
     }
 
     /// Derives an account address from the canonical compressed SEC1 encoding of a P-521 public key.

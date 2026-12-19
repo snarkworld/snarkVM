@@ -201,8 +201,8 @@ impl<N: Network> Transaction<N> {
         }
     }
 
-    pub(crate) fn is_legacy_delegation(&self) -> bool {
-        self.builtin().is_some_and(|signed| signed.body.action.is_legacy_delegation())
+    pub(crate) fn requires_strict_receipt(&self) -> bool {
+        self.builtin().is_some_and(|signed| signed.body.action.is_legacy_delegation() || signed.z_transfer().is_some())
     }
 
     /// Returns the signed intent if the transaction is a built-in transaction.

@@ -28,6 +28,8 @@ use std::sync::{Arc, OnceLock};
 
 type Varuna<N> = varuna::VarunaSNARK<<N as Environment>::PairingCurve, FiatShamir<N>, varuna::VarunaHidingMode>;
 
+pub mod z_pool;
+
 mod certificate;
 pub use certificate::Certificate;
 

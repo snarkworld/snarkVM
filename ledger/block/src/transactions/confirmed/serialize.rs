@@ -58,7 +58,7 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                 // Parse the transaction.
                 let transaction: Transaction<N> = DeserializeExt::take_from_value::<D>(&mut object, "transaction")?;
 
-                if transaction.is_legacy_delegation() {
+                if transaction.requires_strict_receipt() {
                     if let Some(duplicate) = duplicate {
                         return Err(de::Error::custom(format!("Duplicate built-in receipt field '{duplicate}'")));
                     }

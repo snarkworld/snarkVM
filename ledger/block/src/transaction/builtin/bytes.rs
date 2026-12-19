@@ -76,6 +76,7 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             8 => BuiltinFunction::BondLegacy,
             9 => BuiltinFunction::UnbondLegacy,
             10 => BuiltinFunction::ClaimLegacy,
+            11 => BuiltinFunction::ZTransfer,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -138,6 +139,10 @@ impl<N: Network> BuiltinAction<N> {
                 amount.write_le(writer)
             }
             Self::ClaimLegacy { staker } => staker.write_le(writer),
+            Self::ZTransfer { digest, length } => {
+                digest.write_le(&mut writer)?;
+                length.write_le(writer)
+            }
         }
     }
 
@@ -173,6 +178,9 @@ impl<N: Network> BuiltinAction<N> {
             },
             BuiltinFunction::UnbondLegacy => {
                 Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
+            }
+            BuiltinFunction::ZTransfer => {
+                Self::ZTransfer { digest: Field::read_le(&mut reader)?, length: u16::read_le(reader)? }
             }
             BuiltinFunction::ClaimLegacy => Self::ClaimLegacy { staker: Address::read_le(reader)? },
         })
@@ -230,8 +238,15 @@ impl<N: Network> BuiltinAuthorization<N> {
 impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
         let body = BuiltinBody::read_le(&mut reader)?;
-        let authorization = BuiltinAuthorization::read_le(body.signer, reader)?;
-        Ok(Self { body, authorization })
+        let authorization = BuiltinAuthorization::read_le(body.signer, &mut reader)?;
+        let z_transfer = if let BuiltinAction::ZTransfer { length, .. } = body.action {
+            let mut bytes = vec![0; usize::from(length)];
+            reader.read_exact(&mut bytes)?;
+            Some(Box::new(ZTransfer::from_bytes_le(&bytes).map_err(error)?))
+        } else {
+            None
+        };
+        Ok(Self { body, authorization, z_transfer })
     }
 }
 
@@ -256,6 +271,11 @@ impl<N: Network> FromBytes for SignedBuiltin<N> {
 impl<N: Network> ToBytes for SignedBuiltin<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
-        self.authorization.write_le(self.body.signer, writer)
+        self.authorization.write_le(self.body.signer, &mut writer)?;
+        self.check_z_payload().map_err(error)?;
+        if let Some(z) = self.z_transfer() {
+            z.write_le(writer)?;
+        }
+        Ok(())
     }
 }

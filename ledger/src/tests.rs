@@ -4213,3 +4213,172 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "dev-network")]
+#[test]
+fn test_z_pool_settlement_and_replay() -> Result<()> {
+    use console::account::{
+        MlDsa65SigningKey,
+        P521SigningKey,
+        TAddress,
+        ZSigningKey,
+        ZViewKey,
+        p521_builtin_public_key,
+    };
+    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin, ZInput, ZTransfer};
+    use snarkvm_synthesizer::{CREDITS_T_PROGRAM_ID, program::FinalizeGlobalState};
+    type N = CurrentNetwork;
+    let rng = &mut TestRng::fixed(841);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.latest_block();
+    let replay = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None))?;
+    let activation = N::CREDITS_Z_ACTIVATION_HEIGHT.context("Missing Z activation")?;
+    let program = ProgramID::from_str(CREDITS_T_PROGRAM_ID)?;
+    let alice = MlDsa65SigningKey::from_seed(&[53; 32]);
+    let bob = P521SigningKey::from_slice(&[5; 65])?;
+    let a = ZSigningKey::MlDsa65(&alice);
+    let b = ZSigningKey::P521(&bob);
+    let av = ZViewKey::generate(rng);
+    let bv = ZViewKey::generate(rng);
+    let az = a.address(&av)?;
+    let bz = b.address(&bv)?;
+    let at = TAddress::from_ml_dsa_65_public_key(&alice.public_key())?;
+    let bt = TAddress::from_p521_public_key(&p521_builtin_public_key(&bob))?;
+    let t_key = |addr: TAddress| -> Result<Plaintext<N>> {
+        format!("[{}]", addr.as_bytes().iter().map(|byte| format!("{byte}u8")).join(", ")).parse()
+    };
+    let value = |store: &CurrentLedger, mapping: &str, key: &Plaintext<N>| -> Result<u64> {
+        match store.vm.finalize_store().get_value_confirmed(program, mapping.parse()?, key)? {
+            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(v), _))) => Ok(*v),
+            None => Ok(0),
+            _ => bail!("Bad balance"),
+        }
+    };
+    let pool = |store: &CurrentLedger| value(store, "z_metadata", &"1u8".parse()?);
+    let fee = |tx: &Transaction<N>| -> Result<u64> { Ok(*tx.base_fee_amount()? + *tx.priority_fee_amount()?) };
+    let prepare = |transactions, rng: &mut TestRng| {
+        ledger
+            .prepare_advance_to_next_beacon_block_with_timestamp(
+                &private_key,
+                vec![],
+                vec![],
+                transactions,
+                ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+                rng,
+            )
+            .context("Failed to prepare the Z settlement block")
+    };
+    let verify_and_apply = |block: &Block<CurrentNetwork>, rng: &mut TestRng| -> Result<Vec<_>> {
+        let (block_spend_limit, block_synthesis_limit) = Authority::<CurrentNetwork>::beacon_limits(block.height());
+        let state = FinalizeGlobalState::new::<CurrentNetwork>(
+            block.round(),
+            block.height(),
+            (block.height() >= CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V12)?).then_some(block.timestamp()),
+            block.cumulative_weight(),
+            block.cumulative_proof_target(),
+            block.previous_hash(),
+            block_spend_limit,
+            block_synthesis_limit,
+        )?;
+        let ratified = replay.vm.check_speculate(
+            state,
+            block.timestamp() - replay.latest_timestamp(),
+            block.ratifications(),
+            block.solutions(),
+            block.transactions(),
+            rng,
+        )?;
+        assert_eq!(block.transactions().to_finalize_root(ratified.clone())?, block.finalize_root());
+        ledger.advance_to_next_block(block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_hash(), replay.latest_hash());
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(ratified)
+    };
+
+    while ledger.latest_height() < activation - 3 {
+        let block = prepare(vec![], rng)?;
+        ledger.advance_to_next_block(&block)?;
+        replay.advance_to_next_block(&block)?;
+    }
+    let fund = |recipient, salt, rng: &mut TestRng| -> Result<Transaction<N>> {
+        let mut body = BuiltinBody {
+            network: N::ID,
+            genesis: genesis.hash(),
+            state_root: ledger.latest_state_root(),
+            expires_at: activation + 30,
+            base_fee: 0,
+            priority_fee: 1,
+            salt: [salt; 32],
+            signer: BuiltinAddress::Legacy(address),
+            action: BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(recipient), amount: 50_000_000 },
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &private_key, rng)?)
+    };
+    verify_and_apply(&prepare(vec![fund(at, 1, rng)?, fund(bt, 2, rng)?], rng)?, rng)?;
+    let authorize = |transfer: ZTransfer<N>, key: ZSigningKey<'_>, salt| -> Result<Transaction<N>> {
+        let signed = transfer.sign(genesis.hash(), ledger.latest_state_root(), activation + 30, 1, [salt; 32], key)?;
+        let tx = Transaction::from_builtin(signed)?;
+        let bytes = tx.to_bytes_le()?;
+        assert_eq!(Transaction::<N>::from_bytes_le(&bytes)?, tx);
+        assert_eq!(tx.to_string().parse::<Transaction<N>>()?, tx);
+        assert_eq!(tx.builtin().context("Missing call")?.body.storage_cost()?, bytes.len() as u64);
+        Ok(tx)
+    };
+    let deposit = ZTransfer::shield(genesis.hash(), &az, 10_000_000, rng)?;
+    let input = deposit.outputs()[0].clone();
+    let shield = authorize(deposit, a, 3)?;
+    assert!(ledger.check_transaction_basic(&shield, None, rng).is_err());
+    verify_and_apply(&prepare(vec![], rng)?, rng)?;
+    ledger.check_transaction_basic(&shield, None, rng)?;
+    let first = prepare(vec![shield.clone()], rng)?;
+    assert_eq!(first.transactions().len(), 1);
+    verify_and_apply(&first, rng)?;
+    assert_eq!(pool(&ledger)?, 10_000_000);
+    assert_eq!(value(&ledger, "account", &t_key(at)?)?, 40_000_000 - fee(&shield)?);
+    let mut history = vec![input.commitment];
+    let opening = input.open(genesis.hash(), &az, &av)?;
+    let note = ZInput::from_history(opening, &history)?;
+    let transfer = ZTransfer::pay(genesis.hash(), &note, &bz, 4_000_000, &az, rng)?;
+    let outputs = transfer.outputs().to_vec();
+    let pay = authorize(transfer, a, 4)?;
+    let conflict = ZTransfer::unshield(genesis.hash(), &note, rng)?;
+    let competing = authorize(conflict.clone(), a, 5)?;
+    let later = authorize(conflict, a, 6)?;
+    ledger.check_transaction_basic(&pay, None, rng)?;
+    ledger.check_transaction_basic(&competing, None, rng)?;
+    let block = prepare(vec![pay.clone(), competing.clone()], rng)?;
+    assert_eq!(block.transactions().len(), 2);
+    assert!(!block.transactions().get(&pay.id()).context("Missing Z payment")?.is_rejected());
+    assert!(block.transactions().get(&competing.id()).context("Missing conflict")?.is_rejected());
+    verify_and_apply(&block, rng)?;
+    assert_eq!(pool(&ledger)?, 10_000_000);
+    for store in [&ledger, &replay] {
+        let err = store.check_transaction_basic(&later, None, rng).expect_err("Spent Z note was accepted");
+        assert!(format!("{err:#}").contains("Z input already spent"), "{err:#}");
+    }
+    assert!(outputs[0].open(genesis.hash(), &az, &av).is_err());
+    let paid = outputs[0].open(genesis.hash(), &bz, &bv)?;
+    let change = outputs[1].open(genesis.hash(), &az, &av)?;
+    assert_eq!((paid.amount, change.amount), (4_000_000, 6_000_000));
+    history.extend(outputs.iter().map(|r| r.commitment));
+    let bob_note = ZInput::from_history(paid, &history)?;
+    let alice_note = ZInput::from_history(change, &history)?;
+    let bob_exit = authorize(ZTransfer::unshield(genesis.hash(), &bob_note, rng)?, b, 7)?;
+    let alice_exit = authorize(ZTransfer::unshield(genesis.hash(), &alice_note, rng)?, a, 8)?;
+    let exits = prepare(vec![bob_exit.clone(), alice_exit.clone()], rng)?;
+    assert_eq!(exits.transactions().len(), 2);
+    assert!(exits.transactions().iter().all(|t| !t.is_rejected()));
+    verify_and_apply(&exits, rng)?;
+    for store in [&ledger, &replay] {
+        assert_eq!(pool(store)?, 0);
+        assert_eq!(value(store, "z_metadata", &"0u8".parse()?)?, 3);
+        assert_eq!(value(store, "account", &t_key(bt)?)?, 54_000_000 - fee(&bob_exit)?);
+        assert_eq!(
+            value(store, "account", &t_key(at)?)?,
+            46_000_000 - fee(&shield)? - fee(&pay)? - fee(&competing)? - fee(&alice_exit)?
+        );
+    }
+    Ok(())
+}

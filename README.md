@@ -1,6 +1,6 @@
 # snarkVM-t-address
 
-This fork of snarkVM adds transparent Aleo accounts, public transfers and staking on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+This fork of snarkVM adds transparent Aleo accounts, public transfers, staking and a prototype shielded credits pool on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
 
 At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal for the SHA-256 prototype exercised all six combinations and checked replay from genesis through block 1,679.
 
@@ -22,6 +22,77 @@ cargo test --locked -p snarkvm-console-account --test t_address
 The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
 
 The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
+
+## Z-addresses for private payments
+
+A wallet can give an exchange a short `aleot1` address for public deposits and give a private sender an `aleoz1` address. The sender can encrypt an output offline from the full Z-address. There is no alias registration, address lookup or forwarding between pools.
+
+On a **fresh** chain built with `dev-network`, T accounts activate at height 120 and the Z pool at 128. Wallets can shield T credits, send an encrypted payment with change and withdraw to a T account. Default builds disable settlement. Existing Aleo records, programs and staking positions stay with their original owners.
+
+### Address format
+
+The v0 binary encoding is exactly 1,250 bytes. It renders as 2,012 characters with the `aleoz` prefix and Aleo's extended-length Bech32m checksum.
+
+| Byte offsets | Contents |
+| --- | --- |
+| 0 | Address version `0x00` |
+| 1–64 | `BLAKE2b-512("aleo_spend_public_key" \|\| scheme \|\| signing_public_key)` |
+| 65 | View scheme `0x00` for ML-KEM-768 |
+| 66–1249 | Full 1,184-byte FIPS 203 encapsulation key |
+
+The spend hash uses one byte for the scheme. P-521 uses `0x00` and a compressed 67-byte SEC1 point. ML-DSA-65 uses `0x01` and a 1,952-byte FIPS 204 key. The existing transparent format uses different hash inputs. Derive a Z-address from the signing **public key**, even when both addresses use the same signer. Appending a view key to an existing T-address produces the wrong destination.
+
+Authenticate the entire Z-address before sending. A checksum cannot establish ownership. Keep the independent 64-byte view seed with the wallet backup. Rotating the view key changes the destination. Earlier payments still require the earlier view key.
+
+### Sending and receiving credits
+
+1. Generate an independent `ZViewKey`. Use `ZSigningKey::address` to combine its public key with a signing identity. A recipient needs the view key to read payments and the signing key to spend. Fund the signer's T account for fees before spending.
+2. Use `ZTransfer::shield` to create one encrypted note from public credits. For every Z transaction call `ZTransfer::sign` with the chain genesis, a canonical state root, expiry, priority fee, fresh salt and signing key. Wrap the result with `Transaction::from_builtin` and submit it. Wait for an accepted receipt.
+3. Scan accepted `z_transfer` outputs in block, transaction and output order. Call `ZRecord::open` with the genesis, destination and view key. Keep the opening private. Use `ZInput::from_history` with all accepted commitments through a confirmed transaction to build an inclusion path. Check `z_spent` for the opening's nullifier.
+4. Call `ZTransfer::pay` to spend one note. The wallet sends the requested amount and returns any remainder to a Z-address with the same spending key as the input. A full spend has a single output. Use `ZTransfer::unshield` to withdraw one whole note to the signing T account.
+
+### What validators check
+
+The native `z_transfer` call uses tag 11. The signed body commits to the length and digest of the payload, including its proof and encrypted outputs. The T signature authenticates the transaction and fixes the spending identity for an input. The signer pays the fee from the public T balance. Each transaction pays its serialized size in microcredits plus the signature verification cost, a provisional 100,000 microcredit finalize charge and the priority fee.
+
+A hiding Varuna proof checks inclusion under a known root, derives a unique nullifier for the input and checks that the input plus public deposit equals the outputs plus public withdrawal. The circuit constrains each private amount to a positive 64-bit integer for an active note. Each output carries an ML-KEM-768 ciphertext, a Poseidon commitment to the owner, amount and secret blind, and a masked amount. The proof checks the mask using the same blind and a hash of the ciphertext.
+
+The VM maintains a 32-level append-only commitment tree in `credits_t.aleo`. The mappings `z_notes`, `z_frontier` and `z_roots` track indices, partial subtrees and accepted anchors. The `z_metadata` mapping holds the note count at `0u8` and pool balance at `1u8`. The VM rejects confirmed duplicate commitments and spent nullifiers at admission. It checks again during finalization. If two transactions race to spend one note in a block, the second action rolls back and pays only its fee.
+
+### Privacy and limits
+
+The T signer, fee, deposit and withdrawal amounts, output count and nullifier are public. The proof hides the input position, output owners and payment split. Public withdrawals and small pools can still reveal these relationships. The sender can recognize when an output is spent because the sender knows its blind. Z outputs carry no sender ciphertext.
+
+The wallet derives the blind using BLAKE2b-512 over a domain, network, genesis, full Z-address and fresh ML-KEM shared secret. The recipient checks the opening against the commitment. The circuit does not verify ML-KEM encapsulation or that the blind belongs to the intended recipient. A malformed delivery can lock funds permanently. Use disposable devnet funds only. Varuna is the existing Aleo prover and provides no post-quantum proof guarantee.
+
+### Verification
+
+In a four-validator rehearsal on an isolated development network, an ML-DSA-65 account shielded 10 credits at block 141. At block 156 it paid 4 credits to a P-521 recipient and received 6 in change. The recipient withdrew at block 173 and the sender withdrew at 174. The pool returned to zero. Each validator rejected another spend of the original note before and after a full restart. A fifth peer synced from genesis and matched all six receipts, balances, note positions, spent markers and historical roots. All five agreed on block 184.
+
+Run the [ledger replay test](ledger/src/tests.rs) and [proof binding test](ledger/block/src/transaction/builtin/z_transfer.rs) with the development schedule.
+
+```sh
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network --lib test_z_pool_settlement_and_replay
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger-block --features snarkvm-console/dev-network --lib test_z_proof_binding
+```
+
+### Offline wallet envelopes
+
+`ZPayment` is a separate AES-GCM format for wallet interoperability tests. These envelopes carry no ledger value. Only an accepted transaction creates a spendable on-chain note.
+
+1. Generate a `ZViewKey` independently of the signing key. Use `ZSigningKey::address` locally or construct a `ZAddress` from the two public keys. Share only the address.
+2. Call `ZPayment::<N>::seal` with the genesis hash, destinations and positive microcredit amounts. Each output uses a fresh ML-KEM-768 shared secret for one AES-256-GCM encryption. The authenticated data binds the network, genesis, header, output position, complete address and KEM ciphertext. There is no sender ciphertext.
+3. Check the delivery against an independently authenticated payment ID with `ZPayment::decode`. Use `open` with the destination and view key to read the amount. Anyone can create a new delivery, so successful decryption alone cannot establish that funds were received on-chain.
+4. Use `ZNote::spend` with the matching signing key to prepare a payment and return any change to the original Z-address. `verify_spend` checks the signature over the input payment ID, output index and new payment ID. Keep the detached authorization private because it contains the signer's public key.
+
+The wallet envelope is an experimental format. Its 35-byte header contains a version byte, a little-endian 16-bit output count and 32 random bytes. Each 1,124-byte output contains the KEM ciphertext, a 12-byte nonce, the encrypted 8-byte amount and a 16-byte authentication tag.
+
+The [wallet tests](console/account/tests/z_payment.rs) show both signing schemes, a payment with change and a follow-up spend. The second command runs bidirectional interoperability checks with Node.js 24.7 or later.
+
+```sh
+cargo test --locked -p snarkvm-console-account --test z_address --test z_payment
+cargo test --locked -p snarkvm-console-account --test z_payment -- --ignored z_payment_interop
+```
 
 ## ARC-0051 proof of concept
 

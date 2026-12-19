@@ -15,11 +15,12 @@
 
 use super::*;
 
+use crate::snark::z_pool;
 use console::{
     account::TAddress,
     types::{Boolean, U32},
 };
-use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, SignedBuiltin};
+use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, SignedBuiltin, ZTransfer};
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
 
@@ -75,6 +76,29 @@ mapping pool:
     value as u64.public;
 ";
 
+const Z_SCHEMA: &str = r"
+mapping z_notes:
+    key as field.public;
+    value as u64.public;
+
+mapping z_frontier:
+    key as u8.public;
+    value as field.public;
+
+mapping z_roots:
+    key as field.public;
+    value as u64.public;
+
+mapping z_spent:
+    key as field.public;
+    value as boolean.public;
+
+// The count is stored at 0u8 and the shielded pool balance at 1u8.
+mapping z_metadata:
+    key as u8.public;
+    value as u64.public;
+";
+
 /// The outcome of applying an authorized native transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
     UnpayableFee,
@@ -85,7 +109,9 @@ pub(super) enum BuiltinOutcome<N: Network> {
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the native transparent-credit schema at or after its activation height.
     pub fn credits_t_program_at(height: u32) -> Result<Option<Program<N>>> {
-        if N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation) {
+        if N::CREDITS_Z_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation) {
+            Ok(Some(format!("{CREDITS_T_SCHEMA}{Z_SCHEMA}").parse()?))
+        } else if N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation) {
             Ok(Some(CREDITS_T_SCHEMA.parse()?))
         } else {
             Ok(None)
@@ -110,6 +136,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Creates the native mappings in schema order in the activation block.
     pub(super) fn initialize_credits_t_mappings(&self, height: u32) -> Result<Vec<FinalizeOperation<N>>> {
+        if N::CREDITS_Z_ACTIVATION_HEIGHT == Some(height) {
+            let program = format!("program {CREDITS_T_PROGRAM_ID};\n{Z_SCHEMA}").parse::<Program<N>>()?;
+            return program
+                .mappings()
+                .values()
+                .map(|m| self.finalize_store().initialize_mapping(*program.id(), *m.name()))
+                .collect();
+        }
         if N::CREDITS_T_ACTIVATION_HEIGHT != Some(height) {
             return Ok(Vec::new());
         }
@@ -159,7 +193,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         ensure!(*transaction.id() == transaction.to_root()?, "Incorrect built-in transaction ID");
         Self::builtin_fee(signed)?;
-        signed.verify()
+        signed.verify()?;
+        if let Some(z) = signed.z_transfer() {
+            let program = CREDITS_T_PROGRAM_ID.parse()?;
+            let known = |mapping: &str, value: Field<N>| -> Result<bool> {
+                self.finalize_store().contains_key_confirmed(
+                    program,
+                    mapping.parse()?,
+                    &Plaintext::from(Literal::Field(value)),
+                )
+            };
+            if z.deposit() == 0 {
+                ensure!(known("z_roots", z.root())?, "Unknown Z anchor");
+                ensure!(!known("z_spent", z.nullifier())?, "Z input already spent");
+            }
+            for output in z.outputs() {
+                ensure!(!known("z_notes", output.commitment)?, "Duplicate Z commitment");
+            }
+            signed.verify_z_proof()?;
+        }
+        Ok(())
     }
 
     /// Returns the checked native fee for a signed intent.
@@ -184,6 +237,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         match signed.body.action {
             BuiltinAction::Transfer { .. } => (),
+            BuiltinAction::ZTransfer { .. } => {
+                ensure!(N::CREDITS_Z_ACTIVATION_HEIGHT.is_some_and(|h| height >= h), "Z pool is inactive");
+                ensure!(
+                    signed.z_transfer().is_some() && matches!(signed.body.signer, BuiltinAddress::Transparent(_)),
+                    "Invalid Z call"
+                );
+            }
             BuiltinAction::BondLegacy { .. }
             | BuiltinAction::UnbondLegacy { .. }
             | BuiltinAction::ClaimLegacy { .. } => {
@@ -248,7 +308,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 balance_after_fee,
                 *amount,
             ),
-            action => StakingFinalize::new(store, height).and_then(|mut staking| {
+            BuiltinAction::ZTransfer { .. } => CreditsFinalize::new(store, height).and_then(|mut credits| {
+                let transfer = signed.z_transfer().context("Missing Z transfer")?;
+                Ok(credits.settle_z(&payer_key, transfer, balance_after_fee)?.then_some(credits.operations))
+            }),
+            action => CreditsFinalize::new(store, height).and_then(|mut staking| {
                 Ok(staking.apply(body.signer, action, balance_after_fee)?.then_some(staking.operations))
             }),
         };
@@ -358,8 +422,8 @@ struct NativeValidator {
     commission: u8,
 }
 
-/// Records ordered finalize operations inside a transparent staking action.
-struct StakingFinalize<'a, N: Network, F: FinalizeStorage<N>> {
+/// Records ordered finalize operations inside a native credits action.
+struct CreditsFinalize<'a, N: Network, F: FinalizeStorage<N>> {
     store: &'a FinalizeStore<N, F>,
     program: ProgramID<N>,
     height: u32,
@@ -376,9 +440,69 @@ macro_rules! stake_value {
     };
 }
 
-impl<'a, N: Network, F: FinalizeStorage<N>> StakingFinalize<'a, N, F> {
+impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
     fn new(store: &'a FinalizeStore<N, F>, height: u32) -> Result<Self> {
         Ok(Self { store, program: CREDITS_T_PROGRAM_ID.parse()?, height, operations: Vec::new() })
+    }
+
+    fn settle_z(&mut self, payer: &Plaintext<N>, z: &ZTransfer<N>, balance: u64) -> Result<bool> {
+        let field = |value| Plaintext::from(Literal::Field(value));
+        if z.deposit() == 0 {
+            let spent = field(z.nullifier());
+            if self.amount("z_roots", &field(z.root()))?.is_none()
+                || self.plaintext(self.program, "z_spent", &spent)?.is_some()
+            {
+                return Ok(false);
+            }
+            self.write("z_spent", &spent, Plaintext::from(Literal::Boolean(Boolean::new(true))))?;
+        }
+        if z.deposit() != 0 || z.withdrawal() != 0 {
+            let pool = self.amount("z_metadata", &count_key(1))?.unwrap_or(0);
+            let Some(new_pool) = pool.checked_add(z.deposit()).and_then(|p| p.checked_sub(z.withdrawal())) else {
+                return Ok(false);
+            };
+            let Some(new_balance) = balance.checked_sub(z.deposit()).and_then(|b| b.checked_add(z.withdrawal())) else {
+                return Ok(false);
+            };
+            self.write("account", payer, amount_value(new_balance))?;
+            self.write("z_metadata", &count_key(1), amount_value(new_pool))?;
+        }
+        if z.outputs().is_empty() {
+            return Ok(true);
+        }
+        let mut count = self.amount("z_metadata", &count_key(0))?.unwrap_or(0);
+        let mut root = Field::zero();
+        let empty = z_pool::empty()?;
+        for output in z.outputs() {
+            let key = field(output.commitment);
+            if count >= u64::from(u32::MAX) || self.amount("z_notes", &key)?.is_some() {
+                return Ok(false);
+            }
+            self.write("z_notes", &key, amount_value(count))?;
+            root = z_pool::leaf(output.commitment)?;
+            // Only the first completed left subtree becomes a new frontier entry.
+            let save_at = count.trailing_ones();
+            for level in 0..z_pool::DEPTH {
+                let slot = count_key(level);
+                if count >> level & 1 == 0 {
+                    if u32::from(level) == save_at {
+                        self.write("z_frontier", &slot, field(root))?;
+                    }
+                    root = z_pool::parent(root, empty)?;
+                } else {
+                    let Some(Plaintext::Literal(Literal::Field(left), _)) =
+                        self.plaintext(self.program, "z_frontier", &slot)?
+                    else {
+                        bail!("Missing Z frontier entry")
+                    };
+                    root = z_pool::parent(left, root)?;
+                }
+            }
+            count += 1;
+        }
+        self.write("z_metadata", &count_key(0), amount_value(count))?;
+        self.write("z_roots", &field(root), amount_value(count))?;
+        Ok(true)
     }
 
     fn apply(&mut self, signer: BuiltinAddress<N>, action: &BuiltinAction<N>, balance_after_fee: u64) -> Result<bool> {
@@ -847,7 +971,7 @@ mod tests {
     use snarkvm_ledger_store::{StorageMode, atomic_batch_scope, helpers::memory::ConsensusMemory};
 
     type TestVm = VM<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
-    type TestStake<'a> = StakingFinalize<
+    type TestStake<'a> = CreditsFinalize<
         'a,
         CurrentNetwork,
         <ConsensusMemory<CurrentNetwork> as ConsensusStorage<CurrentNetwork>>::FinalizeStorage,

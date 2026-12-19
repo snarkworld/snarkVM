@@ -156,6 +156,12 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["amount"] = json!(amount);
             }
             BuiltinAction::ClaimLegacy { staker } => fields["staker"] = json!(staker),
+            BuiltinAction::ZTransfer { digest, length } => {
+                fields["digest"] = json!(digest);
+                fields["length"] = json!(length);
+                fields["payload"] =
+                    json!(self.z_transfer().ok_or_else(|| anyhow!("Missing Z payload"))?.to_bytes_le()?);
+            }
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
     }
@@ -164,6 +170,12 @@ impl<N: Network> SignedBuiltin<N> {
         let mut fields: Value = DeserializeExt::take_from_value::<D>(&mut value, "body")?;
         let signer: String = DeserializeExt::take_from_value::<D>(&mut fields, "signer")?;
         let function: String = DeserializeExt::take_from_value::<D>(&mut fields, "function")?;
+        let z_transfer = if function == "z_transfer" {
+            let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut fields, "payload")?;
+            Some(Box::new(ZTransfer::from_bytes_le(&bytes).map_err(de::Error::custom)?))
+        } else {
+            None
+        };
         let action = BuiltinAction::from_json::<D>(&function, &mut fields)?;
         if !matches!(action, BuiltinAction::Transfer { .. }) {
             check_fields::<D::Error>(&value, |field| matches!(field, "body" | "authorization"))?;
@@ -187,7 +199,7 @@ impl<N: Network> SignedBuiltin<N> {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
         let authorization = BuiltinAuthorization::read_le(body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
-        Ok(Self { body, authorization })
+        Ok(Self { body, authorization, z_transfer })
     }
 }
 
@@ -222,6 +234,13 @@ impl<N: Network> BuiltinAction<N> {
                     amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
                 });
             }
+            "z_transfer" => (
+                Self::ZTransfer {
+                    digest: DeserializeExt::take_from_value::<D>(fields, "digest")?,
+                    length: DeserializeExt::take_from_value::<D>(fields, "length")?,
+                },
+                &["digest", "length", "payload"],
+            ),
             "bond_validator" => (
                 Self::BondValidator {
                     withdrawal: t_address::<D>(fields, "withdrawal")?,
