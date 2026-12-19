@@ -175,8 +175,14 @@ impl ZSigningKey<'_> {
     /// Derives a private destination from independent spend and view keys.
     pub fn address(&self, view: &ZViewKey) -> Result<ZAddress> {
         match self {
-            Self::P521(key) => ZAddress::from_p521_public_key(&p521_builtin_public_key(key), &view.public_key()),
-            Self::MlDsa65(key) => ZAddress::from_ml_dsa_65_public_key(&key.public_key(), &view.public_key()),
+            Self::P521(key) => ZAddress::from_p521_public_key(
+                &p521_builtin_public_key(key),
+                &view.public_key(),
+                view.serial_commitment()?,
+            ),
+            Self::MlDsa65(key) => {
+                ZAddress::from_ml_dsa_65_public_key(&key.public_key(), &view.public_key(), view.serial_commitment()?)
+            }
         }
     }
 }
@@ -262,9 +268,12 @@ pub struct ZOpening<N: Network> {
     pub owner: Field<N>,
     pub amount: u64,
     pub blind: Field<N>,
+    pub ek_hash: [u8; 32],
+    serial_key: Option<Field<N>>,
 }
 
 impl<N: Network> ZOpening<N> {
+    pub const KEY_DOMAIN: &'static str = "aleo/z/serial-commitment/v1";
     pub const MASK_DOMAIN: &'static str = "aleo/z/mask/v1";
     pub const NOTE_DOMAIN: &'static str = "aleo/z/note/v1";
     pub const SERIAL_DOMAIN: &'static str = "aleo/z/nullifier/v1";
@@ -278,8 +287,17 @@ impl<N: Network> ZOpening<N> {
         ])
     }
 
+    /// Private witness available only after the recipient opens a note.
+    pub fn serial_key(&self) -> Result<Field<N>> {
+        self.serial_key.ok_or_else(|| anyhow!("Missing serial-number secret"))
+    }
+
+    pub fn serial_commitment(&self) -> Result<Field<N>> {
+        N::hash_psd4(&[Field::new_domain_separator(Self::KEY_DOMAIN), self.serial_key()?])
+    }
+
     pub fn nullifier(&self) -> Result<Field<N>> {
-        N::hash_psd4(&[Field::new_domain_separator(Self::SERIAL_DOMAIN), self.commitment()?, self.blind])
+        N::hash_psd4(&[Field::new_domain_separator(Self::SERIAL_DOMAIN), self.commitment()?, self.serial_key()?])
     }
 
     fn pad(blind: Field<N>, context: Field<N>) -> Result<Field<N>> {
@@ -326,7 +344,7 @@ impl<N: Network> ZRecord<N> {
         ensure!(amount > 0, "Empty Z record");
         let (kem, mut secret) = address.encapsulation_key()?.encapsulate_with_rng(rng);
         let blind = Self::derive(genesis, address, &mut secret)?;
-        let opening = ZOpening { owner: address.owner()?, amount, blind };
+        let opening = ZOpening { owner: address.owner()?, amount, blind, ek_hash: address.ek_hash(), serial_key: None };
         let mut record =
             Self { kem: Box::new(kem.into()), commitment: opening.commitment()?, encrypted: Field::zero() };
         record.encrypted = Field::from_u64(amount) + ZOpening::pad(blind, record.context()?)?;
@@ -339,7 +357,14 @@ impl<N: Network> ZRecord<N> {
         let mut secret = view.0.decapsulate(&Ciphertext::try_from(self.kem.as_slice())?);
         let blind = Self::derive(genesis, address, &mut secret)?;
         let amount = *U64::from_field(&(self.encrypted - ZOpening::pad(blind, self.context()?)?))?;
-        let opening = ZOpening { owner: address.owner()?, amount, blind };
+        let opening = ZOpening {
+            owner: address.owner()?,
+            amount,
+            blind,
+            ek_hash: address.ek_hash(),
+            serial_key: Some(view.serial_key()?),
+        };
+        ensure!(opening.serial_commitment()?.to_bytes_le()? == address.serial_commitment(), "Incorrect serial key");
         ensure!(amount > 0 && opening.commitment()? == self.commitment, "Invalid Z opening");
         Ok(opening)
     }
@@ -358,6 +383,7 @@ mod tests {
         let owner = ZAddress::from_ml_dsa_65_public_key(
             &MlDsa65SigningKey::from_seed(&[7; 32]).public_key(),
             &view.public_key(),
+            view.serial_commitment()?,
         )?;
         let mut payment = ZPayment::<TestnetV0>::seal(Default::default(), &[(&owner, 5), (&owner, 6)], rng)?;
         for offset in [0, 1, 3, HEADER, HEADER + ENCAPSULATION, HEADER + ENCAPSULATION + NONCE, HEADER + OUTPUT - 1] {

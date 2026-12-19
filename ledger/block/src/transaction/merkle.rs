@@ -41,7 +41,7 @@ impl<N: Network> Transaction<N> {
                 // Note: This must match the header used by `deployment_tree_v1` and `deployment_tree_v2`.
                 let header = match deployment.version() {
                     Ok(DeploymentVersion::V1) => deployment.program().id().to_bits_le(),
-                    Ok(version @ (DeploymentVersion::V2 | DeploymentVersion::V3)) => {
+                    Ok(version @ (DeploymentVersion::V2 | DeploymentVersion::V3 | DeploymentVersion::V4)) => {
                         let deployment_hash = N::hash_sha3_256(&to_bits_le!(deployment.to_bytes_le()?))?;
                         to_bits_le![version as u8, deployment_hash]
                     }
@@ -164,7 +164,7 @@ impl<N: Network> Transaction<N> {
         // Note: After `ConsensusVersion::V9`, the program checksum and owner are used in the header of the hash instead of the program ID.
         match deployment.version() {
             Ok(DeploymentVersion::V1) => Self::deployment_tree_v1(deployment),
-            Ok(DeploymentVersion::V2) => Self::deployment_tree_v2(deployment),
+            Ok(DeploymentVersion::V2 | DeploymentVersion::V4) => Self::deployment_tree_v2(deployment),
             // Note: We use the same method for computing the deployment tree for V2 and V3.
             // This is safe because the tree root contains a hash of all bytes in the deployment and V3 is guaranteed to have no owner.
             Ok(DeploymentVersion::V3) => Self::deployment_tree_v2(deployment),

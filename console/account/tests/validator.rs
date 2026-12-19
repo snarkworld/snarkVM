@@ -104,7 +104,7 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
         return Ok(());
     }
 
-    for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 200), (ml_dsa, mismatched_ml_dsa, 1, 5262)] {
+    for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 233), (ml_dsa, mismatched_ml_dsa, 1, 5295)] {
         let identity = signer.identity()?;
         let author_sig = signer.sign(&author, rng)?;
         let endorsement_sig = signer.sign(&endorsement, rng)?;
@@ -182,7 +182,7 @@ fn transparent_validator_envelopes_reject_noncanonical_encodings() -> Result<()>
     let high_s = hex::decode(
         "016ed99f60c9ada88cf712d738a2f9a193c8ae290bdd460b919d5e9ec1a31e145488f8c3951c8b0f65488aa5d4662e8ce53feb7113a81c2a4afe9c0286d327d8de07",
     )?;
-    bytes[134..].copy_from_slice(&high_s);
+    bytes[167..].copy_from_slice(&high_s);
     assert!(ValidatorSignature::<N>::from_bytes_le(&bytes).unwrap_err().to_string().contains("low-s"));
 
     let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[75; 32]))).sign(&peer, rng)?;

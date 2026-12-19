@@ -17,19 +17,14 @@ use crate::{
     Address,
     ComputeKeyCache,
     Field,
+    IdentitySignature,
+    KemBinding,
     MlDsa65SigningKey,
     P521SigningKey,
     PrivateKey,
     Signature,
     TAddress,
-    p521_builtin_public_key,
-    t_address::{
-        parse_ml_dsa_65_signature,
-        parse_p521_public_key,
-        parse_p521_signature,
-        sign_ml_dsa_65_with_context,
-        sign_p521_with_domain,
-    },
+    ZSigningKey,
 };
 
 use snarkvm_console_network::prelude::*;
@@ -70,8 +65,7 @@ pub enum ValidatorSigningKey<N: Network> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorSignature<N: Network> {
     Legacy(Signature<N>),
-    P521 { public_key: [u8; 67], signature: [u8; 132] },
-    MlDsa65 { public_key: Box<[u8; 1952]>, signature: Box<[u8; 3309]> },
+    Transparent(IdentitySignature),
 }
 
 /// The chain and role of a consensus message, as determined by the verifier.
@@ -136,10 +130,10 @@ impl<N: Network> ValidatorSigningKey<N> {
         Ok(match self {
             Self::Legacy(key) => ValidatorIdentity::Legacy(Address::try_from(key)?),
             Self::P521(key) => {
-                ValidatorIdentity::Transparent(TAddress::from_p521_public_key(&p521_builtin_public_key(key))?)
+                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::P521(key), KemBinding::NONE))
             }
             Self::MlDsa65(key) => {
-                ValidatorIdentity::Transparent(TAddress::from_ml_dsa_65_public_key(&key.public_key())?)
+                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::MlDsa65(key), KemBinding::NONE))
             }
         })
     }
@@ -150,24 +144,35 @@ impl<N: Network> ValidatorSigningKey<N> {
         context: &ValidatorSigningContext<'_, N>,
         rng: &mut R,
     ) -> Result<ValidatorSignature<N>> {
+        self.sign_with_kem(context, KemBinding::NONE, rng)
+    }
+
+    /// Includes the validator's public encryption commitment in the signed transcript.
+    pub fn sign_with_kem<R: Rng + CryptoRng>(
+        &self,
+        context: &ValidatorSigningContext<'_, N>,
+        kem: KemBinding,
+        rng: &mut R,
+    ) -> Result<ValidatorSignature<N>> {
+        ensure!(!matches!(self, Self::Legacy(_)) || kem == KemBinding::NONE, "Legacy validator with KEM binding");
         Ok(match self {
             Self::Legacy(key) => ValidatorSignature::Legacy(match context {
                 ValidatorSigningContext::BatchAuthor { batch_id, .. }
                 | ValidatorSigningContext::BatchEndorsement { batch_id, .. } => key.sign(&[*batch_id], rng)?,
                 ValidatorSigningContext::PeerAuth { binding, .. } => key.sign_bytes(binding, rng)?,
             }),
-            Self::P521(key) => ValidatorSignature::P521 {
-                public_key: p521_builtin_public_key(key),
-                signature: sign_p521_with_domain(key, &context.transparent_message()?, context.domain())?,
-            },
-            Self::MlDsa65(key) => ValidatorSignature::MlDsa65 {
-                public_key: Box::new(key.public_key()),
-                signature: Box::new(sign_ml_dsa_65_with_context(
-                    key,
-                    &context.transparent_message()?,
-                    context.domain(),
-                )?),
-            },
+            Self::P521(key) => ValidatorSignature::Transparent(IdentitySignature::sign(
+                ZSigningKey::P521(key),
+                kem,
+                context.domain(),
+                &context.transparent_message()?,
+            )?),
+            Self::MlDsa65(key) => ValidatorSignature::Transparent(IdentitySignature::sign(
+                ZSigningKey::MlDsa65(key),
+                kem,
+                context.domain(),
+                &context.transparent_message()?,
+            )?),
         })
     }
 }
@@ -177,12 +182,7 @@ impl<N: Network> ValidatorSignature<N> {
     pub fn identity(&self) -> Result<ValidatorIdentity<N>> {
         Ok(match self {
             Self::Legacy(signature) => ValidatorIdentity::Legacy(signature.to_address()),
-            Self::P521 { public_key, .. } => {
-                ValidatorIdentity::Transparent(TAddress::from_p521_public_key(public_key)?)
-            }
-            Self::MlDsa65 { public_key, .. } => {
-                ValidatorIdentity::Transparent(TAddress::from_ml_dsa_65_public_key(public_key.as_slice())?)
-            }
+            Self::Transparent(sig) => ValidatorIdentity::Transparent(sig.identity()),
         })
     }
 
@@ -203,21 +203,9 @@ impl<N: Network> ValidatorSignature<N> {
                 };
                 Ok(ValidatorIdentity::Legacy(address))
             }
-            Self::P521 { public_key, signature } => {
-                let message = context.transparent_message()?;
-                let address = TAddress::verify_p521_signer(public_key, &message, context.domain(), signature)?;
-                Ok(ValidatorIdentity::Transparent(address))
-            }
-            Self::MlDsa65 { public_key, signature } => {
-                let message = context.transparent_message()?;
-                let address = TAddress::from_ml_dsa_65_public_key(public_key.as_slice())?;
-                address.verify_ml_dsa_65_with_context(
-                    public_key.as_slice(),
-                    &message,
-                    context.domain(),
-                    signature.as_slice(),
-                )?;
-                Ok(ValidatorIdentity::Transparent(address))
+            Self::Transparent(sig) => {
+                sig.verify(context.domain(), &context.transparent_message()?)?;
+                Ok(ValidatorIdentity::Transparent(sig.identity()))
             }
         }
     }
@@ -251,40 +239,9 @@ impl<N: Network> ValidatorSignature<N> {
                         "Transparent validator signatures require dev-network",
                     ));
                 }
-                let signature = if tag == ML_DSA_65 {
-                    let mut public_key = Box::new([0; 1952]);
-                    let mut signature = Box::new([0; 3309]);
-                    reader.read_exact(public_key.as_mut_slice())?;
-                    reader.read_exact(signature.as_mut_slice())?;
-                    Self::MlDsa65 { public_key, signature }
-                } else {
-                    let mut public_key = [0; 67];
-                    let mut signature = [0; 132];
-                    reader.read_exact(&mut public_key)?;
-                    reader.read_exact(&mut signature)?;
-                    Self::P521 { public_key, signature }
-                };
-                signature.check_encoding().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                Ok(signature)
+                Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?))
             }
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown validator signature scheme")),
-        }
-    }
-
-    fn check_encoding(&self) -> Result<()> {
-        match self {
-            Self::Legacy(_) => Ok(()),
-            Self::P521 { public_key, signature } => {
-                ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent validator signatures require dev-network");
-                parse_p521_public_key(public_key)?;
-                parse_p521_signature(signature)?;
-                Ok(())
-            }
-            Self::MlDsa65 { signature, .. } => {
-                ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent validator signatures require dev-network");
-                parse_ml_dsa_65_signature(signature.as_slice())?;
-                Ok(())
-            }
         }
     }
 }
@@ -307,21 +264,19 @@ impl<N: Network> FromBytes for ValidatorSignature<N> {
 
 impl<N: Network> ToBytes for ValidatorSignature<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        self.check_encoding().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         match self {
             Self::Legacy(signature) => {
                 LEGACY.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
-            Self::P521 { public_key, signature } => {
-                P521.write_le(&mut writer)?;
-                writer.write_all(public_key)?;
-                writer.write_all(signature)
-            }
-            Self::MlDsa65 { public_key, signature } => {
-                ML_DSA_65.write_le(&mut writer)?;
-                writer.write_all(public_key.as_slice())?;
-                writer.write_all(signature.as_slice())
+            Self::Transparent(sig) => {
+                if N::CREDITS_T_STAKING_HEIGHT.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Transparent validator signatures require dev-network",
+                    ));
+                }
+                sig.write_le(writer)
             }
         }
     }

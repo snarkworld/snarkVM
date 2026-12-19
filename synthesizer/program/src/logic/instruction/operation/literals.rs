@@ -97,7 +97,14 @@ impl<N: Network, O: Operation<N, Literal<N>, LiteralType, NUM_OPERANDS>, const N
             inputs.try_into().map_err(|_| anyhow!("Failed to prepare operands in evaluate"))?;
 
         // Evaluate the operation.
-        let output = O::evaluate(&inputs)?;
+        let output = match (O::OPCODE, inputs.as_slice()) {
+            (Opcode::Literal("ternary"), [Literal::Boolean(condition), a, b])
+                if a.to_type() == b.to_type() && (a.is_identity_literal() || b.is_identity_literal()) =>
+            {
+                if **condition { a.clone() } else { b.clone() }
+            }
+            _ => O::evaluate(&inputs)?,
+        };
 
         // Compute the output type.
         let output_type = RegisterType::Plaintext(PlaintextType::from(output.to_type()));
@@ -155,6 +162,31 @@ impl<N: Network, O: Operation<N, Literal<N>, LiteralType, NUM_OPERANDS>, const N
         _store: Option<&dyn FinalizeStoreTrait<N>>,
         registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<()> {
+        if let Opcode::Literal(op @ ("lt" | "lte" | "gt" | "gte")) = O::OPCODE
+            && let [left, right] = self.operands.as_slice()
+            && N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+        {
+            let a = registers.load_literal(stack, left)?;
+            if a.to_type() == LiteralType::Address {
+                ensure!(
+                    N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| registers.state().block_height() >= h),
+                    "Address ordering is inactive"
+                );
+                let order = a.compare_address(&registers.load_literal(stack, right)?)?;
+                let result = match op {
+                    "lt" => order.is_lt(),
+                    "lte" => order.is_le(),
+                    "gt" => order.is_gt(),
+                    "gte" => order.is_ge(),
+                    _ => unreachable!(),
+                };
+                return registers.store_literal(
+                    stack,
+                    &self.destination,
+                    Literal::Boolean(console::types::Boolean::new(result)),
+                );
+            }
+        }
         self.evaluate(stack, registers)
     }
 

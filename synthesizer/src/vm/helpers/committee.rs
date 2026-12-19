@@ -18,7 +18,7 @@
 use console::{
     account::{Address, TAddress},
     network::Network,
-    prelude::{FromBytes, SizeInBytes, ToBytes, cfg_into_iter, cfg_iter, cfg_reduce},
+    prelude::{cfg_into_iter, cfg_iter, cfg_reduce},
     program::{Identifier, Literal, Plaintext, ProgramID, Value},
     types::{Boolean, U8, U64},
 };
@@ -345,62 +345,29 @@ pub(crate) struct TransparentStakes<N: Network> {
 }
 
 pub(crate) fn transparent_staker_key<N: Network>(address: TAddress) -> Plaintext<N> {
-    staking_address_key(address.as_bytes())
+    Plaintext::from(Literal::Transparent(address))
 }
 
-/// Encodes a native staking identity as a tagged 65-byte mapping key.
-/// Legacy addresses use tag zero and trailing zero padding.
 pub(crate) fn mixed_staker_key<N: Network>(address: BuiltinAddress<N>) -> Result<Plaintext<N>> {
-    match address {
-        BuiltinAddress::Transparent(address) => Ok(transparent_staker_key(address)),
-        BuiltinAddress::Legacy(address) => {
-            let mut bytes = [0; TAddress::SIZE_IN_BYTES];
-            let mut payload = &mut bytes[1..1 + Address::<N>::size_in_bytes()];
-            address.write_le(&mut payload)?;
-            ensure!(payload.is_empty(), "Invalid legacy staking address length");
-            Ok(staking_address_key(&bytes))
-        }
-    }
+    Ok(match address {
+        BuiltinAddress::Transparent(address) => transparent_staker_key(address),
+        BuiltinAddress::Legacy(address) => Plaintext::from(Literal::Address(address)),
+    })
 }
 
-fn staking_address_key<N: Network>(bytes: &[u8; TAddress::SIZE_IN_BYTES]) -> Plaintext<N> {
-    let bytes = bytes.iter().map(|&byte| Plaintext::from(Literal::U8(U8::new(byte)))).collect();
-    Plaintext::Array(bytes, Default::default())
-}
-
-/// Decodes a canonical native staking identity.
 pub(crate) fn mixed_staker_address<N: Network>(key: &Plaintext<N>) -> Result<BuiltinAddress<N>> {
-    let bytes = staking_address_bytes(key)?;
-    if bytes[0] != 0 {
-        return Ok(BuiltinAddress::Transparent(TAddress::try_from(bytes)?));
+    match key {
+        Plaintext::Literal(Literal::Address(address), _) => Ok(BuiltinAddress::Legacy(*address)),
+        Plaintext::Literal(Literal::Transparent(address), _) => Ok(BuiltinAddress::Transparent(*address)),
+        _ => bail!("Native staking key must be an address"),
     }
-
-    let (payload, padding) = bytes[1..].split_at(Address::<N>::size_in_bytes());
-    let address = Address::<N>::read_le(payload)?;
-    ensure!(
-        address.to_bytes_le()?.as_slice() == payload && padding.iter().all(|&byte| byte == 0),
-        "Noncanonical legacy staking address"
-    );
-    Ok(BuiltinAddress::Legacy(address))
-}
-
-fn staking_address_bytes<N: Network>(key: &Plaintext<N>) -> Result<[u8; TAddress::SIZE_IN_BYTES]> {
-    let Plaintext::Array(elements, _) = key else {
-        bail!("Native staking address must be a byte array");
-    };
-    let elements = <&[Plaintext<N>; TAddress::SIZE_IN_BYTES]>::try_from(elements.as_slice())?;
-    let mut bytes = [0; TAddress::SIZE_IN_BYTES];
-    for (byte, element) in bytes.iter_mut().zip(elements) {
-        let Plaintext::Literal(Literal::U8(value), _) = element else {
-            bail!("Native staking address contains a non-byte value");
-        };
-        *byte = **value;
-    }
-    Ok(bytes)
 }
 
 fn transparent_staker_address<N: Network>(key: &Plaintext<N>) -> Result<TAddress> {
-    TAddress::try_from(staking_address_bytes(key)?)
+    let Plaintext::Literal(Literal::Transparent(address), _) = key else {
+        bail!("Expected a transparent validator identity")
+    };
+    Ok(*address)
 }
 
 impl<N: Network> TransparentStakes<N> {
@@ -841,7 +808,7 @@ mod tests {
         let legacy_b = Address::<N>::new(rng.random());
         let transparent = |byte| {
             let mut bytes = [byte; TAddress::SIZE_IN_BYTES];
-            bytes[0] = 1;
+            bytes[0] = 0;
             TAddress::try_from(bytes)
         };
         let t_validator = transparent(1)?;
@@ -933,8 +900,8 @@ mod tests {
         type N = console::network::MainnetV0;
         let rng = &mut TestRng::fixed(1200);
         let legacy_staker = Address::<N>::new(rng.random());
-        let t_validator = TAddress::try_from([1; TAddress::SIZE_IN_BYTES])?;
-        let t_staker = TAddress::try_from([2; TAddress::SIZE_IN_BYTES])?;
+        let t_validator = TAddress::from_spend(&[1; 64], console::account::KemBinding::NONE);
+        let t_staker = TAddress::from_spend(&[2; 64], console::account::KemBinding::NONE);
         let validator = Committee::<N>::t_member_alias(&t_validator)?;
         let staker = Committee::<N>::t_member_alias(&t_staker)?;
         let self_stake = MIN_VALIDATOR_STAKE / 2;
@@ -1031,35 +998,13 @@ mod tests {
         let address = Address::<N>::new(TestRng::fixed(33).random());
         let legacy = BuiltinAddress::Legacy(address);
         let key = mixed_staker_key(legacy)?;
-        let mut bytes = [0; TAddress::SIZE_IN_BYTES];
-        let payload_end = 1 + Address::<N>::size_in_bytes();
-        bytes[1..payload_end].copy_from_slice(&address.to_bytes_le()?);
-        assert_eq!(staking_address_bytes(&key)?, bytes);
+        assert_eq!(key, Plaintext::from(Literal::Address(address)));
         assert_eq!(mixed_staker_address(&key)?, legacy);
-
-        for tag in [1, 2] {
-            let transparent = TAddress::try_from([tag; TAddress::SIZE_IN_BYTES])?;
-            assert_eq!(
-                mixed_staker_key::<N>(BuiltinAddress::Transparent(transparent))?,
-                transparent_staker_key(transparent)
-            );
-            assert_eq!(
-                mixed_staker_address(&transparent_staker_key::<N>(transparent))?,
-                BuiltinAddress::Transparent(transparent)
-            );
-        }
-        assert!(mixed_staker_address(&staking_address_key::<N>(&[u8::MAX; TAddress::SIZE_IN_BYTES])).is_err());
-        assert!(mixed_staker_address(&Plaintext::<N>::from(Literal::Address(address))).is_err());
-        bytes[payload_end] = 1;
-        assert!(mixed_staker_address(&staking_address_key::<N>(&bytes)).is_err());
-        bytes[payload_end] = 0;
-        bytes[1..payload_end].fill(u8::MAX);
-        assert!(mixed_staker_address(&staking_address_key::<N>(&bytes)).is_err());
-        let Plaintext::Array(mut elements, cache) = key else { bail!("Expected array key") };
-        elements[7] = Plaintext::from(Literal::U64(U64::new(0)));
-        assert!(mixed_staker_address(&Plaintext::Array(elements.clone(), cache.clone())).is_err());
-        elements.truncate(TAddress::SIZE_IN_BYTES - 1);
-        assert!(mixed_staker_address(&Plaintext::Array(elements, cache)).is_err());
+        let id = TAddress::from_spend(&[1; 64], console::account::KemBinding::NONE);
+        let transparent = transparent_staker_key::<N>(id);
+        assert_ne!(transparent, key);
+        assert_eq!(mixed_staker_address(&transparent)?, BuiltinAddress::Transparent(id));
+        assert!(mixed_staker_address(&Plaintext::<N>::from(Literal::U64(U64::new(0)))).is_err());
         Ok(())
     }
 

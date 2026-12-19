@@ -69,7 +69,14 @@ impl<N: Network> FinalizeRegisters<N> {
         // Retrieve the register.
         let register = match operand {
             // If the operand is a literal, return the literal.
-            Operand::Literal(literal) => return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(literal)))),
+            Operand::Literal(literal) => {
+                ensure!(
+                    !literal.is_identity_literal()
+                        || N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| self.state.block_height() >= h),
+                    "Identity literals are inactive"
+                );
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(literal))));
+            }
             // If the operand is a register, load the value from the register.
             Operand::Register(register) => register,
             // If the operand is the program ID, load the program address.
@@ -141,15 +148,15 @@ impl<N: Network> FinalizeRegisters<N> {
             Operand::ProgramOwner(program_id) => {
                 // Get the program owner from the stack.
                 let program_owner = match program_id {
-                    Some(program_id) => *stack.get_external_stack(program_id)?.program_owner(),
-                    None => *stack.program_owner(),
+                    Some(program_id) => stack.get_external_stack(program_id)?.program_owner().clone(),
+                    None => stack.program_owner().clone(),
                 };
                 // Get the address, if it exists.
                 let address = match program_owner {
                     Some(address) => address,
                     None => bail!("The program owner does not exist for the program '{}'.", stack.program_id()),
                 };
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(address)))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(address))));
             }
             // If the operand is a component checksum, load the checksum of the named component.
             Operand::ComponentChecksum(program_id, name) => {
@@ -256,6 +263,11 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
     /// This method will halt if the given register is an input register.
     /// This method will halt if the register is already used.
     fn store(&mut self, stack: &impl StackTrait<N>, register: &Register<N>, stack_value: Value<N>) -> Result<()> {
+        ensure!(
+            N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| self.state.block_height() >= h)
+                || !stack_value.contains_identity(),
+            "Identity literals are inactive"
+        );
         // Store the value to the register.
         match (register, stack_value) {
             (Register::Locator(locator), stack_value) => {

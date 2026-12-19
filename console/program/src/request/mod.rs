@@ -22,10 +22,64 @@ mod sign;
 mod string;
 mod verify;
 
-use crate::{DynamicRecord, Identifier, Plaintext, ProgramID, Record, Value, ValueType, compute_function_id};
-use snarkvm_console_account::{Address, ComputeKey, GraphKey, PrivateKey, Signature, ViewKey};
+use crate::{DynamicRecord, Identifier, Literal, Plaintext, ProgramID, Record, Value, ValueType, compute_function_id};
+use snarkvm_console_account::{
+    Address,
+    ComputeKey,
+    DeliveryKeys,
+    GraphKey,
+    PrivateKey,
+    Signature,
+    TAddress,
+    ViewKey,
+    ZAddress,
+};
 use snarkvm_console_network::Network;
 use snarkvm_console_types::prelude::*;
+
+/// Unsigned wallet context shared by the root call and its callees. Only short values
+/// cross the transaction boundary. Legacy Varuna requests retain their original encoding.
+pub struct DeliveryRequest<N: Network> {
+    signer: TAddress,
+    keys: DeliveryKeys,
+    network: std::marker::PhantomData<N>,
+}
+
+impl<N: Network> DeliveryRequest<N> {
+    /// Registers the signer's receiving keys for self-payments and change.
+    pub fn new(signer: &ZAddress) -> Result<Self> {
+        ensure!(N::CREDITS_Z_ACTIVATION_HEIGHT.is_some(), "Private delivery is disabled");
+        let mut keys = DeliveryKeys::default();
+        Ok(Self { signer: keys.insert(signer.clone())?, keys, network: std::marker::PhantomData })
+    }
+
+    /// Adds a stored, literal or relayed recipient without modifying signed inputs.
+    pub fn add_destination(&mut self, address: ZAddress) -> Result<TAddress> {
+        self.keys.insert(address)
+    }
+
+    /// Projects a long wallet input into a short address. A short input can be resolved later.
+    pub fn address_input(&mut self, text: &str) -> Result<Value<N>> {
+        let id = if text.len() == ZAddress::TEXT_LENGTH { self.add_destination(text.parse()?)? } else { text.parse()? };
+        Ok(Value::from(Literal::Transparent(id)))
+    }
+
+    pub const fn signer(&self) -> TAddress {
+        self.signer
+    }
+
+    pub const fn keys(&self) -> &DeliveryKeys {
+        &self.keys
+    }
+
+    /// A record output may reference any typed address, including a member loaded from state.
+    pub fn resolve(&self, owner: &Value<N>) -> Result<&ZAddress> {
+        match owner {
+            Value::Plaintext(Plaintext::Literal(Literal::Transparent(id), _)) => self.keys.resolve(*id),
+            _ => bail!("A private delivery requires a receiving identity"),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request<N: Network> {

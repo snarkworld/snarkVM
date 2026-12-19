@@ -31,7 +31,7 @@ const CREDITS_T_SCHEMA: &str = r"
 program credits_t.aleo;
 
 struct bond_state:
-    validator as [u8; 65u32];
+    validator as address;
     microcredits as u64;
 
 struct unbond_state:
@@ -42,29 +42,25 @@ struct committee_state:
     is_open as boolean;
     commission as u8;
 
-mapping account:
-    key as [u8; 65u32].public;
-    value as u64.public;
-
 mapping bonded:
-    key as [u8; 65u32].public;
+    key as address.public;
     value as bond_state.public;
 
 mapping unbonding:
-    key as [u8; 65u32].public;
+    key as address.public;
     value as unbond_state.public;
 
 mapping committee:
-    key as [u8; 65u32].public;
+    key as address.public;
     value as committee_state.public;
 
 mapping delegated:
-    key as [u8; 65u32].public;
+    key as address.public;
     value as u64.public;
 
 mapping withdraw:
-    key as [u8; 65u32].public;
-    value as [u8; 65u32].public;
+    key as address.public;
+    value as address.public;
 
 // The committee count is stored at 0u8 and the delegator count at 1u8.
 mapping metadata:
@@ -119,11 +115,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Reserves the native namespace from genesis on development chains with the M1 schedule.
-    pub(super) fn ensure_credits_t_namespace(transaction: &Transaction<N>) -> Result<()> {
+    pub(super) fn check_identity_deployment(&self, transaction: &Transaction<N>, height: u32) -> Result<()> {
         if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
             return Ok(());
         }
-        if let Transaction::Deploy(_, _, _, deployment, _) = transaction {
+        if let Transaction::Deploy(_, _, owner, deployment, _) = transaction {
+            self.check_upgrade_owner(deployment, owner, height)?;
+            if N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height < activation) {
+                ensure!(
+                    !Stack::new(&self.process, deployment.program())?.uses_identities(),
+                    "Identity literals and address ordering are inactive"
+                );
+            }
             let native_id = ProgramID::from_str(CREDITS_T_PROGRAM_ID)?;
             ensure!(deployment.program_id() != &native_id, "Cannot deploy '{CREDITS_T_PROGRAM_ID}'");
             ensure!(
@@ -163,7 +166,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
         cfg_iter!(transactions).try_for_each(|transaction| {
             let transaction = transaction.transaction();
-            Self::ensure_credits_t_namespace(transaction)?;
+            self.check_identity_deployment(transaction, height)?;
             if let Transaction::Builtin(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,
@@ -218,7 +221,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the checked native fee for a signed intent.
     pub(super) fn builtin_fee(signed: &SignedBuiltin<N>) -> Result<u64> {
         let body = &signed.body;
-        ensure!(body.base_fee >= body.minimum_base_fee()?, "Insufficient base fee for built-in transaction");
+        ensure!(
+            body.base_fee >= body.minimum_base_fee_for(signed.scheme())?,
+            "Insufficient base fee for built-in transaction"
+        );
         body.total_fee()
     }
 
@@ -369,7 +375,7 @@ fn legacy_delegation_active<N: Network>(height: u32) -> bool {
 fn builtin_account<N: Network>(address: &BuiltinAddress<N>) -> Result<(ProgramID<N>, Plaintext<N>)> {
     match address {
         BuiltinAddress::Legacy(address) => Ok((ProgramID::credits(), Plaintext::from(Literal::Address(*address)))),
-        BuiltinAddress::Transparent(address) => Ok((ProgramID::from_str(CREDITS_T_PROGRAM_ID)?, t_key(address))),
+        BuiltinAddress::Transparent(address) => Ok((ProgramID::credits(), t_key(address))),
     }
 }
 
@@ -386,18 +392,8 @@ fn count_key<N: Network>(index: u8) -> Plaintext<N> {
 }
 
 fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
-    let Plaintext::Array(bytes, _) = value else {
-        bail!("Invalid transparent address mapping value");
-    };
-    ensure!(bytes.len() == TAddress::SIZE_IN_BYTES, "Invalid transparent address mapping value length");
-    let mut address = [0; TAddress::SIZE_IN_BYTES];
-    for (target, byte) in address.iter_mut().zip_eq(bytes) {
-        let Plaintext::Literal(Literal::U8(value), _) = byte else {
-            bail!("Invalid transparent address mapping key byte");
-        };
-        *target = *value;
-    }
-    TAddress::try_from(address)
+    let Plaintext::Literal(Literal::Transparent(address), _) = value else { bail!("Expected a transparent identity") };
+    Ok(address)
 }
 
 const MIN_BOND_CALL: u64 = 1_000_000;
@@ -464,7 +460,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
             let Some(new_balance) = balance.checked_sub(z.deposit()).and_then(|b| b.checked_add(z.withdrawal())) else {
                 return Ok(false);
             };
-            self.write("account", payer, amount_value(new_balance))?;
+            self.write_at(ProgramID::credits(), "account", payer, amount_value(new_balance))?;
             self.write("z_metadata", &count_key(1), amount_value(new_pool))?;
         }
         if z.outputs().is_empty() {
@@ -538,11 +534,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         commission: u8,
         balance_after_fee: u64,
     ) -> Result<bool> {
-        if !(validator.is_ml_dsa_65() || validator.is_p521())
-            || validator == withdrawal
-            || amount < MIN_BOND_CALL
-            || commission > 100
-        {
+        if validator == withdrawal || amount < MIN_BOND_CALL || commission > 100 {
             return Ok(false);
         }
         let key = t_key(&validator);
@@ -585,7 +577,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         self.write_validator(&key, state)?;
         self.write("delegated", &key, amount_value(delegated))?;
         self.write_bond(&key, NativeBond { validator, amount: bonded })?;
-        self.write("account", &key, amount_value(balance))?;
+        self.write_at(ProgramID::credits(), "account", &key, amount_value(balance))?;
         Ok(true)
     }
 
@@ -597,7 +589,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         amount: u64,
         balance_after_fee: u64,
     ) -> Result<bool> {
-        if staker == validator || amount < MIN_BOND_CALL || !(validator.is_ml_dsa_65() || validator.is_p521()) {
+        if staker == validator || amount < MIN_BOND_CALL {
             return Ok(false);
         }
         let staker_key = t_key(&staker);
@@ -632,7 +624,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
             return Ok(false);
         }
         self.write_bond(&staker_key, NativeBond { validator, amount: bonded })?;
-        self.write("account", &staker_key, amount_value(balance))?;
+        self.write_at(ProgramID::credits(), "account", &staker_key, amount_value(balance))?;
         self.write("delegated", &validator_key, amount_value(delegated))?;
         Ok(true)
     }
@@ -1041,11 +1033,138 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_identity_instructions() -> Result<()> {
+        use crate::vm::test_helpers::{CurrentAleo, sample_finalize_state};
+        use console::{
+            account::{IdentitySignature, KemBinding, ZSigningKey},
+            program::LiteralType,
+        };
+        use snarkvm_synthesizer_program::StackTrait;
+
+        let Some(height) = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let (vm, _) = staking_vm()?;
+        let program = Program::from_str(
+            r"
+            program recipients.aleo;
+
+            mapping balances:
+                key as address.public;
+                value as u64.public;
+
+            function echo:
+                input r0 as address.public;
+                output r0 as address.public;
+
+            view inspect:
+                input r0 as address.public;
+                input r1 as address.public;
+                input r2 as signature.public;
+                input r3 as u64.public;
+                lt r0 r1 into r4;
+                lte r0 r1 into r5;
+                gt r0 r1 into r6;
+                gte r0 r1 into r7;
+                sign.verify r2 r1 r3 into r8;
+                ternary r4 r1 r0 into r9;
+                get.or_use balances[r9] 0u64 into r10;
+                output r4 as boolean.public;
+                output r5 as boolean.public;
+                output r6 as boolean.public;
+                output r7 as boolean.public;
+                output r8 as boolean.public;
+                output r10 as u64.public;
+
+            constructor:
+                assert.eq edition 0u16;
+        ",
+        )?;
+        vm.process().lock().add_program(&program)?;
+        let stack = vm.process().get_stack(program.id())?;
+        vm.finalize_store().initialize_mapping(*program.id(), "balances".parse()?)?;
+        let old = TestSigner::legacy(42)?.legacy_address()?;
+        let legacy = Literal::<CurrentNetwork>::Address(old);
+        assert_eq!(legacy.to_bytes_le()?, [vec![0, 0], old.to_bytes_le()?].concat());
+        let mut rng = TestRng::fixed(109);
+        let caller = PrivateKey::new(&mut rng)?;
+        let message = Value::from(amount_value(37));
+        for signer in [TestSigner::p521(4)?, TestSigner::ml_dsa(108)] {
+            let key = match &signer {
+                TestSigner::P521(key) => ZSigningKey::P521(key),
+                TestSigner::MlDsa(key) => ZSigningKey::MlDsa65(key),
+                _ => unreachable!(),
+            };
+            let kem = KemBinding::ml_kem_768([3; 32]);
+            let short = TAddress::from_signer(key, kem);
+            let identity = Literal::Transparent(short);
+            let signature =
+                Literal::IdentitySignature(IdentitySignature::sign_program(key, kem, &message.to_bytes_le()?)?);
+            assert_eq!(identity.to_type(), LiteralType::Address);
+            assert!(identity.cast(LiteralType::Field).is_err());
+            assert!(identity.cast_lossy(LiteralType::Group).is_err());
+            for literal in [&identity, &signature] {
+                assert_eq!(&Literal::from_str(&literal.to_string())?, literal);
+                assert_eq!(&Literal::from_bytes_le(&literal.to_bytes_le()?)?, literal);
+                assert_eq!(&Literal::from_bits_le(literal.variant(), &literal.to_bits_le())?, literal);
+                assert_eq!(&Literal::from_bits_be(literal.variant(), &literal.to_bits_be())?, literal);
+            }
+            let user = Value::from(&identity);
+            assert!(
+                vm.process()
+                    .authorize::<CurrentAleo, _>(&caller, program.id(), "echo", [user.clone()].into_iter(), &mut rng)
+                    .is_err()
+            );
+            vm.finalize_store().update_key_value(
+                *program.id(),
+                "balances".parse()?,
+                Plaintext::from(&identity),
+                message.clone(),
+            )?;
+            let check = |at, a, b, msg| {
+                stack.evaluate_view(sample_finalize_state(at), vm.finalize_store(), &"inspect".parse()?, vec![
+                    a,
+                    b,
+                    Value::from(&signature),
+                    msg,
+                ])
+            };
+            let old = Value::from(&legacy);
+            let yes = Value::from(Literal::Boolean(Boolean::new(true)));
+            let no = Value::from(Literal::Boolean(Boolean::new(false)));
+            assert!(check(height - 1, old.clone(), user.clone(), message.clone()).is_err());
+            assert_eq!(check(height, old.clone(), user.clone(), message.clone())?, vec![
+                yes.clone(),
+                yes.clone(),
+                no.clone(),
+                no.clone(),
+                yes.clone(),
+                message.clone()
+            ]);
+            assert_eq!(check(height, user.clone(), old, message.clone())?, vec![
+                no.clone(),
+                no.clone(),
+                yes.clone(),
+                yes.clone(),
+                no.clone(),
+                message.clone()
+            ]);
+            assert_eq!(check(height, user.clone(), user, Value::from(amount_value(38)))?, vec![
+                no.clone(),
+                yes.clone(),
+                no.clone(),
+                yes,
+                no,
+                message.clone()
+            ]);
+        }
+        Ok(())
+    }
+
     fn staking_vm() -> Result<(TestVm, u32)> {
         let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
         let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing development transfer height")?;
         let staking = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing development staking height")?;
-        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 8);
+        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 7);
         Ok((vm, staking))
     }
 
@@ -1157,7 +1276,7 @@ mod tests {
         let (fee, outcome) = execute(&vm, height, &staker, deposit)?;
         assert!(matches!(outcome, BuiltinOutcome::Accepted(operations) if operations.len() == 6));
         assert_eq!(balance(&vm, owner)?, opening_balance - fee - MIN_DELEGATOR_STAKE);
-        assert!(state.amount("account", &staker_key)?.is_none());
+        assert!(!vm.finalize_store().contains_mapping_confirmed(&state.program, &"account".parse()?)?);
         assert_eq!(state.bond(&staker_key)?.context("Missing legacy bond")?.validator, validator_address);
         assert_eq!(state.bond(&staker_key)?.context("Missing legacy bond")?.amount, MIN_DELEGATOR_STAKE);
         assert_eq!(state.amount("delegated", &validator_key)?, Some(MIN_VALIDATOR_STAKE + MIN_DELEGATOR_STAKE));
@@ -1427,7 +1546,6 @@ mod tests {
         let program = TestVm::credits_t_program_at(height)?.context("Missing native schema")?;
         assert_eq!(program.id().to_string(), CREDITS_T_PROGRAM_ID);
         assert_eq!(program.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), [
-            "account",
             "bonded",
             "unbonding",
             "committee",
@@ -1436,9 +1554,8 @@ mod tests {
             "metadata",
             "pool"
         ]);
-        let address_type: console::program::PlaintextType<CurrentNetwork> =
-            format!("[u8; {}u32]", TAddress::SIZE_IN_BYTES).parse()?;
-        for name in ["account", "bonded", "unbonding", "committee", "delegated", "withdraw"] {
+        let address_type: console::program::PlaintextType<CurrentNetwork> = "address".parse()?;
+        for name in ["bonded", "unbonding", "committee", "delegated", "withdraw"] {
             assert_eq!(program.get_mapping(&name.parse()?)?.key().plaintext_type(), &address_type);
         }
         assert_eq!(program.get_mapping(&"withdraw".parse()?)?.value().plaintext_type(), &address_type);
@@ -1473,9 +1590,9 @@ mod tests {
         };
         let transfer = BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(staker_address), amount: 0 };
         assert_eq!(accept(&vm, height - 1, &staker, transfer)?.len(), 1);
-        let staker_balance = state.amount("account", &staker_key)?;
+        let staker_balance = state.amount_at(ProgramID::credits(), "account", &staker_key)?;
         assert!(execute(&vm, height - 1, &staker, deposit).is_err());
-        assert_eq!(state.amount("account", &staker_key)?, staker_balance);
+        assert_eq!(state.amount_at(ProgramID::credits(), "account", &staker_key)?, staker_balance);
         decline(&vm, height, &staker, BuiltinAction::BondPublic {
             amount: MIN_BOND_CALL,
             validator: validator_address,
@@ -1546,7 +1663,7 @@ mod tests {
         decline(&vm, unstaked.maturity - 1, &newcomer, claim)?;
         accept(&vm, unstaked.maturity, &newcomer, claim)?;
         let withdrawal_key = t_key(&staker_withdrawal.address()?);
-        assert_eq!(state.amount("account", &withdrawal_key)?, Some(unstaked.amount));
+        assert_eq!(state.amount_at(ProgramID::credits(), "account", &withdrawal_key)?, Some(unstaked.amount));
         assert!(state.withdrawal(&staker_key)?.is_none());
         assert!(state.unbond(&staker_key)?.is_none());
         Ok(())
@@ -1582,7 +1699,10 @@ mod tests {
         let register =
             BuiltinAction::BondValidator { withdrawal: third_party.address()?, amount: initial_bond, commission: 4 };
         assert!(execute(&vm, height - 1, &validator, register).is_err());
-        assert_eq!(state.amount("account", &t_key(&validator_address))?, Some(2 * MIN_VALIDATOR_STAKE));
+        assert_eq!(
+            state.amount_at(ProgramID::credits(), "account", &t_key(&validator_address))?,
+            Some(2 * MIN_VALIDATOR_STAKE)
+        );
         decline(&vm, height, &validator, register)?;
         store.remove_key_value(legacy, "committee".parse()?, &legacy_keys[0])?;
         let alias = Plaintext::from(Literal::Address(Committee::<CurrentNetwork>::t_member_alias(&validator_address)?));
@@ -1618,9 +1738,13 @@ mod tests {
         assert_eq!(state.bond(&staker_key)?.context("Missing residual delegation")?.amount, MIN_DELEGATOR_STAKE);
         let pending = state.unbond(&staker_key)?.context("Missing partial unbond")?;
         assert_eq!(pending.amount, MIN_DELEGATOR_STAKE);
-        let balance_before_claim = state.amount("account", &staker_key)?.context("Missing staker balance")?;
+        let balance_before_claim =
+            state.amount_at(ProgramID::credits(), "account", &staker_key)?.context("Missing staker balance")?;
         accept(&vm, pending.maturity, &third_party, BuiltinAction::ClaimUnbondPublic { staker: staker_address })?;
-        assert_eq!(state.amount("account", &staker_key)?, Some(balance_before_claim + pending.amount));
+        assert_eq!(
+            state.amount_at(ProgramID::credits(), "account", &staker_key)?,
+            Some(balance_before_claim + pending.amount)
+        );
         assert_eq!(state.withdrawal(&staker_key)?, Some(staker_address));
         assert!(state.unbond(&staker_key)?.is_none());
 
@@ -1650,7 +1774,7 @@ mod tests {
         fund(&vm, &payer)?;
         let state = TestStake::new(vm.finalize_store(), height)?;
         let payer_key = t_key(&payer.address()?);
-        let initial = state.amount("account", &payer_key)?;
+        let initial = state.amount_at(ProgramID::credits(), "account", &payer_key)?;
         vm.finalize_store().update_key_value(
             CREDITS_T_PROGRAM_ID.parse()?,
             "unbonding".parse()?,
@@ -1658,7 +1782,7 @@ mod tests {
             Value::from(amount_value(1)),
         )?;
         assert!(execute(&vm, height, &payer, BuiltinAction::ClaimUnbondPublic { staker }).is_err());
-        assert_eq!(state.amount("account", &payer_key)?, initial);
+        assert_eq!(state.amount_at(ProgramID::credits(), "account", &payer_key)?, initial);
         Ok(())
     }
     #[test]
@@ -1716,10 +1840,13 @@ mod tests {
         assert!(matches!(self_transfer, BuiltinOutcome::Accepted(operations) if operations.len() == 1));
         let state = TestStake::new(store, height)?;
         assert_eq!(
-            state.amount("account", &t_key(&p521.address()?))?,
+            state.amount_at(ProgramID::credits(), "account", &t_key(&p521.address()?))?,
             Some(90 * MIN_BOND_CALL - transfer_fee - self_fee)
         );
-        assert_eq!(state.amount("account", &t_key(&ml_dsa.address()?))?, Some(9 * MIN_BOND_CALL - withdraw_fee));
+        assert_eq!(
+            state.amount_at(ProgramID::credits(), "account", &t_key(&ml_dsa.address()?))?,
+            Some(9 * MIN_BOND_CALL - withdraw_fee)
+        );
         assert_eq!(
             vm.builtin_balance(ProgramID::credits(), account, &legacy_account)?,
             legacy_opening - 99 * MIN_BOND_CALL - deposit.body.total_fee()?

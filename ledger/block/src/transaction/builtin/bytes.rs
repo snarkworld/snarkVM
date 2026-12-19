@@ -197,16 +197,9 @@ impl<N: Network> BuiltinAuthorization<N> {
                 }
                 Ok(Self::Legacy(Signature::read_le(reader)?))
             }
-            (ML_DSA_65_AUTH, BuiltinAddress::Transparent(address)) if tag == address.as_bytes()[0] => {
-                Ok(Self::MlDsa65(Box::new(MlDsa65Authorization {
-                    public_key: <[u8; ML_DSA_65_PUBLIC_KEY_SIZE]>::read_le(&mut reader)?,
-                    signature: <[u8; ML_DSA_65_SIGNATURE_SIZE]>::read_le(reader)?,
-                })))
+            (tag, BuiltinAddress::Transparent(_)) => {
+                Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?))
             }
-            (P521_AUTH, BuiltinAddress::Transparent(address)) if tag == address.as_bytes()[0] => Ok(Self::P521 {
-                public_key: <[u8; P521_PUBLIC_KEY_SIZE]>::read_le(&mut reader)?,
-                signature: <[u8; P521_SIGNATURE_SIZE]>::read_le(reader)?,
-            }),
             _ => Err(error("Invalid built-in authorization tag for the signer")),
         }
     }
@@ -218,18 +211,7 @@ impl<N: Network> BuiltinAuthorization<N> {
                 address.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
-            (Self::MlDsa65(auth), BuiltinAddress::Transparent(address)) if address.as_bytes()[0] == ML_DSA_65_AUTH => {
-                ML_DSA_65_AUTH.write_le(&mut writer)?;
-                auth.public_key.write_le(&mut writer)?;
-                auth.signature.write_le(writer)
-            }
-            (Self::P521 { public_key, signature }, BuiltinAddress::Transparent(address))
-                if address.as_bytes()[0] == P521_AUTH =>
-            {
-                P521_AUTH.write_le(&mut writer)?;
-                public_key.write_le(&mut writer)?;
-                signature.write_le(writer)
-            }
+            (Self::Transparent(sig), BuiltinAddress::Transparent(_)) => sig.write_le(writer),
             _ => Err(error("Built-in authorization does not match the signer")),
         }
     }

@@ -408,6 +408,17 @@ pub trait Network:
             }
         }
     }
+    /// Identity pricing applies to the first candidate block that can store the larger values.
+    fn transaction_fee_version(tip: u32) -> anyhow::Result<ConsensusVersion> {
+        let version = Self::CONSENSUS_VERSION(tip)?;
+        if Self::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|height| tip.checked_add(1) == Some(height)) {
+            let next = Self::CONSENSUS_VERSION(tip + 1)?;
+            if next.prices_identities() {
+                return Ok(next);
+            }
+        }
+        Ok(version)
+    }
     /// Returns the height at which a specified consensus version becomes active.
     #[allow(non_snake_case)]
     fn CONSENSUS_HEIGHT(version: ConsensusVersion) -> Result<u32> {

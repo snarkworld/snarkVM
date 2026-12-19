@@ -36,10 +36,18 @@ fn one_input_payment_change_and_followup() -> Result<()> {
     let genesis = Default::default();
     let alice = MlDsa65SigningKey::from_seed(&[1; 32]);
     let alice_view = ZViewKey::from_seed(&[2; 64]);
-    let a = ZAddress::from_ml_dsa_65_public_key(&alice.public_key(), &alice_view.public_key())?;
+    let a = ZAddress::from_ml_dsa_65_public_key(
+        &alice.public_key(),
+        &alice_view.public_key(),
+        alice_view.serial_commitment()?,
+    )?;
     let bob = P521SigningKey::from_slice(&[3; 65])?;
     let bob_view = ZViewKey::generate(rng);
-    let b = ZAddress::from_p521_public_key(&p521_builtin_public_key(&bob), &bob_view.public_key())?;
+    let b = ZAddress::from_p521_public_key(
+        &p521_builtin_public_key(&bob),
+        &bob_view.public_key(),
+        bob_view.serial_commitment()?,
+    )?;
     let original = ZPayment::<N>::seal(genesis, &[(&a, 10_000_000), (&a, 10_000_000)], rng)?;
     let backup = ZViewKey::from_seed(&[2; 64]);
     let note = original.open(0, &a, &backup)?;
@@ -76,11 +84,14 @@ fn authenticated_delivery_and_key_separation() -> Result<()> {
     let genesis = Default::default();
     let owner = MlDsa65SigningKey::from_seed(&[1; 32]).public_key();
     let view = ZViewKey::generate(rng);
-    let dest = ZAddress::from_ml_dsa_65_public_key(&owner, &view.public_key())?;
+    let dest = ZAddress::from_ml_dsa_65_public_key(&owner, &view.public_key(), view.serial_commitment()?)?;
     let rotated = ZViewKey::generate(rng);
-    let later = ZAddress::from_ml_dsa_65_public_key(&owner, &rotated.public_key())?;
-    let other =
-        ZAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[7; 32]).public_key(), &view.public_key())?;
+    let later = ZAddress::from_ml_dsa_65_public_key(&owner, &rotated.public_key(), rotated.serial_commitment()?)?;
+    let other = ZAddress::from_ml_dsa_65_public_key(
+        &MlDsa65SigningKey::from_seed(&[7; 32]).public_key(),
+        &view.public_key(),
+        view.serial_commitment()?,
+    )?;
     assert!(ZPayment::<N>::seal(genesis, &[], rng).is_err());
     assert!(ZPayment::<N>::seal(genesis, &[(&dest, 0)], rng).is_err());
     let payment = ZPayment::<N>::seal(genesis, &[(&dest, u64::MAX)], rng)?;
@@ -120,8 +131,8 @@ fn z_payment_interop() -> Result<()> {
         const assert = require('node:assert/strict');
         const input = require('node:fs').readFileSync(0);
         const ml = input.subarray(0,1952);
-        const address = input.subarray(1952,3202);
-        const bytes = input.subarray(3202);
+        const address = input.subarray(1952,3298);
+        const bytes = input.subarray(3298);
         const secret = c.createPrivateKey({
             key: Buffer.concat([Buffer.from('3054020100300b060960864801650304040204428040','hex'),Buffer.alloc(64,3)]),
             format: 'der', type: 'pkcs8'
@@ -129,7 +140,11 @@ fn z_payment_interop() -> Result<()> {
         const pub = c.createPublicKey(secret);
         const view = pub.export({format:'der',type:'spki'}).subarray(-1184);
         const spend = c.createHash('blake2b512').update('aleo_spend_public_key').update(Buffer.from([1])).update(ml).digest();
-        assert.deepEqual(address,Buffer.concat([Buffer.from([0]),spend,Buffer.from([0]),view]));
+        const nk = address.subarray(130,162);
+        const ekHash = c.createHash('sha3-256').update(view).digest();
+        const hash = c.createHash('sha3-256').update('aleo_receive').update(ekHash).update(nk).digest();
+        const idHash = c.createHash('blake2b512').update('aleo_identity').update(spend).update(Buffer.from([1])).update(hash).digest();
+        assert.deepEqual(address,Buffer.concat([Buffer.from([0]),idHash,spend,Buffer.from([1]),nk,view]));
         const chain = Buffer.concat([Buffer.from([1,0]),Buffer.alloc(32)]);
         const aad = (header,kem) => Buffer.concat([Buffer.from('aleo/z/output/v0'),chain,header,Buffer.alloc(2),address,kem]);
         assert.equal(bytes.length,35+1088+12+8+16);
@@ -153,7 +168,7 @@ fn z_payment_interop() -> Result<()> {
     "#;
     let ml = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
     let view = ZViewKey::from_seed(&[3; 64]);
-    let dest = ZAddress::from_ml_dsa_65_public_key(ml, &view.public_key())?;
+    let dest = ZAddress::from_ml_dsa_65_public_key(ml, &view.public_key(), view.serial_commitment()?)?;
     let genesis = Default::default();
     let payment = ZPayment::<N>::seal(genesis, &[(&dest, 10_000_000)], &mut TestRng::fixed(32))?;
     let mut child = Command::new("node").args(["-e", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -204,16 +219,20 @@ fn ledger_record_requires_the_exact_recipient_and_chain() -> Result<()> {
     let view = ZViewKey::generate(rng);
     let rotated = ZViewKey::generate(rng);
     let owner = ZSigningKey::MlDsa65(&key).address(&view)?;
-    let other =
-        ZAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[8; 32]).public_key(), &view.public_key())?;
+    let other = ZAddress::from_ml_dsa_65_public_key(
+        &MlDsa65SigningKey::from_seed(&[8; 32]).public_key(),
+        &view.public_key(),
+        view.serial_commitment()?,
+    )?;
     let genesis = Default::default();
     assert!(ZRecord::<N>::seal(genesis, &owner, 0, rng).is_err());
     let (record, original) = ZRecord::<N>::seal(genesis, &owner, u64::MAX, rng)?;
     let opening = record.open(genesis, &owner, &view)?;
     assert_eq!(opening.amount, u64::MAX);
-    assert_eq!(opening.nullifier()?, original.nullifier()?);
-    let (_, second) = ZRecord::<N>::seal(genesis, &owner, u64::MAX, rng)?;
-    assert_ne!(opening.nullifier()?, second.nullifier()?);
+    assert!(original.nullifier().is_err());
+    assert_eq!(opening.nullifier()?, record.open(genesis, &owner, &view)?.nullifier()?);
+    let (second, _) = ZRecord::<N>::seal(genesis, &owner, u64::MAX, rng)?;
+    assert_ne!(opening.nullifier()?, second.open(genesis, &owner, &view)?.nullifier()?);
     assert!(record.open(Field::<N>::from_u64(1).into(), &owner, &view).is_err());
     assert!(record.open(genesis, &other, &view).is_err());
     assert!(record.open(genesis, &owner, &rotated).is_err());

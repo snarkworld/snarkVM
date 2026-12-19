@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use console::account::{KemBinding, TAddress, ZSigningKey};
 
 use snarkvm_synthesizer_error::*;
 
@@ -33,7 +34,33 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         query: Option<&dyn QueryTrait<N>>,
         rng: &mut R,
     ) -> Result<Transaction<N>, VmDeployError> {
-        // Compute the deployment.
+        self.deploy_inner(private_key, program, (fee_record, priority_fee_in_microcredits), query, None, rng)
+    }
+
+    /// Upgrades a single-admin program with a separately funded public fee.
+    /// Only the first handoff requires the departing administrator's key.
+    pub fn deploy_with_identity_owner<R: Rng + CryptoRng>(
+        &self,
+        fee_payer: &PrivateKey<N>,
+        previous: Option<&PrivateKey<N>>,
+        signer: ZSigningKey<'_>,
+        kem: KemBinding,
+        program: &Program<N>,
+        rng: &mut R,
+    ) -> Result<Transaction<N>, VmDeployError> {
+        self.deploy_inner(fee_payer, program, (None, 0), None, Some((previous, signer, kem)), rng)
+    }
+
+    fn deploy_inner<R: Rng + CryptoRng>(
+        &self,
+        private_key: &PrivateKey<N>,
+        program: &Program<N>,
+        fee: (Option<Record<N, Plaintext<N>>>, u64),
+        query: Option<&dyn QueryTrait<N>>,
+        authorization: Option<(Option<&PrivateKey<N>>, ZSigningKey<'_>, KemBinding)>,
+        rng: &mut R,
+    ) -> Result<Transaction<N>, VmDeployError> {
+        let (fee_record, priority_fee_in_microcredits) = fee;
         let mut deployment = self.deploy_raw(program, rng)?;
         // Ensure the transaction is not empty.
         if deployment.program().functions().is_empty() {
@@ -46,7 +73,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         // If the `CONSENSUS_VERSION` is less than `V9`, unset the program checksum and the owner.
         // Otherwise, swap the default owner with the address of the private key.
-        let consensus_version = N::CONSENSUS_VERSION(query.current_block_height()?)?;
+        let consensus_version = N::transaction_fee_version(query.current_block_height()?)?;
         if consensus_version < ConsensusVersion::V9 {
             deployment.set_program_checksum_raw(None);
             deployment.set_program_owner_raw(None)
@@ -59,10 +86,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let record_names: Vec<_> = deployment.program().records().keys().cloned().collect();
             deployment.remove_verifying_keys(&record_names);
         }
+        if let Some((_, key, kem)) = authorization {
+            deployment.set_program_owner_raw(None);
+            deployment = deployment.with_identity_owner(Some(TAddress::from_signer(key, kem)))?;
+        }
         // Compute the deployment ID.
         let deployment_id = deployment.to_deployment_id()?;
         // Construct the owner.
-        let owner = ProgramOwner::new(private_key, deployment_id, rng)?;
+        let owner = if let Some((previous, key, kem)) = authorization {
+            let genesis = self.block_store().get_block_hash(0)?.context("Missing genesis")?;
+            let owner = ProgramOwner::authorize_identity(previous, key, kem, genesis, deployment_id, rng)?;
+            self.check_upgrade_owner(&deployment, &owner, query.current_block_height()?.saturating_add(1))?;
+            owner
+        } else {
+            ProgramOwner::new(private_key, deployment_id, rng)?
+        };
 
         let (minimum_deployment_cost, _) = deployment_cost(&self.process, &deployment, consensus_version)?;
         // Authorize the fee.
@@ -92,6 +130,50 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
+    /// Checks the persisted administrator even when the transaction verification cache is warm.
+    pub(super) fn check_upgrade_owner(
+        &self,
+        deployment: &Deployment<N>,
+        owner: &ProgramOwner<N>,
+        height: u32,
+    ) -> Result<()> {
+        deployment.check_owner(owner)?;
+        let Some(activation) = N::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        if deployment.version()? == DeploymentVersion::V3 {
+            return Ok(());
+        }
+        let id = deployment.program_id();
+        let store = self.transaction_store().deployment_store();
+        let Some(edition) = store.get_latest_edition_for_program(id)? else {
+            ensure!(deployment.identity_owner().is_none(), "An identity handoff requires an existing program");
+            return Ok(());
+        };
+        // Amendments replace verification keys without changing the administrator.
+        let admin = store.get_original_owner(id, edition)?.context("Missing current administrator")?;
+        let ProgramOwner::Identity { genesis, previous, .. } = owner else {
+            ensure!(admin.identity_owner().is_none(), "An identity administrator must sign this upgrade");
+            if Stack::single_admin(deployment.program()).is_some_and(|a| matches!(a, Literal::Transparent(_))) {
+                bail!("An identity guard requires an identity owner");
+            }
+            return Ok(());
+        };
+        ensure!(height >= activation, "Identity upgrades are inactive");
+        ensure!(self.block_store().get_block_hash(0)? == Some(*genesis), "Incorrect identity upgrade genesis");
+        ensure!(edition.checked_add(1) == Some(deployment.edition()), "Incorrect upgrade edition");
+        ensure!(admin.legacy_address() == previous.map(|(a, _)| a), "Missing or incorrect departing administrator");
+        if admin.identity_owner().is_some() {
+            ensure!(admin.identity_owner() == owner.identity_owner(), "Incorrect identity administrator");
+        }
+        let original = self.transaction_store().get_latest_program(id)?.context("Missing prior program")?;
+        ensure!(
+            Stack::single_admin(&original) == Some(admin.address())
+                && Stack::single_admin(deployment.program()) == Some(owner.address()),
+            "Identity handoff requires matching single-admin constructors"
+        );
+        ensure!(owner.verify(deployment.to_deployment_id()?), "Invalid upgrade authorization");
+        Ok(())
+    }
+
     /// Returns a deployment for the given program.
     #[inline]
     pub(super) fn deploy_raw<R: Rng + CryptoRng>(

@@ -30,8 +30,8 @@ mod to_bits;
 mod to_type;
 mod variant;
 
-use crate::{LiteralType, ProgramID};
-use snarkvm_console_account::{ComputeKey, PrivateKey, Signature};
+use crate::{LiteralType, ProgramID, TAddress};
+use snarkvm_console_account::{ComputeKey, IdentitySignature, PrivateKey, Signature};
 use snarkvm_console_network::Network;
 use snarkvm_console_types::{Boolean, prelude::*};
 
@@ -44,6 +44,10 @@ use snarkvm_console_types::{Boolean, prelude::*};
 pub enum Literal<N: Network> {
     /// The Aleo address type.
     Address(Address<N>),
+    /// A public signing identity with the same program type as a legacy address.
+    Transparent(TAddress),
+    /// A key-carrying signature for native execution.
+    IdentitySignature(IdentitySignature),
     /// The boolean type.
     Boolean(Boolean<N>),
     /// The field type.
@@ -102,5 +106,23 @@ impl_from! {
 impl<N: Network> From<Signature<N>> for Literal<N> {
     fn from(value: Signature<N>) -> Self {
         Literal::Signature(Box::new(value))
+    }
+}
+
+impl<N: Network> Literal<N> {
+    pub fn is_identity_literal(&self) -> bool {
+        matches!(self, Self::Transparent(_) | Self::IdentitySignature(_))
+    }
+
+    /// Legacy addresses sort by their x-coordinate. Newer versions sort by canonical bytes.
+    pub fn compare_address(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        Ok(match (self, other) {
+            (Self::Address(a), Self::Address(b)) => a.to_x_coordinate().cmp(&b.to_x_coordinate()),
+            (Self::Address(_), Self::Transparent(_)) => Ordering::Less,
+            (Self::Transparent(_), Self::Address(_)) => Ordering::Greater,
+            (Self::Transparent(a), Self::Transparent(b)) => a.cmp(b),
+            _ => bail!("Expected two addresses"),
+        })
     }
 }

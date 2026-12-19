@@ -756,35 +756,69 @@ const SET_BASE_COST: u64 = 10_000;
 const SET_PER_BYTE_COST: u64 = 100;
 
 /// A helper function to determine the plaintext type in bytes.
-fn plaintext_size_in_bytes<N: Network>(stack: &Stack<N>, plaintext_type: &PlaintextType<N>) -> Result<u64> {
+fn plaintext_size_in_bytes<N: Network>(
+    stack: &Stack<N>,
+    plaintext_type: &PlaintextType<N>,
+    consensus_version: Option<ConsensusVersion>,
+) -> Result<u64> {
+    plaintext_cost_size(stack, plaintext_type, consensus_version, false)
+}
+
+/// For a packed hash input, count only the additional bits above the legacy structural encoding.
+fn plaintext_cost_size<N: Network>(
+    stack: &Stack<N>,
+    plaintext_type: &PlaintextType<N>,
+    consensus_version: Option<ConsensusVersion>,
+    extra_bits: bool,
+) -> Result<u64> {
+    let identities = consensus_version.is_some_and(ConsensusVersion::prices_identities);
+    if extra_bits && !identities {
+        return Ok(0);
+    }
     match plaintext_type {
-        PlaintextType::Literal(literal_type) => Ok(literal_type.size_in_bytes::<N>() as u64),
+        PlaintextType::Literal(ty) => {
+            let bytes = match ty {
+                LiteralType::Address if identities => console::account::TAddress::SIZE_IN_BYTES as u64,
+                LiteralType::Signature if identities => console::account::IdentitySignature::ML_DSA_SIZE as u64,
+                _ if extra_bits => return Ok(0),
+                _ => ty.size_in_bytes::<N>() as u64,
+            };
+            Ok(if extra_bits { bytes * 8 - u64::from(ty.size_in_bits::<N>()) } else { bytes })
+        }
         PlaintextType::Struct(struct_name) => {
             // Retrieve the struct from the stack.
             let struct_ = stack.program().get_struct(struct_name)?;
             // Retrieve the size of the struct name.
-            let size_of_name = struct_.name().to_bytes_le()?.len() as u64;
+            let size_of_name = if extra_bits { 0 } else { struct_.name().to_bytes_le()?.len() as u64 };
             // Retrieve the size of all the members of the struct.
             let size_of_members = struct_.members().iter().try_fold(0u64, |acc, (_, member_type)| {
-                acc.checked_add(plaintext_size_in_bytes(stack, member_type)?).ok_or_else(|| {
-                    anyhow!(
-                        "Overflowed while computing the size of the struct '{}/{struct_name}' - {member_type}",
-                        stack.program_id()
-                    )
-                })
+                acc.checked_add(plaintext_cost_size(stack, member_type, consensus_version, extra_bits)?).ok_or_else(
+                    || {
+                        anyhow!(
+                            "Overflowed while computing the size of the struct '{}/{struct_name}' - {member_type}",
+                            stack.program_id()
+                        )
+                    },
+                )
             })?;
             // Return the size of the struct.
             Ok(size_of_name.saturating_add(size_of_members))
         }
         PlaintextType::ExternalStruct(locator) => {
             let external_stack = stack.get_external_stack(locator.program_id())?;
-            plaintext_size_in_bytes(&*external_stack, &PlaintextType::Struct(*locator.resource()))
+            plaintext_cost_size(
+                &*external_stack,
+                &PlaintextType::Struct(*locator.resource()),
+                consensus_version,
+                extra_bits,
+            )
         }
         PlaintextType::Array(array_type) => {
             // Retrieve the number of elements in the array.
             let num_elements = **array_type.length() as u64;
             // Compute the size of an array element.
-            let size_of_element = plaintext_size_in_bytes(stack, array_type.next_element_type())?;
+            let size_of_element =
+                plaintext_cost_size(stack, array_type.next_element_type(), consensus_version, extra_bits)?;
             // Return the size of the array.
             Ok(num_elements.saturating_mul(size_of_element))
         }
@@ -795,6 +829,7 @@ fn plaintext_size_in_bytes<N: Network>(stack: &Stack<N>, plaintext_type: &Plaint
 fn cost_in_size<'a, N: Network>(
     stack: &Stack<N>,
     finalize_types: &FinalizeTypes<N>,
+    consensus_version: Option<ConsensusVersion>,
     operands: impl IntoIterator<Item = &'a Operand<N>>,
     byte_multiplier: u64,
     base_cost: u64,
@@ -803,7 +838,9 @@ fn cost_in_size<'a, N: Network>(
     let size_of_operands = operands.into_iter().try_fold(0u64, |acc, operand| {
         // Determine the size of the operand.
         let operand_size = match finalize_types.get_type_from_operand(stack, operand)? {
-            FinalizeType::Plaintext(plaintext_type) => plaintext_size_in_bytes(stack, &plaintext_type)?,
+            FinalizeType::Plaintext(plaintext_type) => {
+                plaintext_size_in_bytes(stack, &plaintext_type, consensus_version)?
+            }
             FinalizeType::Future(future) => {
                 bail!("Future '{future}' is not a valid operand");
             }
@@ -826,6 +863,7 @@ fn cost_in_size<'a, N: Network>(
 fn signature_verify_cost<N: Network, const VARIANT: u8>(
     stack: &Stack<N>,
     finalize_types: &FinalizeTypes<N>,
+    consensus_version: Option<ConsensusVersion>,
     verify: &SignatureVerify<N, VARIANT>,
 ) -> Result<u64> {
     let base_cost = match SignatureVerifyVariant::new(VARIANT) {
@@ -833,7 +871,7 @@ fn signature_verify_cost<N: Network, const VARIANT: u8>(
         SignatureVerifyVariant::MLDSA65 | SignatureVerifyVariant::MLDSA65Ctx => MLDSA65_VERIFY_BASE_COST,
     };
     let hashed = verify.operands().get(2..).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
-    cost_in_size(stack, finalize_types, hashed, HASH_PER_BYTE_COST, base_cost)
+    cost_in_size(stack, finalize_types, consensus_version, hashed, HASH_PER_BYTE_COST, base_cost)
 }
 
 /// Returns the the cost of a command in a finalize scope.
@@ -852,9 +890,13 @@ pub fn cost_per_command<N: Network>(
         ConsensusFeeVersion::V2 | ConsensusFeeVersion::V3 => MAPPING_BASE_COST_V2,
     };
 
+    let price_operands = |operands: &[Operand<N>], byte_multiplier, base_cost| {
+        cost_in_size(stack, finalize_types, consensus_version, operands, byte_multiplier, base_cost)
+    };
+
     let cost_for_hash_input = |operands: &[Operand<N>], byte_multiplier: u64, base_cost: u64| {
         if consensus_version.is_none_or(|version| version < ConsensusVersion::V23) {
-            return cost_in_size(stack, finalize_types, operands, byte_multiplier, base_cost);
+            return price_operands(operands, byte_multiplier, base_cost);
         }
         let (input, remaining_operands) = match command {
             // Signature verification hashes the message after the signature and address.
@@ -875,10 +917,15 @@ pub fn cost_per_command<N: Network>(
                 Ok((StackRef::External(external), definition))
             },
         )?;
-        let encoded_bytes = u64::try_from(encoded_bits.div_ceil(8))?;
+        // The structural encoding retains its length prefixes. Only the identity payload grows.
+        let extra = plaintext_cost_size(stack, &plaintext_type, consensus_version, true)?;
+        let encoded_bytes = u64::try_from(encoded_bits)?
+            .checked_add(extra)
+            .ok_or_else(|| anyhow!("Hash input size overflow"))?
+            .div_ceil(8);
         let input_cost =
             encoded_bytes.checked_mul(byte_multiplier).ok_or_else(|| anyhow!("Hash input cost overflowed"))?;
-        cost_in_size(stack, finalize_types, remaining_operands, byte_multiplier, base_cost.saturating_add(input_cost))
+        price_operands(remaining_operands, byte_multiplier, base_cost.saturating_add(input_cost))
     };
 
     match command {
@@ -922,9 +969,11 @@ pub fn cost_per_command<N: Network>(
         }
         Command::Instruction(Instruction::Cast(cast)) => match cast.cast_type() {
             CastType::Plaintext(PlaintextType::Literal(_)) => Ok(500),
-            CastType::Plaintext(plaintext_type) => Ok(plaintext_size_in_bytes(stack, plaintext_type)?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST)),
+            CastType::Plaintext(plaintext_type) => {
+                Ok(plaintext_size_in_bytes(stack, plaintext_type, consensus_version)?
+                    .saturating_mul(CAST_PER_BYTE_COST)
+                    .saturating_add(CAST_BASE_COST))
+            }
             CastType::GroupXCoordinate | CastType::GroupYCoordinate => Ok(500),
             CastType::Record(_) => bail!("'cast' to a record is not supported in finalize"),
             CastType::ExternalRecord(_) => bail!("'cast' to an external record is not supported in finalize"),
@@ -932,9 +981,11 @@ pub fn cost_per_command<N: Network>(
         },
         Command::Instruction(Instruction::CastLossy(cast_lossy)) => match cast_lossy.cast_type() {
             CastType::Plaintext(PlaintextType::Literal(_)) => Ok(500),
-            CastType::Plaintext(plaintext_type) => Ok(plaintext_size_in_bytes(stack, plaintext_type)?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST)),
+            CastType::Plaintext(plaintext_type) => {
+                Ok(plaintext_size_in_bytes(stack, plaintext_type, consensus_version)?
+                    .saturating_mul(CAST_PER_BYTE_COST)
+                    .saturating_add(CAST_BASE_COST))
+            }
             CastType::GroupXCoordinate | CastType::GroupYCoordinate => Ok(500),
             CastType::Record(_) => bail!("'cast.lossy' to a record is not supported in finalize"),
             CastType::ExternalRecord(_) => bail!("'cast.lossy' to an external record is not supported in finalize"),
@@ -959,33 +1010,37 @@ pub fn cost_per_command<N: Network>(
             cost_for_hash_input(commit.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::CommitBHP256Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::CommitBHP512Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::CommitBHP768Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::CommitBHP1024Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(commit.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::CommitPED64Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(commit.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::CommitPED128Raw(commit)) => {
-            cost_in_size(stack, finalize_types, commit.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(commit.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
-        Command::Instruction(Instruction::DeserializeBits(deserialize)) => {
-            Ok(plaintext_size_in_bytes(stack, &PlaintextType::Array(deserialize.operand_type().clone()))?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST))
-        }
-        Command::Instruction(Instruction::DeserializeBitsRaw(deserialize)) => {
-            Ok(plaintext_size_in_bytes(stack, &PlaintextType::Array(deserialize.operand_type().clone()))?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST))
-        }
+        Command::Instruction(Instruction::DeserializeBits(deserialize)) => Ok(plaintext_size_in_bytes(
+            stack,
+            &PlaintextType::Array(deserialize.operand_type().clone()),
+            consensus_version,
+        )?
+        .saturating_mul(CAST_PER_BYTE_COST)
+        .saturating_add(CAST_BASE_COST)),
+        Command::Instruction(Instruction::DeserializeBitsRaw(deserialize)) => Ok(plaintext_size_in_bytes(
+            stack,
+            &PlaintextType::Array(deserialize.operand_type().clone()),
+            consensus_version,
+        )?
+        .saturating_mul(CAST_PER_BYTE_COST)
+        .saturating_add(CAST_BASE_COST)),
         Command::Instruction(Instruction::Div(div)) => {
             // Ensure `div` has exactly two operands.
             ensure!(div.operands().len() == 2, "'div' must contain exactly 2 operands");
@@ -1006,61 +1061,61 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifyDigest(_)) => Ok(ECDSA_VERIFY_BASE_COST),
         Command::Instruction(Instruction::ECDSAVerifyDigestEth(_)) => Ok(ECDSA_VERIFY_ETH_BASE_COST),
         Command::Instruction(Instruction::ECDSAVerifyKeccak256(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak256Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak256Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak384(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak384Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak384Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak512(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak512Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyKeccak512Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_256(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_256Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_256Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_384(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_384Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_384Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_512(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_512Raw(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
-            cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+            price_operands(ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
         Command::Instruction(Instruction::ECDSAVerifyP521Sha512(verify)) => {
-            signature_verify_cost(stack, finalize_types, verify)
+            signature_verify_cost(stack, finalize_types, consensus_version, verify)
         }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
@@ -1071,127 +1126,127 @@ pub fn cost_per_command<N: Network>(
             cost_for_hash_input(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP256Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP512(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP512Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP768(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP768Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP1024(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashBHP1024Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+            price_operands(hash.operands(), HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak256(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak256Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak256Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak256NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak384(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak384Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak384Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak384NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak512(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak512Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak512Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashKeccak512NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashPED64(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashPED64Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashPED128(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashPED128Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD2(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD2Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
+            price_operands(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD4(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD4Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
+            price_operands(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD8(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashPSD8Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
+            price_operands(hash.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_256(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_256Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_256Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_256NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_384(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_384Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_384Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_384NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_512(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_512Raw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_512Native(hash)) => {
             cost_for_hash_input(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashSha3_512NativeRaw(hash)) => {
-            cost_in_size(stack, finalize_types, hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
+            price_operands(hash.operands(), HASH_PER_BYTE_COST, HASH_BASE_COST)
         }
         Command::Instruction(Instruction::HashManyPSD2(_)) => {
             bail!("`hash_many.psd2` is not supported in finalize")
@@ -1208,10 +1263,10 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
         Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
-            signature_verify_cost(stack, finalize_types, verify)
+            signature_verify_cost(stack, finalize_types, consensus_version, verify)
         }
         Command::Instruction(Instruction::MLDSA65VerifyCtx(verify)) => {
-            signature_verify_cost(stack, finalize_types, verify)
+            signature_verify_cost(stack, finalize_types, consensus_version, verify)
         }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
@@ -1254,28 +1309,37 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::PowWrapped(_)) => Ok(500),
         Command::Instruction(Instruction::Rem(_)) => Ok(500),
         Command::Instruction(Instruction::RemWrapped(_)) => Ok(500),
-        Command::Instruction(Instruction::SerializeBits(serialize)) => {
-            Ok(plaintext_size_in_bytes(stack, &PlaintextType::Array(serialize.destination_type().clone()))?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST))
-        }
-        Command::Instruction(Instruction::SerializeBitsRaw(serialize)) => {
-            Ok(plaintext_size_in_bytes(stack, &PlaintextType::Array(serialize.destination_type().clone()))?
-                .saturating_mul(CAST_PER_BYTE_COST)
-                .saturating_add(CAST_BASE_COST))
-        }
+        Command::Instruction(Instruction::SerializeBits(serialize)) => Ok(plaintext_size_in_bytes(
+            stack,
+            &PlaintextType::Array(serialize.destination_type().clone()),
+            consensus_version,
+        )?
+        .saturating_mul(CAST_PER_BYTE_COST)
+        .saturating_add(CAST_BASE_COST)),
+        Command::Instruction(Instruction::SerializeBitsRaw(serialize)) => Ok(plaintext_size_in_bytes(
+            stack,
+            &PlaintextType::Array(serialize.destination_type().clone()),
+            consensus_version,
+        )?
+        .saturating_mul(CAST_PER_BYTE_COST)
+        .saturating_add(CAST_BASE_COST)),
         Command::Instruction(Instruction::SignVerify(sign)) => {
-            cost_for_hash_input(sign.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
+            let base = if consensus_version.is_some_and(ConsensusVersion::prices_identities) {
+                ECDSA_VERIFY_P521_SHA512_BASE_COST.max(MLDSA65_VERIFY_BASE_COST)
+            } else {
+                HASH_PSD_BASE_COST
+            };
+            cost_for_hash_input(sign.operands(), HASH_PSD_PER_BYTE_COST, base)
         }
         Command::Instruction(Instruction::Shl(_)) => Ok(500),
         Command::Instruction(Instruction::ShlWrapped(_)) => Ok(500),
         Command::Instruction(Instruction::Shr(_)) => Ok(500),
         Command::Instruction(Instruction::ShrWrapped(_)) => Ok(500),
         Command::Instruction(Instruction::SnarkVerify(snark)) => {
-            cost_in_size(stack, finalize_types, snark.operands(), SNARK_VERIFY_PER_BYTE_COST, SNARK_VERIFY_BASE_COST)
+            price_operands(snark.operands(), SNARK_VERIFY_PER_BYTE_COST, SNARK_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::SnarkVerifyBatch(snark)) => {
-            cost_in_size(stack, finalize_types, snark.operands(), SNARK_VERIFY_PER_BYTE_COST, SNARK_VERIFY_BASE_COST)
+            price_operands(snark.operands(), SNARK_VERIFY_PER_BYTE_COST, SNARK_VERIFY_BASE_COST)
         }
         Command::Instruction(Instruction::Square(_)) => Ok(500),
         Command::Instruction(Instruction::SquareRoot(_)) => Ok(2_500),
@@ -1284,24 +1348,54 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::Ternary(_)) => Ok(500),
         Command::Instruction(Instruction::Xor(_)) => Ok(500),
         Command::Await(_) => Ok(500),
-        Command::Contains(command) => {
-            cost_in_size(stack, finalize_types, [command.key()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
-        Command::ContainsDynamic(command) => {
-            cost_in_size(stack, finalize_types, [command.key_operand()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
-        Command::Get(command) => {
-            cost_in_size(stack, finalize_types, [command.key()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
-        Command::GetDynamic(command) => {
-            cost_in_size(stack, finalize_types, [command.key_operand()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
-        Command::GetOrUse(command) => {
-            cost_in_size(stack, finalize_types, [command.key()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
-        Command::GetOrUseDynamic(command) => {
-            cost_in_size(stack, finalize_types, [command.key_operand()], MAPPING_PER_BYTE_COST, mapping_base_cost)
-        }
+        Command::Contains(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
+        Command::ContainsDynamic(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key_operand()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
+        Command::Get(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
+        Command::GetDynamic(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key_operand()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
+        Command::GetOrUse(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
+        Command::GetOrUseDynamic(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key_operand()],
+            MAPPING_PER_BYTE_COST,
+            mapping_base_cost,
+        ),
         Command::RandChaCha(command) => {
             if consensus_version.is_some_and(|version| version >= ConsensusVersion::V22) {
                 let seed_component = {
@@ -1310,7 +1404,14 @@ pub fn cost_per_command<N: Network>(
                     for _ in 0..3 {
                         bhp_operands.push(Operand::Literal(Literal::Field(Field::one())));
                     }
-                    cost_in_size(stack, finalize_types, &bhp_operands, HASH_BHP_PER_BYTE_COST, HASH_BHP_BASE_COST)
+                    cost_in_size(
+                        stack,
+                        finalize_types,
+                        consensus_version,
+                        &bhp_operands,
+                        HASH_BHP_PER_BYTE_COST,
+                        HASH_BHP_BASE_COST,
+                    )
                 };
 
                 // The rand_chacha operations which produce a group element incur a non-negligible
@@ -1329,9 +1430,14 @@ pub fn cost_per_command<N: Network>(
             }
         }
         Command::Remove(_) => Ok(SET_BASE_COST),
-        Command::Set(command) => {
-            cost_in_size(stack, finalize_types, [command.key(), command.value()], SET_PER_BYTE_COST, SET_BASE_COST)
-        }
+        Command::Set(command) => cost_in_size(
+            stack,
+            finalize_types,
+            consensus_version,
+            [command.key(), command.value()],
+            SET_PER_BYTE_COST,
+            SET_BASE_COST,
+        ),
         Command::BranchEq(_) | Command::BranchNeq(_) => Ok(500),
         Command::Position(_) => Ok(100),
     }
@@ -1802,6 +1908,36 @@ finalize verify:
     }
 
     #[test]
+    fn test_identity_pricing_at_activation() -> Result<()> {
+        let Some(height) = MainnetV0::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let before = MainnetV0::CONSENSUS_VERSION(height - 1)?;
+        let active = MainnetV0::CONSENSUS_VERSION(height)?;
+        assert!(!before.prices_identities() && active.prices_identities());
+        assert_eq!(MainnetV0::transaction_fee_version(height - 2)?, before);
+        assert_eq!(MainnetV0::transaction_fee_version(height - 1)?, active);
+        let process = Process::<MainnetV0>::load()?;
+        let stack = process.get_stack(ProgramID::credits())?;
+        let size = |name: &str, version| plaintext_size_in_bytes(&stack, &name.parse()?, Some(version));
+        assert_eq!(size("address", before)?, 32);
+        assert_eq!(size("address", active)?, 65);
+        let addresses = "[address; 8u32]".parse()?;
+        assert_eq!(
+            plaintext_cost_size(&stack, &addresses, Some(active), true)?,
+            8 * (520 - u64::from(LiteralType::Address.size_in_bits::<MainnetV0>()))
+        );
+        assert_eq!(plaintext_cost_size(&stack, &addresses, Some(before), true)?, 0);
+        assert_eq!(size("[signature; 5u32]", before)?, 630);
+        assert_eq!(size("[signature; 5u32]", active)?, 5 * 5295);
+        let recipient = ProgramID::<MainnetV0>::credits().to_address()?;
+        let command = Command::from_str(&format!("set 7u64 into account[{recipient}];"))?;
+        let types = stack.get_finalize_types(&"transfer_public".parse()?)?;
+        let cost = |version| cost_per_command(&stack, &types, &command, ConsensusFeeVersion::V3, Some(version));
+        assert_eq!(cost(before)?, 14_000);
+        assert_eq!(cost(active)?, 17_300);
+        Ok(())
+    }
+
+    #[test]
     fn test_builtin_costs_match_credits_and_opcodes() -> Result<()> {
         use console::account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, TAddress, p521_builtin_public_key};
         use snarkvm_ledger_block::{
@@ -1860,7 +1996,12 @@ finalize verify:
                 signer,
                 action,
             };
-            body.base_fee = body.minimum_base_fee()?;
+            let scheme = match signer {
+                Legacy(_) => snarkvm_ledger_block::BuiltinScheme::Legacy,
+                Transparent(address) if address == ml_dsa => snarkvm_ledger_block::BuiltinScheme::MlDsa65,
+                Transparent(_) => snarkvm_ledger_block::BuiltinScheme::P521,
+            };
+            body.base_fee = body.minimum_base_fee_for(scheme)?;
             let name = body.function_name()?;
 
             let credits_cost =
@@ -1872,26 +2013,24 @@ finalize verify:
             let message_size = (b"aleo/builtin/v1".len() + body.to_bytes_le()?.len()) as u64;
             let (base_cost, per_byte_cost) = match signer {
                 Legacy(_) => (HASH_PSD_BASE_COST, HASH_PSD_PER_BYTE_COST),
-                Transparent(address) if address.is_ml_dsa_65() => (MLDSA65_VERIFY_BASE_COST, HASH_PER_BYTE_COST),
+                Transparent(address) if address == ml_dsa => (MLDSA65_VERIFY_BASE_COST, HASH_PER_BYTE_COST),
                 Transparent(_) => (ECDSA_VERIFY_P521_SHA512_BASE_COST, HASH_PER_BYTE_COST),
             };
             let signature_cost = (base_cost + per_byte_cost * message_size) / N::ARC_0005_COMPUTE_DISCOUNT;
-            if body.signature_cost()? != signature_cost {
-                mismatches.push(format!("{name}: signature {} != {signature_cost}", body.signature_cost()?));
+            if body.signature_cost(scheme)? != signature_cost {
+                mismatches.push(format!("{name}: signature {} != {signature_cost}", body.signature_cost(scheme)?));
             }
 
             let signed = match signer {
                 Legacy(_) => SignedBuiltin::sign_legacy(body.clone(), &legacy_key, rng)?,
-                Transparent(address) if address.is_ml_dsa_65() => {
-                    SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?
-                }
+                Transparent(address) if address == ml_dsa => SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
                 Transparent(_) => SignedBuiltin::sign_p521(body.clone(), &p521_key)?,
             };
             let transaction = Transaction::from_builtin(signed)?;
-            assert_eq!(body.storage_cost()?, transaction.to_bytes_le()?.len() as u64, "{name}");
+            assert_eq!(body.storage_cost(scheme)?, transaction.to_bytes_le()?.len() as u64, "{name}");
             assert_eq!(
-                body.minimum_base_fee()?,
-                body.storage_cost()? + body.finalize_cost()? + body.signature_cost()?,
+                body.minimum_base_fee_for(scheme)?,
+                body.storage_cost(scheme)? + body.finalize_cost()? + body.signature_cost(scheme)?,
                 "{name}"
             );
             assert_eq!(

@@ -73,6 +73,8 @@ pub struct FinalizeTypes<N: Network> {
     /// The mapping of all destination registers to their defined types.
     /// Note that in a finalize context, all registers are finalize types.
     destinations: IndexMap<u64, FinalizeType<N>>,
+    /// A literal or address comparison requires the identity activation height.
+    pub(super) uses_identities: bool,
 }
 
 impl<N: Network> FinalizeTypes<N> {

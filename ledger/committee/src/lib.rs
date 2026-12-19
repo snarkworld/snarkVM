@@ -115,7 +115,6 @@ impl<N: Network> Committee<N> {
         if !t_members.is_empty() {
             ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some() && starting_round > 0, "Mixed committee is not enabled");
             for (alias, origin) in &t_members {
-                ensure!(origin.is_ml_dsa_65() || origin.is_p521(), "Unsupported transparent validator scheme");
                 ensure!(
                     members.contains_key(alias) && Self::t_member_alias(origin)? == *alias,
                     "Invalid committee alias"

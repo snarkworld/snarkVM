@@ -324,7 +324,7 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
                 // Store the reverse amendment ID mapping for transaction_id -> (program_id, edition, amendment_index).
                 self.reverse_amendment_id_map().insert(*transaction_id, (program_id, edition, amendment_index))?;
                 // Store the amendment owner.
-                self.amendment_owner_map().insert((program_id, edition, amendment_index), *owner)?;
+                self.amendment_owner_map().insert((program_id, edition, amendment_index), owner.clone())?;
 
                 // Store all verifying keys and certificates (unified: functions + records).
                 for (name, (verifying_key, certificate)) in deployment.verifying_keys() {
@@ -371,7 +371,7 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
                 // Store the reverse program ID.
                 self.reverse_id_map().insert((program_id, edition), *transaction_id)?;
                 // Store the owner.
-                self.owner_map().insert((program_id, edition), *owner)?;
+                self.owner_map().insert((program_id, edition), owner.clone())?;
                 // Store the program.
                 self.program_map().insert((program_id, edition), program.clone())?;
 
@@ -1057,12 +1057,12 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
         let program_checksum =
             self.checksum_map().get_confirmed(&(program_id, edition))?.map(|checksum| checksum.into_owned());
         // If the checksum is present, retrieve the owner address.
-        // For base deployments, both must be present (V2) or both absent (V1).
+        // For base deployments, both must be present (V2 or V4) or both absent (V1).
         // Note that amendments were handled in the separate branch above, so we are guaranteed to be retrieving a base deployment.
-        let program_owner = match program_checksum.is_some() {
-            false => None,
+        let (program_owner, signer) = match program_checksum.is_some() {
+            false => (None, None),
             true => match self.owner_map().get_confirmed(&(program_id, edition))? {
-                Some(owner) => Some(owner.address()),
+                Some(owner) => (owner.legacy_address(), owner.identity_owner()),
                 None => bail!("Failed to get the owner for program '{program_id}' (edition {edition})"),
             },
         };
@@ -1126,7 +1126,10 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
         }
 
         // Return the deployment.
-        Ok(Some(Deployment::new(edition, program, verifying_keys, program_checksum, program_owner)?))
+        Ok(Some(
+            Deployment::new(edition, program, verifying_keys, program_checksum, program_owner)?
+                .with_identity_owner(signer)?,
+        ))
     }
 
     /// Returns the fee for the given `transaction ID`.
@@ -1159,14 +1162,14 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
                     "Failed to get the amendment owner for '{program_id}' (edition {edition}, amendment {latest_index})"
                 );
             };
-            return Ok(Some(*owner));
+            return Ok(Some(owner.into_owned()));
         }
 
         // No amendments, retrieve from the base owner map.
         let Some(owner) = self.owner_map().get_confirmed(&(*program_id, edition))? else {
             bail!("Failed to find the Owner for program '{program_id}' (edition {edition})");
         };
-        Ok(Some(*owner))
+        Ok(Some(owner.into_owned()))
     }
 
     /// Returns the owner for the given `program ID` and `edition`.
@@ -1192,12 +1195,12 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
                     "Failed to get the amendment owner for '{program_id}' (edition {edition}, amendment {latest_index})"
                 );
             };
-            return Ok(Some(*owner));
+            return Ok(Some(owner.into_owned()));
         }
 
         // No amendments, retrieve from the base owner map.
         match self.owner_map().get_confirmed(&(*program_id, edition))? {
-            Some(owner) => Ok(Some(*owner)),
+            Some(owner) => Ok(Some(owner.into_owned())),
             None => bail!("Failed to find the Owner for program '{program_id}' (edition {edition})"),
         }
     }
@@ -1215,7 +1218,7 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
 
         // Retrieve the owner from the base deployment, ignoring any amendments.
         match self.owner_map().get_confirmed(&(*program_id, edition))? {
-            Some(owner) => Ok(Some(*owner)),
+            Some(owner) => Ok(Some(owner.into_owned())),
             None => bail!("Failed to find the Owner for program '{program_id}' (edition {edition})"),
         }
     }

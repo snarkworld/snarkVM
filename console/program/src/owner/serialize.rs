@@ -22,9 +22,24 @@ impl<N: Network> Serialize for ProgramOwner<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut owner = serializer.serialize_struct("ProgramOwner", 2)?;
-                owner.serialize_field("address", &self.address)?;
-                owner.serialize_field("signature", &self.signature)?;
+                let mut owner = serializer.serialize_struct(
+                    "ProgramOwner",
+                    if matches!(self, Self::Identity { previous: Some(_), .. }) { 4 } else { 2 },
+                )?;
+                match self {
+                    Self::Legacy(address, signature) => {
+                        owner.serialize_field("address", address)?;
+                        owner.serialize_field("signature", signature)?;
+                    }
+                    Self::Identity { genesis, signature, previous } => {
+                        owner.serialize_field("genesis", genesis)?;
+                        owner.serialize_field("identity_signature", &signature.to_string())?;
+                        if let Some((address, signature)) = previous {
+                            owner.serialize_field("address", address)?;
+                            owner.serialize_field("signature", signature)?;
+                        }
+                    }
+                }
                 owner.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -40,6 +55,26 @@ impl<'de, N: Network> Deserialize<'de> for ProgramOwner<N> {
                 // Parse the program owner from a string into a value.
                 let mut owner = serde_json::Value::deserialize(deserializer)?;
 
+                if owner.get("genesis").is_some() || owner.get("identity_signature").is_some() {
+                    let handoff = owner.get("address").is_some();
+                    if N::CREDITS_T_ACTIVATION_HEIGHT.is_none()
+                        || owner.as_object().map(|m| m.len()) != Some(if handoff { 4 } else { 2 })
+                    {
+                        return Err(de::Error::custom("Invalid identity owner"));
+                    }
+                    let genesis = DeserializeExt::take_from_value::<D>(&mut owner, "genesis")?;
+                    let text: String = DeserializeExt::take_from_value::<D>(&mut owner, "identity_signature")?;
+                    let signature = text.parse().map_err(de::Error::custom)?;
+                    let previous = if handoff {
+                        Some((
+                            DeserializeExt::take_from_value::<D>(&mut owner, "address")?,
+                            DeserializeExt::take_from_value::<D>(&mut owner, "signature")?,
+                        ))
+                    } else {
+                        None
+                    };
+                    return Ok(Self::Identity { genesis, signature, previous });
+                }
                 // Recover the program owner.
                 let owner = Self::from(
                     // Retrieve the address.

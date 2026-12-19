@@ -22,14 +22,14 @@ pub(crate) mod serialize;
 use super::*;
 use console::{
     account::{
+        IdentitySignature,
+        KemBinding,
         MlDsa65SigningKey,
         P521SigningKey,
         PrivateKey,
         Signature,
         TAddress,
-        p521_builtin_public_key,
-        sign_ml_dsa_65_builtin_call,
-        sign_p521_builtin_call,
+        ZSigningKey,
     },
     types::Address,
 };
@@ -54,13 +54,25 @@ const ML_DSA_65_VERIFY_BASE_COST: u64 = 115_000;
 const P521_VERIFY_BASE_COST: u64 = 540_000;
 const T_ADDRESS_VERIFY_PER_BYTE_COST: u64 = 30;
 const LEGACY_AUTH: u8 = 0;
-const ML_DSA_65_AUTH: u8 = 1;
-const P521_AUTH: u8 = 2;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
-const ML_DSA_65_PUBLIC_KEY_SIZE: usize = 1952;
-const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
-const P521_PUBLIC_KEY_SIZE: usize = 67;
-const P521_SIGNATURE_SIZE: usize = 132;
+
+/// The authorization scheme is revealed by the signature, independently of the identity version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinScheme {
+    Legacy,
+    MlDsa65,
+    P521,
+}
+
+impl BuiltinScheme {
+    fn authorization_size(self) -> usize {
+        match self {
+            Self::Legacy => 1 + 32 + LEGACY_SIGNATURE_SIZE,
+            Self::MlDsa65 => IdentitySignature::ML_DSA_SIZE,
+            Self::P521 => IdentitySignature::P521_SIZE,
+        }
+    }
+}
 
 /// An account in a built-in public call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,14 +137,50 @@ impl BuiltinFunction {
         }
     }
 
-    const fn finalize_cost(self) -> u64 {
+    const fn finalize_cost(self, identities: bool) -> u64 {
         match self {
-            Self::TransferIn | Self::Transfer | Self::TransferOut => TRANSFER_PUBLIC_FINALIZE_COST,
-            Self::BondValidator => BOND_VALIDATOR_FINALIZE_COST,
-            Self::BondPublic | Self::BondLegacy => BOND_PUBLIC_FINALIZE_COST,
-            Self::UnbondPublic | Self::UnbondLegacy => UNBOND_PUBLIC_FINALIZE_COST,
-            Self::ClaimUnbondPublic | Self::ClaimLegacy => CLAIM_UNBOND_PUBLIC_FINALIZE_COST,
-            Self::SetValidatorState => SET_VALIDATOR_STATE_FINALIZE_COST,
+            Self::TransferIn | Self::Transfer | Self::TransferOut => {
+                if identities {
+                    1_596
+                } else {
+                    TRANSFER_PUBLIC_FINALIZE_COST
+                }
+            }
+            Self::BondValidator => {
+                if identities {
+                    5_943
+                } else {
+                    BOND_VALIDATOR_FINALIZE_COST
+                }
+            }
+            Self::BondPublic | Self::BondLegacy => {
+                if identities {
+                    5_211
+                } else {
+                    BOND_PUBLIC_FINALIZE_COST
+                }
+            }
+            Self::UnbondPublic | Self::UnbondLegacy => {
+                if identities {
+                    11_245
+                } else {
+                    UNBOND_PUBLIC_FINALIZE_COST
+                }
+            }
+            Self::ClaimUnbondPublic | Self::ClaimLegacy => {
+                if identities {
+                    1_920
+                } else {
+                    CLAIM_UNBOND_PUBLIC_FINALIZE_COST
+                }
+            }
+            Self::SetValidatorState => {
+                if identities {
+                    859
+                } else {
+                    SET_VALIDATOR_STATE_FINALIZE_COST
+                }
+            }
             Self::ZTransfer => 100_000,
         }
     }
@@ -153,9 +201,24 @@ pub struct BuiltinBody<N: Network> {
 }
 
 impl<N: Network> BuiltinBody<N> {
-    /// Returns the minimum base fee: the storage, finalize and signature costs.
+    /// Quotes the higher of the two transparent fees when only the short identity is known.
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        let (storage, finalize, signature) = (self.storage_cost()?, self.finalize_cost()?, self.signature_cost()?);
+        match self.signer {
+            BuiltinAddress::Legacy(_) => self.minimum_base_fee_for(BuiltinScheme::Legacy),
+            BuiltinAddress::Transparent(_) => Ok(self
+                .minimum_base_fee_for(BuiltinScheme::P521)?
+                .max(self.minimum_base_fee_for(BuiltinScheme::MlDsa65)?)),
+        }
+    }
+
+    /// Quotes the exact minimum for the authorization the wallet will attach.
+    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        ensure!(
+            matches!(self.signer, BuiltinAddress::Legacy(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
+        let (storage, finalize, signature) =
+            (self.storage_cost(scheme)?, self.finalize_cost()?, self.signature_cost(scheme)?);
         storage
             .checked_add(finalize)
             .and_then(|cost| cost.checked_add(signature))
@@ -165,31 +228,29 @@ impl<N: Network> BuiltinBody<N> {
     /// Returns the storage cost: one microcredit per byte of the complete transaction.
     ///
     /// The Z payload is bounded separately. Other actions have fixed-size fields.
-    pub fn storage_cost(&self) -> Result<u64> {
+    pub fn storage_cost(&self, scheme: BuiltinScheme) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
         let extra = match self.action {
             BuiltinAction::ZTransfer { length, .. } => usize::from(length),
             _ => 0,
         };
-        Ok(u64::try_from(34 + self.to_bytes_le()?.len() + self.authorization_size() + extra)?)
+        Ok(u64::try_from(34 + self.to_bytes_le()?.len() + scheme.authorization_size() + extra)?)
     }
 
     /// Returns the finalize cost of the action, which counts toward the transaction and block spend limits.
     pub fn finalize_cost(&self) -> Result<u64> {
-        Ok(self.function()?.finalize_cost())
+        Ok(self.function()?.finalize_cost(N::CREDITS_T_ACTIVATION_HEIGHT.is_some()))
     }
 
     /// Returns the cost of checking the signature, at the price of the finalize opcode for the same scheme.
     ///
     /// Nodes check the signature with the other transactions before finalize, so it adds nothing to the spend limits.
-    pub fn signature_cost(&self) -> Result<u64> {
+    pub fn signature_cost(&self, scheme: BuiltinScheme) -> Result<u64> {
         let message_size = u64::try_from(CALL_DOMAIN.len() + self.to_bytes_le()?.len())?;
-        let (base_cost, per_byte_cost) = match self.signer {
-            BuiltinAddress::Legacy(_) => (LEGACY_VERIFY_BASE_COST, LEGACY_VERIFY_PER_BYTE_COST),
-            BuiltinAddress::Transparent(address) if address.is_ml_dsa_65() => {
-                (ML_DSA_65_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST)
-            }
-            BuiltinAddress::Transparent(_) => (P521_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST),
+        let (base_cost, per_byte_cost) = match scheme {
+            BuiltinScheme::Legacy => (LEGACY_VERIFY_BASE_COST, LEGACY_VERIFY_PER_BYTE_COST),
+            BuiltinScheme::MlDsa65 => (ML_DSA_65_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST),
+            BuiltinScheme::P521 => (P521_VERIFY_BASE_COST, T_ADDRESS_VERIFY_PER_BYTE_COST),
         };
         Ok(per_byte_cost
             .checked_mul(message_size)
@@ -241,27 +302,11 @@ impl<N: Network> BuiltinBody<N> {
                 Ok(BuiltinFunction::ZTransfer)
             }
             (_, Legacy(_)) => bail!("Built-in staking requires a transparent signer"),
-            (BondValidator { .. }, Transparent(address)) => {
-                ensure!(
-                    address.is_ml_dsa_65() || (N::CREDITS_T_STAKING_HEIGHT.is_some() && address.is_p521()),
-                    "Unsupported validator signing scheme"
-                );
-                Ok(BuiltinFunction::BondValidator)
-            }
+            (BondValidator { .. }, Transparent(_)) => Ok(BuiltinFunction::BondValidator),
             (BondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::BondPublic),
             (UnbondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::UnbondPublic),
             (ClaimUnbondPublic { .. }, Transparent(_)) => Ok(BuiltinFunction::ClaimUnbondPublic),
             (SetValidatorState { .. }, Transparent(_)) => Ok(BuiltinFunction::SetValidatorState),
-        }
-    }
-
-    fn authorization_size(&self) -> usize {
-        1 + match self.signer {
-            BuiltinAddress::Legacy(_) => 32 + LEGACY_SIGNATURE_SIZE,
-            BuiltinAddress::Transparent(address) if address.as_bytes()[0] == ML_DSA_65_AUTH => {
-                ML_DSA_65_PUBLIC_KEY_SIZE + ML_DSA_65_SIGNATURE_SIZE
-            }
-            BuiltinAddress::Transparent(_) => P521_PUBLIC_KEY_SIZE + P521_SIGNATURE_SIZE,
         }
     }
 
@@ -283,16 +328,9 @@ impl<N: Network> BuiltinBody<N> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MlDsa65Authorization {
-    public_key: [u8; ML_DSA_65_PUBLIC_KEY_SIZE],
-    signature: [u8; ML_DSA_65_SIGNATURE_SIZE],
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum BuiltinAuthorization<N: Network> {
     Legacy(Signature<N>),
-    MlDsa65(Box<MlDsa65Authorization>),
-    P521 { public_key: [u8; P521_PUBLIC_KEY_SIZE], signature: [u8; P521_SIGNATURE_SIZE] },
+    Transparent(IdentitySignature),
 }
 
 /// A built-in public call with one authorization for the action and its fees.
@@ -314,35 +352,48 @@ impl<N: Network> SignedBuiltin<N> {
 
     /// Signs a public call from a P-521 transparent account.
     pub fn sign_p521(body: BuiltinBody<N>, key: &P521SigningKey) -> Result<Self> {
-        body.validate()?;
-        let public_key = p521_builtin_public_key(key);
-        ensure!(
-            body.signer == BuiltinAddress::Transparent(TAddress::from_p521_public_key(&public_key)?),
-            "P-521 key does not match the signer"
-        );
-        let signature = sign_p521_builtin_call(key, &body.to_bytes_le()?)?;
-        Ok(Self { body, z_transfer: None, authorization: BuiltinAuthorization::P521 { public_key, signature } })
+        Self::sign_identity(body, ZSigningKey::P521(key), KemBinding::NONE)
     }
 
-    /// Signs a public call from an ML-DSA-65 transparent account.
     pub fn sign_ml_dsa_65(body: BuiltinBody<N>, key: &MlDsa65SigningKey) -> Result<Self> {
+        Self::sign_identity(body, ZSigningKey::MlDsa65(key), KemBinding::NONE)
+    }
+
+    /// The wallet needs only the public KEM commitment when signing.
+    pub fn sign_identity(body: BuiltinBody<N>, key: ZSigningKey<'_>, kem: KemBinding) -> Result<Self> {
         body.validate()?;
-        let public_key = key.public_key();
         ensure!(
-            body.signer == BuiltinAddress::Transparent(TAddress::from_ml_dsa_65_public_key(&public_key)?),
-            "ML-DSA-65 key does not match the signer"
+            body.signer == BuiltinAddress::Transparent(TAddress::from_signer(key, kem)),
+            "Key does not match signer"
         );
-        let signature = sign_ml_dsa_65_builtin_call(key, &body.to_bytes_le()?)?;
-        Ok(Self {
-            body,
-            z_transfer: None,
-            authorization: BuiltinAuthorization::MlDsa65(Box::new(MlDsa65Authorization { public_key, signature })),
-        })
+        let signature = IdentitySignature::sign_builtin(key, kem, &body.to_bytes_le()?)?;
+        let signed = Self { body, z_transfer: None, authorization: BuiltinAuthorization::Transparent(signature) };
+        signed.check_scheme()?;
+        Ok(signed)
+    }
+
+    pub fn scheme(&self) -> BuiltinScheme {
+        match &self.authorization {
+            BuiltinAuthorization::Legacy(_) => BuiltinScheme::Legacy,
+            BuiltinAuthorization::Transparent(sig) if sig.is_ml_dsa_65() => BuiltinScheme::MlDsa65,
+            BuiltinAuthorization::Transparent(_) => BuiltinScheme::P521,
+        }
+    }
+
+    fn check_scheme(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.body.action, BuiltinAction::BondValidator { .. })
+                || self.scheme() == BuiltinScheme::MlDsa65
+                || N::CREDITS_T_STAKING_HEIGHT.is_some(),
+            "Unsupported validator signing scheme"
+        );
+        Ok(())
     }
 
     /// Verifies the intent and its authorization. Inclusion checks use the candidate ledger state.
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
+        self.check_scheme()?;
         self.check_z_payload()?;
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {
@@ -352,11 +403,8 @@ impl<N: Network> SignedBuiltin<N> {
                 );
                 Ok(())
             }
-            (BuiltinAuthorization::MlDsa65(auth), BuiltinAddress::Transparent(address)) => {
-                address.verify_ml_dsa_65_builtin_call(&auth.public_key, &self.body.to_bytes_le()?, &auth.signature)
-            }
-            (BuiltinAuthorization::P521 { public_key, signature }, BuiltinAddress::Transparent(address)) => {
-                address.verify_p521_builtin_call(public_key, &self.body.to_bytes_le()?, signature)
+            (BuiltinAuthorization::Transparent(sig), BuiltinAddress::Transparent(address)) => {
+                sig.verify_builtin(address, &self.body.to_bytes_le()?)
             }
             _ => bail!("Built-in authorization does not match the signer kind"),
         }

@@ -2066,7 +2066,7 @@ constructor:
 
     let stack = vm.process().get_stack("test_program_1.aleo").unwrap();
     assert!(stack.program_owner().is_some());
-    assert_eq!(stack.program_owner().unwrap(), caller_address);
+    assert_eq!(stack.program_owner().as_ref(), Some(&Literal::Address(caller_address)));
 }
 
 #[test]

@@ -23,6 +23,7 @@ use snarkvm_ledger_block::{
     BuiltinAction,
     BuiltinAddress,
     BuiltinBody,
+    BuiltinScheme,
     ConfirmedTransaction,
     SignedBuiltin,
     Transaction,
@@ -38,7 +39,7 @@ type CurrentTransaction = Transaction<CurrentNetwork>;
 
 const LEGACY_TEST_KEY_SEED: u64 = 3;
 const LEGACY_SIGNATURE_RNG_SEED: u64 = 0x416c_656f;
-const GOLDEN_RECIPIENT: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
+const GOLDEN_RECIPIENT: &str = "aleo1qpyp8ntg4a6zxtgv3pyfmf7cj052trnwyqtasz8w4j2wscs78pr0p96mglpdx93kxguf6ea69f9mdg4sz96qzqkax93nduyclvejhs5v2rs0vg";
 
 fn hex(bytes: &[u8]) -> String {
     let digits = b"0123456789abcdef";
@@ -58,18 +59,54 @@ fn expected_base_fee(
     wire_len: usize,
 ) -> Result<u64> {
     let finalize_cost = match function {
-        "transfer_in" | "transfer" | "transfer_out" => 1_305,
-        "bond_validator" => 4_702,
-        "bond_public" | "bond_legacy" => 4_102,
-        "unbond_public" | "unbond_legacy" => 9_397,
-        "claim_unbond_public" | "claim_legacy" => 1_735,
-        "set_validator_state" => 714,
+        "transfer_in" | "transfer" | "transfer_out" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                1_596
+            } else {
+                1_305
+            }
+        }
+        "bond_validator" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                5_943
+            } else {
+                4_702
+            }
+        }
+        "bond_public" | "bond_legacy" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                5_211
+            } else {
+                4_102
+            }
+        }
+        "unbond_public" | "unbond_legacy" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                11_245
+            } else {
+                9_397
+            }
+        }
+        "claim_unbond_public" | "claim_legacy" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                1_920
+            } else {
+                1_735
+            }
+        }
+        "set_validator_state" => {
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+                859
+            } else {
+                714
+            }
+        }
         _ => bail!("Unknown built-in function '{function}'"),
     };
     let message_len = u64::try_from(b"aleo/builtin/v1".len() + body_len)?;
     let signature_cost = match signer {
         BuiltinAddress::Legacy(_) => 40_000 + 75 * message_len,
-        BuiltinAddress::Transparent(address) if address.is_ml_dsa_65() => 115_000 + 30 * message_len,
+        BuiltinAddress::Transparent(_) if wire_len - body_len == 34 + 5295 => 115_000 + 30 * message_len,
         BuiltinAddress::Transparent(_) => 540_000 + 30 * message_len,
     } / 25;
     Ok(u64::try_from(wire_len)? + finalize_cost + signature_cost)
@@ -165,8 +202,17 @@ fn golden_legacy_transfer_in() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(body.intent_field()?, intent);
     assert_eq!(
-        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.minimum_base_fee()?),
-        (421, 1_305, 2_323, 4_049)
+        (
+            body.storage_cost(BuiltinScheme::Legacy)?,
+            body.finalize_cost()?,
+            body.signature_cost(BuiltinScheme::Legacy)?,
+            body.minimum_base_fee()?
+        ),
+        if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+            (421, 1_596, 2_323, 4_340)
+        } else {
+            (421, 1_305, 2_323, 4_049)
+        }
     );
     let signed = SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED))?;
     let signed_wire = [unsigned, authorization.clone()].concat();
@@ -302,26 +348,44 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let transaction = CurrentTransaction::from_builtin(transfer)?;
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 1);
-    assert_eq!(wire.len(), 493);
+    assert_eq!(wire.len(), 526);
     assert_eq!(
-        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.base_fee),
-        (493, 1_305, 21_928, 23_726)
+        (
+            body.storage_cost(BuiltinScheme::P521)?,
+            body.finalize_cost()?,
+            body.signature_cost(BuiltinScheme::P521)?,
+            body.base_fee
+        ),
+        if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+            (526, 1_596, 21_928, 24_050)
+        } else {
+            (526, 1_305, 21_928, 23_759)
+        }
     );
     assert_eq!(wire[293], 2);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
 
     body.signer = BuiltinAddress::Transparent(ml_dsa_address);
     body.action = BuiltinAction::Transfer { recipient: legacy, amount: 100_000_000 };
-    body.base_fee = body.minimum_base_fee()?;
+    body.base_fee = body.minimum_base_fee_for(BuiltinScheme::MlDsa65)?;
     assert!(SignedBuiltin::sign_p521(body.clone(), &p521).is_err());
     let transfer_out = SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa)?;
     let transaction = CurrentTransaction::from_builtin(transfer_out)?;
     let wire = transaction.to_bytes_le()?;
     assert_eq!(wire[69], 2);
-    assert_eq!(wire.len(), 5_522);
+    assert_eq!(wire.len(), 5_555);
     assert_eq!(
-        (body.storage_cost()?, body.finalize_cost()?, body.signature_cost()?, body.base_fee),
-        (5_522, 1_305, 4_889, 11_716)
+        (
+            body.storage_cost(BuiltinScheme::MlDsa65)?,
+            body.finalize_cost()?,
+            body.signature_cost(BuiltinScheme::MlDsa65)?,
+            body.base_fee
+        ),
+        if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+            (5_555, 1_596, 4_889, 12_040)
+        } else {
+            (5_555, 1_305, 4_889, 11_749)
+        }
     );
     assert_eq!(wire[260], 1);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
@@ -462,7 +526,8 @@ fn staking_arguments_and_authorization_are_canonical() -> Result<()> {
                 assert!(SignedBuiltin::sign_p521(body.clone(), &p521).is_err());
                 continue;
             }
-            body.base_fee = body.minimum_base_fee()?;
+            body.base_fee =
+                body.minimum_base_fee_for(if is_p521 { BuiltinScheme::P521 } else { BuiltinScheme::MlDsa65 })?;
             assert_eq!(body.function_name()?, name);
             let expected_body = [
                 &[1, 1, 0][..],
@@ -487,7 +552,7 @@ fn staking_arguments_and_authorization_are_canonical() -> Result<()> {
             };
             let transaction = CurrentTransaction::from_builtin(signed)?;
             let wire = transaction.to_bytes_le()?;
-            assert_eq!(wire.len(), 34 + expected_body.len() + if is_p521 { 200 } else { 5262 });
+            assert_eq!(wire.len(), 34 + expected_body.len() + if is_p521 { 233 } else { 5295 });
             assert_eq!(body.base_fee, expected_base_fee(name, body.signer, expected_body.len(), wire.len())?);
             assert_eq!(&wire[34..34 + expected_body.len()], expected_body);
             assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
@@ -581,13 +646,15 @@ fn legacy_delegation_encoding_and_signer_directions() -> Result<()> {
         body.action = action;
         for (signer, signer_kind, signer_bytes, auth_size) in [
             (BuiltinAddress::Legacy(legacy), 0, legacy_bytes.as_slice(), 161),
-            (BuiltinAddress::Transparent(p521_address), 1, p521_address.as_bytes(), 200),
-            (BuiltinAddress::Transparent(validator), 1, validator.as_bytes(), 5262),
+            (BuiltinAddress::Transparent(p521_address), 1, p521_address.as_bytes(), 233),
+            (BuiltinAddress::Transparent(validator), 1, validator.as_bytes(), 5295),
         ] {
             body.signer = signer;
             let sign = |body| match signer {
                 BuiltinAddress::Legacy(_) => SignedBuiltin::sign_legacy(body, &legacy_key, &mut TestRng::from_seed(1)),
-                BuiltinAddress::Transparent(address) if address.is_p521() => SignedBuiltin::sign_p521(body, &p521),
+                BuiltinAddress::Transparent(address) if address == p521_address => {
+                    SignedBuiltin::sign_p521(body, &p521)
+                }
                 BuiltinAddress::Transparent(_) => SignedBuiltin::sign_ml_dsa_65(body, &ml_dsa),
             };
             let body_len = 121 + arguments.len() + signer_bytes.len();
@@ -647,7 +714,7 @@ fn legacy_delegation_encoding_and_signer_directions() -> Result<()> {
 
             assert_eq!(body.function_name()?, name);
             assert_eq!(body.to_bytes_le()?, expected_body);
-            assert_eq!(body.minimum_base_fee()?, body.base_fee);
+            assert_eq!(body.minimum_base_fee_for(sign(body.clone())?.scheme())?, body.base_fee);
             assert_eq!(BuiltinBody::from_bytes_le(&expected_body)?, body);
             let mut extra_body_byte = expected_body.clone();
             extra_body_byte.push(0);

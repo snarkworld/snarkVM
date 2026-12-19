@@ -105,7 +105,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // with `Transaction::from_deployment`, which checks both, so the builder must check them too.
         ensure!(owner.verify(*deployment_id), "Invalid owner signature for frozen deployment '{id}'");
         if let Some(program_owner) = deployment.program_owner() {
-            ensure!(program_owner == owner.address(), "Frozen deployment '{id}' has a mismatched program owner");
+            ensure!(
+                Some(program_owner) == owner.legacy_address(),
+                "Frozen deployment '{id}' has a mismatched program owner"
+            );
         }
 
         // The fee amount: at least the frozen minimum (storage, synthesis and namespace terms).

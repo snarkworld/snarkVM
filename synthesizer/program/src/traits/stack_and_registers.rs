@@ -127,10 +127,10 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
 
     /// Returns the program owner.
     /// The program owner should only be set for programs that are deployed after `ConsensusVersion::V9` is active.
-    fn program_owner(&self) -> &Option<Address<N>>;
+    fn program_owner(&self) -> &Option<Literal<N>>;
 
     /// Sets the program owner.
-    fn set_program_owner(&mut self, program_owner: Option<Address<N>>);
+    fn set_program_owner(&mut self, program_owner: Option<Literal<N>>);
 
     /// Returns the external stack for the given program ID.
     fn get_external_stack(&self, program_id: &ProgramID<N>) -> Result<Arc<Self>>;

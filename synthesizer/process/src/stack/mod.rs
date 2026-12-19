@@ -345,7 +345,7 @@ pub struct Stack<N: Network> {
     /// The number of amendments applied to the current program edition.
     program_amendment_count: u64,
     /// The program owner.
-    program_owner: Option<Address<N>>,
+    program_owner: Option<Literal<N>>,
 }
 
 impl<N: Network> Stack<N> {
@@ -477,6 +477,13 @@ impl<N: Network> Stack<N> {
             self.get_minimum_number_of_calls(function.name())?;
         }
         Ok(())
+    }
+
+    /// Returns whether a constructor, finalize scope, or view requires identity activation.
+    pub fn uses_identities(&self) -> bool {
+        self.constructor_types.read().as_ref().is_some_and(|types| types.uses_identities)
+            || self.finalize_types.read().values().any(|types| types.uses_identities)
+            || self.view_types.read().values().any(|types| types.uses_identities)
     }
 
     /// Returns the constructor types for the program.

@@ -45,7 +45,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
 
         // Finalize the deployment based on its version.
         match version {
-            DeploymentVersion::V1 | DeploymentVersion::V2 => {
+            DeploymentVersion::V1 | DeploymentVersion::V2 | DeploymentVersion::V4 => {
                 // Compute the program stack.
                 let mut stack = Stack::new(self.process, deployment.program()).into_indexed(
                     Some((*deploy_program_id, deployment.edition())),
@@ -55,7 +55,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                 timing_event!("Compute the stack");
 
                 // Set the program owner.
-                stack.set_program_owner(deployment.program_owner());
+                stack.set_program_owner(deployment.owner_literal());
 
                 // Insert all verifying keys (unified: functions + records).
                 for (function_name, (verifying_key, _)) in deployment.verifying_keys() {
@@ -163,7 +163,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                 // Set the amendment count for this edition.
                 stack.set_program_amendment_count(amendment_count);
                 // Set the program owner to the existing owner.
-                stack.set_program_owner(*existing_stack.program_owner());
+                stack.set_program_owner(existing_stack.program_owner().clone());
 
                 // Insert all verifying keys (unified: functions + records).
                 for (name, (verifying_key, _)) in deployment.verifying_keys() {

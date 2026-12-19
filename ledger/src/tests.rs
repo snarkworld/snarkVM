@@ -481,7 +481,8 @@ finalize foo:
             .unwrap();
         let insufficient_fee = ledger.vm.execute_fee_authorization(insufficient_fee_authorization, None, rng).unwrap();
         let insufficient_fee_transaction =
-            Transaction::from_deployment(*transaction.owner().unwrap(), deployment.clone(), insufficient_fee).unwrap();
+            Transaction::from_deployment(transaction.owner().unwrap().clone(), deployment.clone(), insufficient_fee)
+                .unwrap();
         assert!(ledger.check_transaction_basic(&insufficient_fee_transaction, None, rng).is_err());
     }
 }
@@ -1371,7 +1372,7 @@ function create_duplicate_record:
 
         // Extract the deployment and owner.
         let deployment = transaction.deployment().unwrap().clone();
-        let owner = *transaction.owner().unwrap();
+        let owner = transaction.owner().unwrap().clone();
 
         // Create a new fee for the execution.
         let fee_authorization = ledger
@@ -4030,9 +4031,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             _ => bail!("Invalid account balance"),
         }
     };
-    let transparent_key = |address: TAddress| -> Result<Plaintext<CurrentNetwork>> {
-        format!("[{}]", address.as_bytes().iter().map(|byte| format!("{byte}u8")).join(", ")).parse()
-    };
+    let transparent_key = |address: TAddress| -> Result<Plaintext<CurrentNetwork>> { address.to_string().parse() };
 
     while ledger.latest_height() < activation - 2 {
         let block = prepare(vec![], rng)?;
@@ -4063,8 +4062,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         .filter(|op| matches!(op, FinalizeOperation::InitializeMapping(_)))
         .collect::<Vec<_>>();
     let schema = ledger.get_program(credits_t)?;
-    let expected_mappings =
-        ["account", "bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
+    let expected_mappings = ["bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
     assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
     assert!(!ledger.vm.process().contains_program(&credits_t));
     let expected_initializers = schema
@@ -4080,7 +4078,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     assert_eq!(initializers, expected_initializers);
     for transparent in [p521_first_address, pq_first_address] {
-        assert_eq!(balance(&ledger, credits_t, &transparent_key(transparent)?)?, 100 * CREDIT);
+        assert_eq!(balance(&ledger, ProgramID::credits(), &transparent_key(transparent)?)?, 100 * CREDIT);
     }
     assert_eq!(ledger.get_confirmed_transaction(p521_in_tx.id())?.id(), p521_in_tx.id());
 
@@ -4169,19 +4167,22 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         let payout_key = Plaintext::from(Literal::Address(legacy_recipient));
         assert_eq!(balance(ledger, ProgramID::credits(), &payout_key)?, 2 * CREDIT);
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(p521_first_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(p521_first_address)?)?,
             90 * CREDIT - fee(&p521_transfer)?
         );
-        assert_eq!(balance(ledger, credits_t, &transparent_key(pq_first_address)?)?, 90 * CREDIT - fee(&pq_transfer)?);
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(p521_second_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(pq_first_address)?)?,
+            90 * CREDIT - fee(&pq_transfer)?
+        );
+        assert_eq!(
+            balance(ledger, ProgramID::credits(), &transparent_key(p521_second_address)?)?,
             9 * CREDIT - fee(&p521_out)? - fee(&self_transfer)?
         );
         assert_eq!(
-            balance(ledger, credits_t, &transparent_key(pq_second_address)?)?,
+            balance(ledger, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
             9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
         );
-        assert_eq!(balance(ledger, credits_t, &transparent_key(unpayable_address)?)?, 0);
+        assert_eq!(balance(ledger, ProgramID::credits(), &transparent_key(unpayable_address)?)?, 0);
     }
 
     // Built-in transactions have no count limit of their own.
@@ -4207,7 +4208,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         assert_eq!(reopened.get_program(credits_t)?, schema);
         assert_eq!(reopened.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
         assert_eq!(
-            balance(&reopened, credits_t, &transparent_key(pq_second_address)?)?,
+            balance(&reopened, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
             9 * CREDIT - fee(&pq_out)? - fee(&rejected)?
         );
     }
@@ -4216,15 +4217,142 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 
 #[cfg(feature = "dev-network")]
 #[test]
-fn test_z_pool_settlement_and_replay() -> Result<()> {
-    use console::account::{
-        MlDsa65SigningKey,
-        P521SigningKey,
-        TAddress,
-        ZSigningKey,
-        ZViewKey,
-        p521_builtin_public_key,
+fn test_identity_program_activation_and_replay() -> Result<()> {
+    use console::account::{IdentitySignature, MlDsa65SigningKey, ZSigningKey, ZViewKey};
+
+    let rng = &mut TestRng::fixed(4054);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
+    let replay = CurrentLedger::load(ledger.latest_block(), StorageMode::new_test(None))?;
+    let activation = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing identity activation")?;
+    let key = MlDsa65SigningKey::from_seed(&[42; 32]);
+    let signer = ZSigningKey::MlDsa65(&key);
+    let destination = signer.address(&ZViewKey::generate(rng))?;
+    let owner = destination.identity();
+    let message = Value::<CurrentNetwork>::from_str("37u64")?;
+    let signature = IdentitySignature::sign_program(signer, destination.kem_binding(), &message.to_bytes_le()?)?;
+    let program = Program::<CurrentNetwork>::from_str(&format!(
+        "
+        program delivery_test.aleo;
+
+        mapping balances:
+            key as address.public;
+            value as u64.public;
+
+        function increment:
+            input r0 as u64.public;
+            add r0 1u64 into r1;
+            output r1 as u64.public;
+
+        constructor:
+            assert.eq edition 0u16;
+            lt {address} {owner} into r0;
+            assert.eq r0 true;
+            sign.verify {signature} {owner} {message} into r1;
+            assert.eq r1 true;
+            set {message} into balances[{owner}];
+        "
+    ))?;
+    assert_eq!(program, Program::from_bytes_le(&program.to_bytes_le()?)?);
+    let advance = |transactions, rng: &mut TestRng| -> Result<_> {
+        let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
+            &private_key,
+            vec![],
+            vec![],
+            transactions,
+            ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+            rng,
+        )?;
+        ledger.advance_to_next_block(&block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(block)
     };
+    while ledger.latest_height() < activation - 2 {
+        advance(vec![], rng)?;
+    }
+    let tx = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
+    let error = ledger.vm.check_transaction(&tx, None, rng).expect_err("Identity deployment before activation");
+    assert!(error.to_string().contains("Identity literals and address ordering are inactive"), "{error}");
+    advance(vec![], rng)?;
+    assert!(ledger.vm.check_transaction(&tx, None, rng).is_err());
+    let tx = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
+    ledger.vm.check_transaction(&tx, None, rng)?;
+    let block = advance(vec![tx], rng)?;
+    assert_eq!(block.height(), activation);
+    assert_eq!(block.transactions().num_accepted(), 1);
+    for chain in [&ledger, &replay] {
+        let value = chain.vm.finalize_store().get_value_confirmed(
+            *program.id(),
+            "balances".parse()?,
+            &Plaintext::from(Literal::Transparent(owner)),
+        )?;
+        assert_eq!(value.as_ref(), Some(&message));
+    }
+
+    // A handoff changes the constructor guard, preserving the program ID and its callable interface.
+    let edition = |admin: String, extra: &str| {
+        Program::<CurrentNetwork>::from_str(&format!(
+            "program identity_admin.aleo;
+        function increment:
+            input r0 as u64.public;
+            add r0 1u64 into r1;
+            output r1 as u64.public;
+        {extra}
+        constructor:
+            assert.eq program_owner {admin};"
+        ))
+    };
+    let initial = edition(address.to_string(), "")?;
+    let first = edition(owner.to_string(), "function first:")?;
+    let second = edition(owner.to_string(), "function first: function second:")?;
+    let accept = |tx: Transaction<CurrentNetwork>, rng: &mut TestRng| -> Result<()> {
+        ledger.vm.check_transaction(&tx, None, rng)?;
+        assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
+        assert_eq!(tx, Transaction::from_str(&tx.to_string())?);
+        assert_eq!(advance(vec![tx], rng)?.transactions().num_accepted(), 1);
+        Ok(())
+    };
+    accept(ledger.vm.deploy(&private_key, &initial, None, 0, None, rng)?, rng)?;
+    let wrong = PrivateKey::<CurrentNetwork>::new(rng)?;
+    let upgrade = |previous, signer, program, rng: &mut TestRng| {
+        ledger.vm.deploy_with_identity_owner(&private_key, previous, signer, destination.kem_binding(), program, rng)
+    };
+    assert!(upgrade(Some(&wrong), signer, &first, rng).is_err());
+    assert!(upgrade(None, signer, &first, rng).is_err());
+    let handoff = upgrade(Some(&private_key), signer, &first, rng)?;
+    let d = handoff.deployment().context("Missing deployment")?;
+    assert_eq!(d.identity_owner(), Some(owner));
+    let fork = console::program::ProgramOwner::authorize_identity(
+        Some(&private_key),
+        signer,
+        destination.kem_binding(),
+        ledger.latest_hash(),
+        d.to_deployment_id()?,
+        rng,
+    )?;
+    let other = Transaction::from_deployment(fork, d.clone(), handoff.fee_transition().context("Missing fee")?)?;
+    assert!(replay.vm.check_transaction(&other, None, rng).is_err());
+    accept(handoff, rng)?;
+    let stale = ledger.vm.deploy(&private_key, &second, None, 0, None, rng)?;
+    assert!(ledger.vm.check_transaction(&stale, None, rng).is_err());
+    let another = MlDsa65SigningKey::from_seed(&[81; 32]);
+    assert!(upgrade(None, ZSigningKey::MlDsa65(&another), &second, rng).is_err());
+    assert!(upgrade(Some(&private_key), signer, &second, rng).is_err());
+    let tx = upgrade(None, signer, &second, rng)?;
+    let id = tx.id();
+    accept(tx, rng)?;
+    for chain in [&ledger, &replay] {
+        let stored = chain.get_unconfirmed_transaction(&id)?;
+        assert_eq!(stored.owner().context("Missing owner")?.identity_owner(), Some(owner));
+        assert_eq!(chain.get_program(*initial.id())?, second);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev-network")]
+#[test]
+fn test_z_pool_settlement_and_replay() -> Result<()> {
+    use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, ZSigningKey, ZViewKey};
     use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin, ZInput, ZTransfer};
     use snarkvm_synthesizer::{CREDITS_T_PROGRAM_ID, program::FinalizeGlobalState};
     type N = CurrentNetwork;
@@ -4242,12 +4370,11 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
     let bv = ZViewKey::generate(rng);
     let az = a.address(&av)?;
     let bz = b.address(&bv)?;
-    let at = TAddress::from_ml_dsa_65_public_key(&alice.public_key())?;
-    let bt = TAddress::from_p521_public_key(&p521_builtin_public_key(&bob))?;
-    let t_key = |addr: TAddress| -> Result<Plaintext<N>> {
-        format!("[{}]", addr.as_bytes().iter().map(|byte| format!("{byte}u8")).join(", ")).parse()
-    };
+    let at = az.identity();
+    let bt = bz.identity();
+    let t_key = |addr: TAddress| -> Result<Plaintext<N>> { addr.to_string().parse() };
     let value = |store: &CurrentLedger, mapping: &str, key: &Plaintext<N>| -> Result<u64> {
+        let program = if mapping == "account" { ProgramID::credits() } else { program };
         match store.vm.finalize_store().get_value_confirmed(program, mapping.parse()?, key)? {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(v), _))) => Ok(*v),
             None => Ok(0),
@@ -4296,11 +4423,49 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
         Ok(ratified)
     };
 
-    while ledger.latest_height() < activation - 3 {
+    while ledger.latest_height() < activation - 5 {
         let block = prepare(vec![], rng)?;
         ledger.advance_to_next_block(&block)?;
         replay.advance_to_next_block(&block)?;
     }
+    // Mint a genuine legacy note and spend it through the unchanged credits circuit.
+    let amount = Value::<N>::from_str("50000000u64")?;
+    let legacy = Value::from(Literal::Address(address));
+    let mint = ledger.vm.execute(
+        &private_key,
+        ("credits.aleo", "transfer_public_to_private"),
+        [legacy.clone(), amount.clone()].iter(),
+        None,
+        0,
+        None,
+        rng,
+    )?;
+    let commitment = *mint.commitments().next().context("Missing legacy commitment")?;
+    verify_and_apply(&prepare(vec![mint], rng)?, rng)?;
+    let view = ViewKey::try_from(&private_key)?;
+    let find = || -> Result<_> {
+        Ok(ledger.find_records(&view, RecordsFilter::SlowUnspent(private_key))?.find(|(cm, _)| *cm == commitment))
+    };
+    let (_, record) = find()?.context("Missing unspent legacy record")?;
+    let exit = |recipient, rng: &mut TestRng| {
+        ledger.vm.execute(
+            &private_key,
+            ("credits.aleo", "transfer_private_to_public"),
+            [Value::Record(record.clone()), recipient, amount.clone()].iter(),
+            None,
+            0,
+            None,
+            rng,
+        )
+    };
+    assert!(exit(Value::from(Literal::Transparent(at)), rng).is_err());
+    let exit = exit(legacy, rng)?;
+    let legacy_key = Plaintext::from(Literal::Address(address));
+    let prior = value(&ledger, "account", &legacy_key)?;
+    verify_and_apply(&prepare(vec![exit.clone()], rng)?, rng)?;
+    assert!(find()?.is_none());
+    assert!(ledger.check_transaction_basic(&exit, None, rng).is_err());
+    assert_eq!(value(&ledger, "account", &legacy_key)?, prior + 50_000_000 - fee(&exit)?);
     let fund = |recipient, salt, rng: &mut TestRng| -> Result<Transaction<N>> {
         let mut body = BuiltinBody {
             network: N::ID,
@@ -4318,15 +4483,29 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
     };
     verify_and_apply(&prepare(vec![fund(at, 1, rng)?, fund(bt, 2, rng)?], rng)?, rng)?;
     let authorize = |transfer: ZTransfer<N>, key: ZSigningKey<'_>, salt| -> Result<Transaction<N>> {
-        let signed = transfer.sign(genesis.hash(), ledger.latest_state_root(), activation + 30, 1, [salt; 32], key)?;
+        let signed = transfer.sign(
+            genesis.hash(),
+            ledger.latest_state_root(),
+            activation + 30,
+            1,
+            [salt; 32],
+            key,
+            key.address(if matches!(key, ZSigningKey::P521(_)) { &bv } else { &av })?.kem_binding(),
+        )?;
         let tx = Transaction::from_builtin(signed)?;
         let bytes = tx.to_bytes_le()?;
         assert_eq!(Transaction::<N>::from_bytes_le(&bytes)?, tx);
         assert_eq!(tx.to_string().parse::<Transaction<N>>()?, tx);
-        assert_eq!(tx.builtin().context("Missing call")?.body.storage_cost()?, bytes.len() as u64);
+        let call = tx.builtin().context("Missing call")?;
+        assert_eq!(call.body.storage_cost(call.scheme())?, bytes.len() as u64);
         Ok(tx)
     };
-    let deposit = ZTransfer::shield(genesis.hash(), &az, 10_000_000, rng)?;
+    let mut request = console::program::DeliveryRequest::<N>::new(&az)?;
+    let recipient = request.address_input(&az.to_string())?;
+    assert_eq!(recipient, Value::from(Literal::Transparent(at)));
+    assert!(request.address_input(&address.to_string()).is_err());
+    let deposit =
+        ZTransfer::prove_request(genesis.hash(), None, 10_000_000, 0, &[(recipient, 10_000_000)], &request, rng)?;
     let input = deposit.outputs()[0].clone();
     let shield = authorize(deposit, a, 3)?;
     assert!(ledger.check_transaction_basic(&shield, None, rng).is_err());
@@ -4340,9 +4519,19 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
     let mut history = vec![input.commitment];
     let opening = input.open(genesis.hash(), &az, &av)?;
     let note = ZInput::from_history(opening, &history)?;
-    let transfer = ZTransfer::pay(genesis.hash(), &note, &bz, 4_000_000, &az, rng)?;
+    let payee = request.address_input(&bt.to_string())?;
+    assert!(
+        ZTransfer::prove_request(genesis.hash(), Some(&note), 0, 0, &[(payee.clone(), 4_000_000)], &request, rng)
+            .is_err()
+    );
+    request.add_destination(bz.clone())?;
+    let transfer = ZTransfer::prove_request(genesis.hash(), Some(&note), 0, 0, &[(payee, 4_000_000)], &request, rng)?;
     let outputs = transfer.outputs().to_vec();
     let pay = authorize(transfer, a, 4)?;
+    let bytes = pay.to_bytes_le()?;
+    for address in [&az, &bz] {
+        assert!(!bytes.windows(address.view_public_key().len()).any(|w| w == address.view_public_key()));
+    }
     let conflict = ZTransfer::unshield(genesis.hash(), &note, rng)?;
     let competing = authorize(conflict.clone(), a, 5)?;
     let later = authorize(conflict, a, 6)?;

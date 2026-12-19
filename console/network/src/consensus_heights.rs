@@ -103,6 +103,9 @@ pub enum ConsensusVersion {
     /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///      Increases the maximum number of array elements to 8192.
     V25 = 25,
+    /// Prices address and signature operands at their largest enabled representation.
+    #[cfg(feature = "dev-network")]
+    V26 = 26,
 }
 
 impl ToBytes for ConsensusVersion {
@@ -140,12 +143,19 @@ impl FromBytes for ConsensusVersion {
             23 => Ok(Self::V23),
             24 => Ok(Self::V24),
             25 => Ok(Self::V25),
+            #[cfg(feature = "dev-network")]
+            26 => Ok(Self::V26),
             _ => Err(io_error("Invalid consensus version")),
         }
     }
 }
 
 impl ConsensusVersion {
+    /// Whether the fee schedule includes the native identity layout.
+    pub fn prices_identities(self) -> bool {
+        cfg!(feature = "dev-network") && self > Self::V25
+    }
+
     pub fn latest() -> Self {
         last::<ConsensusVersion>().expect("At least one ConsensusVersion should be defined.")
     }
@@ -191,6 +201,8 @@ pub const MAINNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V23, 24_602_000),
     (ConsensusVersion::V24, u32::MAX),
     (ConsensusVersion::V25, u32::MAX),
+    #[cfg(feature = "dev-network")]
+    (ConsensusVersion::V26, u32::MAX),
 ];
 
 /// The consensus version heights for `TestnetV0`.
@@ -223,6 +235,8 @@ pub const TESTNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     // Estimated activation: December 9, 2026 at ~05:08 UTC (December 8 at 9:08 PM PST)
     (ConsensusVersion::V24, 22_366_000),
     (ConsensusVersion::V25, u32::MAX),
+    #[cfg(feature = "dev-network")]
+    (ConsensusVersion::V26, u32::MAX),
 ];
 
 /// The consensus version heights when the `dev-network` feature is enabled.
@@ -255,6 +269,8 @@ pub const TEST_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CONSENSU
     (ConsensusVersion::V23, 26),
     (ConsensusVersion::V24, 27),
     (ConsensusVersion::V25, 28),
+    #[cfg(feature = "dev-network")]
+    (ConsensusVersion::V26, 120),
 ];
 
 /// Asserts that the given consensus version heights are well-formed.
@@ -296,6 +312,15 @@ pub(crate) fn load_test_consensus_heights_inner(
     // If version heights have been specified, verify and return them.
     match consensus_version_heights {
         Some(height_string) => {
+            #[cfg(feature = "dev-network")]
+            let height_string = if height_string.split(',').count() == NUM_CONSENSUS_VERSIONS - 1 {
+                let last = height_string.rsplit(',').next().and_then(|x| x.trim().parse::<u32>().ok());
+                let activation = TEST_CONSENSUS_VERSION_HEIGHTS[NUM_CONSENSUS_VERSIONS - 1].1;
+                let height = if last.is_some_and(|h| h < activation) { activation } else { u32::MAX };
+                format!("{height_string},{height}")
+            } else {
+                height_string
+            };
             let parsing_error = format!("Expected exactly {NUM_CONSENSUS_VERSIONS} ConsensusVersion heights.");
             // Parse the heights from the environment variable.
             let parsed_test_consensus_heights: [u32; NUM_CONSENSUS_VERSIONS] = height_string
@@ -763,6 +788,16 @@ mod tests {
             heights[*index] = *height;
         }
         heights.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn test_consensus_heights_legacy_dev_schedule() {
+        let schedule = test_heights_string(&[]);
+        let (legacy, _) = schedule.rsplit_once(',').expect("At least two scheduled versions");
+        let heights = load_test_consensus_heights_inner(Some(legacy.to_string()));
+        assert_eq!(heights, TEST_CONSENSUS_VERSION_HEIGHTS);
+        assert_eq!(heights.last().map(|(_, height)| *height), MainnetV0::CREDITS_T_ACTIVATION_HEIGHT);
     }
 
     /// Ensure that a decreasing height is rejected.

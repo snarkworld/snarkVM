@@ -99,7 +99,7 @@ impl<N: Network> BuiltinAddress<N> {
     }
 
     fn from_canonical_string(encoded: &str) -> Result<Self> {
-        let address = if encoded.starts_with("aleot1") {
+        let address = if encoded.len() == TAddress::TEXT_LENGTH {
             Self::Transparent(encoded.parse()?)
         } else {
             Self::Legacy(encoded.parse()?)
@@ -112,7 +112,7 @@ impl<N: Network> BuiltinAddress<N> {
 impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
-        let mut authorization = Vec::with_capacity(body.authorization_size());
+        let mut authorization = Vec::with_capacity(self.scheme().authorization_size());
         self.authorization.write_le(body.signer, &mut authorization)?;
         let mut fields = json!({
             "function": body.function_name()?,
@@ -195,10 +195,11 @@ impl<N: Network> SignedBuiltin<N> {
             return Err(de::Error::custom("Built-in function does not match the address kinds"));
         }
         let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut value, "authorization")?;
-        if bytes.len() != body.authorization_size() {
+        let mut reader = bytes.as_slice();
+        let authorization = BuiltinAuthorization::read_le(body.signer, &mut reader).map_err(de::Error::custom)?;
+        if !reader.is_empty() {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
-        let authorization = BuiltinAuthorization::read_le(body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
         Ok(Self { body, authorization, z_transfer })
     }
 }

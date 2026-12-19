@@ -21,6 +21,7 @@ mod string;
 
 use crate::Transaction;
 use console::{
+    account::TAddress,
     network::prelude::*,
     program::{Address, Identifier, ProgramID},
     types::{Field, U8},
@@ -41,11 +42,10 @@ pub struct Deployment<N: Network> {
     /// Before the migration height where this feature is enabled, the checksum will **not** be allowed.
     /// After the migration height where this feature is enabled, the checksum will be required.
     program_checksum: Option<[U8<N>; 32]>,
-    /// An optional owner for the program.
-    /// This field creates a backwards-compatible implicit versioning mechanism for deployments.
-    /// Before the migration height where this feature is enabled, the owner will **not** be allowed.
-    /// After the migration height where this feature is enabled, the owner will be required, except for V3 (amendment) deployments.
+    /// V2 commits to the legacy administrator. V1 and V3 omit the owner.
     program_owner: Option<Address<N>>,
+    /// V4 commits to the identity authorized to sign subsequent upgrades.
+    identity_owner: Option<TAddress>,
 }
 
 impl<N: Network> PartialEq for Deployment<N> {
@@ -53,6 +53,7 @@ impl<N: Network> PartialEq for Deployment<N> {
         self.edition == other.edition
             && self.program_checksum == other.program_checksum
             && self.program_owner == other.program_owner
+            && self.identity_owner == other.identity_owner
             && self.verifying_keys == other.verifying_keys
             && self.program == other.program
     }
@@ -70,11 +71,38 @@ impl<N: Network> Deployment<N> {
         program_owner: Option<Address<N>>,
     ) -> Result<Self> {
         // Construct the deployment.
-        let deployment = Self { edition, program, verifying_keys, program_checksum, program_owner };
+        let deployment =
+            Self { edition, program, verifying_keys, program_checksum, program_owner, identity_owner: None };
         // Ensure the deployment is ordered.
         deployment.check_is_ordered()?;
         // Return the deployment.
         Ok(deployment)
+    }
+
+    /// Includes the registered signing key in the deployment ID and fee authorization.
+    pub fn with_identity_owner(mut self, signer: Option<TAddress>) -> Result<Self> {
+        self.identity_owner = signer;
+        self.version()?;
+        Ok(self)
+    }
+
+    /// Returns the identity authorized to upgrade this program.
+    pub const fn identity_owner(&self) -> Option<TAddress> {
+        self.identity_owner
+    }
+
+    /// Checks that the signed owner and the deployment's committed owner agree.
+    pub fn check_owner(&self, owner: &console::program::ProgramOwner<N>) -> Result<()> {
+        ensure!(self.identity_owner == owner.identity_owner(), "Mismatched identity owner");
+        if let Some(address) = self.program_owner {
+            ensure!(owner.legacy_address() == Some(address), "Mismatched legacy program owner");
+        }
+        Ok(())
+    }
+
+    pub fn owner_literal(&self) -> Option<console::program::Literal<N>> {
+        use console::program::Literal;
+        self.identity_owner.map(Literal::Transparent).or_else(|| self.program_owner.map(Literal::Address))
     }
 
     /// Checks that the deployment is ordered.
@@ -379,6 +407,16 @@ impl<N: Network> Deployment<N> {
     /// Returns the implicit deployment version.
     /// This function implicitly checks that the deployment checksum and owner is well-formed.
     pub fn version(&self) -> Result<DeploymentVersion> {
+        if self.identity_owner.is_some() {
+            ensure!(
+                N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
+                    && self.edition > 0
+                    && self.program_checksum.is_some()
+                    && self.program_owner.is_none(),
+                "Invalid identity upgrade"
+            );
+            return Ok(DeploymentVersion::V4);
+        }
         match (self.program_checksum.is_some(), self.program_owner.is_some()) {
             // V1: No checksum, no owner.
             (false, false) => Ok(DeploymentVersion::V1),
@@ -406,6 +444,8 @@ pub enum DeploymentVersion {
     /// A deployment with a program checksum but without a program owner (V3).
     /// Active after consensus version >= V14. This is used for amendments.
     V3 = 3,
+    /// A dev-network upgrade with an identity owner.
+    V4 = 4,
 }
 
 #[cfg(test)]

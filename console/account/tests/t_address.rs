@@ -31,7 +31,7 @@ use snarkvm_console_account::{
 use snarkvm_console_network::MainnetV0;
 
 const PUBLIC_KEY: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
-const ADDRESS: &str = "aleot1q95me3zykv46z2nnvhvzsdgve94cvga8x0e6kcsxfmvqrpzkf37sfttyfjq7mnkcy3ztyatl77288j5smh9l33c3k6jp62z9fuhdhcxr0m370d";
+const ADDRESS: &str = "aleo1qrtg6qw4dlnmejzh7xs79qwgl8mlrtxhm0kn84kkxwsl08pjyeuj9rtjef8xwp93wth55wp6cx8v5r5ktfcq8y7qt9zcmy4nynfxcgzt0zygdn";
 
 #[test]
 fn nist_keygen_group_2_case_26() -> Result<()> {
@@ -43,10 +43,7 @@ fn nist_keygen_group_2_case_26() -> Result<()> {
     assert_eq!(address.to_string(), ADDRESS);
     assert_eq!(
         hex::encode(address.as_bytes()),
-        concat!(
-            "0169bcc444b32ba12a7365d828350cc96b8623a733f3ab62064ed80184564c7d04",
-            "ad644c81edced82444b2757ff79473ca90ddcbf8c711b6a41d28454f2edbe0c3",
-        )
+        "00d68d01d56fe7bcc857f1a1e281c8f9f7f1acd7dbed33d6d633a1f79c322679228d72ca4e6704b172ef4a383ac18eca0e965a700393c059458d92b324d26c204b"
     );
     assert_eq!(ADDRESS.parse::<TAddress>()?, address);
     assert_eq!(ADDRESS.to_ascii_uppercase().parse::<TAddress>()?.to_string(), ADDRESS);
@@ -97,7 +94,7 @@ fn standalone_bytes_and_framed_reads() -> Result<()> {
     let address: TAddress = ADDRESS.parse()?;
     let raw = address.to_bytes_le()?;
     assert_eq!(raw.len(), 65);
-    assert_eq!(raw[0], 1);
+    assert_eq!(raw[0], 0);
     assert_eq!(TAddress::from_bytes_le(&raw)?, address);
     assert!(TAddress::from_bytes_le(&raw[..64]).is_err());
     let mut framed = raw.clone();
@@ -115,7 +112,7 @@ fn standalone_bytes_and_framed_reads() -> Result<()> {
 #[test]
 fn invalid_text_is_rejected() -> Result<()> {
     let bytes = ADDRESS.parse::<TAddress>()?.to_bytes_le()?;
-    let hrp = bech32::Hrp::parse("aleot")?;
+    let hrp = bech32::Hrp::parse("aleo")?;
     let mut reserved_scheme = bytes.clone();
     reserved_scheme[0] = 0x03;
     for invalid in [
@@ -145,7 +142,7 @@ fn serde_uses_the_canonical_text_and_fixed_binary_forms() -> Result<()> {
 // The public point is the SEC 2 P-521 generator. The RFC 6979 signature was
 // generated with noble-curves and independently verified with OpenSSL.
 const P521_KEY_HEX: &str = "0200c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
-const P521_ADDRESS: &str = "aleot1qf00cwmhv4un4ans295zus4q28v67galvpljt7tg3j8trswz94n5j6ywuggjaw3nu7hhuztwk7qetaz3ldsygqy3ag8j2vcttl05mectnke2kl";
+const P521_ADDRESS: &str = "aleo1qpyp8ntg4a6zxtgv3pyfmf7cj052trnwyqtasz8w4j2wscs78pr0p96mglpdx93kxguf6ea69f9mdg4sz96qzqkax93nduyclvejhs5v2rs0vg";
 const CALL_BODY: &[u8] = b"t-address P-521 account fixture 0";
 const P521_SIG_HEX: &str = concat!(
     "0077ffa8d3b30f74697aa9e5f091344f37170ea27bf1b18fc0fb9e3ecf54ef654595f3c16176b03a2f51d7296b8af539287bd18e37fd70bec9ea8a5386eca9c51fab",
@@ -158,10 +155,7 @@ fn p521_interoperability() -> Result<()> {
     let address = TAddress::from_p521_public_key(&public_key)?;
     assert_eq!(
         hex::encode(address.as_bytes()),
-        concat!(
-            "025efc3b7765793af67051682e42a051d9af23bf607f25f9688c8eb1c1c22d6749",
-            "688ee2112eba33e7af7e096eb78195f451fb60440091ea0f25330b5fdf4de70b",
-        )
+        "004813cd68af74232d0c88489da7d893e8a58e6e2017d808eeac94e8621e3846f0975b47c2d3163632389d67ba2a4bb6a2b011740102dd316336f098fb332bc28c"
     );
     assert_eq!(address.to_string(), P521_ADDRESS);
     assert_eq!(P521_ADDRESS.parse::<TAddress>()?, address);
@@ -214,7 +208,7 @@ fn p521_signature_binds_address_scheme_and_call() -> Result<()> {
     assert!(address.verify_p521_builtin_call(&public_key, b"different body", &signature).is_err());
     let mut wrong_scheme = *address.as_bytes();
     wrong_scheme[0] = 1;
-    assert!(TAddress::try_from(wrong_scheme)?.verify_p521_builtin_call(&public_key, CALL_BODY, &signature).is_err());
+    assert!(TAddress::try_from(wrong_scheme).is_err());
 
     let unprefixed_sig = hex::decode(concat!(
         "006bb0722cd44e6a07693f798b2ace5a4f02889d2fa7a6636175a3c3c72058fbc841be46268975a22ac8acb85fa6dfe520e645575f69ae73343ea5ff384a6cc17481",

@@ -81,12 +81,13 @@ impl<N: Network> ZInput<N> {
 }
 
 /// Public inputs are reconstructed from the checked signer, public flows and encrypted records.
-pub struct ZStatement<N: Network>([Field<N>; 11]);
+pub struct ZStatement<N: Network>([Field<N>; 12]);
 
 struct Witness<N: Network> {
     path: Path<N>,
     amount: u64,
     blind: Field<N>,
+    serial_key: Field<N>,
     outputs: [(Field<N>, u64, Field<N>); 2],
 }
 
@@ -96,6 +97,7 @@ impl<N: Network> Witness<N> {
             path: Path::try_from((U64::zero(), vec![Field::zero(); DEPTH as usize]))?,
             amount: 0,
             blind: Field::zero(),
+            serial_key: Field::zero(),
             outputs: [(Field::zero(), 0, Field::zero()); 2],
         })
     }
@@ -109,15 +111,17 @@ impl<N: Network> ZStatement<N> {
     pub fn new(
         root: Field<N>,
         nullifier: Field<N>,
+        serial_commitment: Field<N>,
         owner: Field<N>,
         deposit: u64,
         withdrawal: u64,
         outputs: &[ZRecord<N>],
     ) -> Result<Self> {
         ensure!(outputs.len() <= 2, "Too many Z outputs");
-        let mut values = [Field::zero(); 11];
+        let mut values = [Field::zero(); 12];
         values[..5].copy_from_slice(&[root, nullifier, owner, Field::from_u64(deposit), Field::from_u64(withdrawal)]);
-        for (slot, record) in values[5..].chunks_exact_mut(3).zip(outputs) {
+        values[5] = serial_commitment;
+        for (slot, record) in values[6..].chunks_exact_mut(3).zip(outputs) {
             ensure!(!record.commitment.is_zero(), "Empty Z commitment");
             slot.copy_from_slice(&[record.commitment, record.encrypted, record.context()?]);
         }
@@ -140,10 +144,13 @@ impl<N: Network> ZStatement<N> {
             let absent = root.is_zero();
             A::assert_eq(value.is_zero(), absent.clone())?;
             A::assert(valid | &absent)?;
-            let nullifier = A::hash_psd4(&[domain(ZOpening::<N>::SERIAL_DOMAIN), cm, blind]);
+            let secret = private(witness.serial_key);
+            let commitment = A::hash_psd4(&[domain(ZOpening::<N>::KEY_DOMAIN), secret.clone()]);
+            A::assert_eq(&public[5], circuit::Field::ternary(&absent, &circuit::Field::zero(), &commitment))?;
+            let nullifier = A::hash_psd4(&[domain(ZOpening::<N>::SERIAL_DOMAIN), cm, secret]);
             A::assert_eq(serial, circuit::Field::ternary(&absent, &circuit::Field::zero(), &nullifier))?;
             let mut total = withdrawal.clone();
-            for (slot, (owner, x, blind)) in public[5..].chunks_exact(3).zip_eq(witness.outputs) {
+            for (slot, (owner, x, blind)) in public[6..].chunks_exact(3).zip_eq(witness.outputs) {
                 let value = amount(x);
                 let blind = private(blind);
                 let active = !slot[0].is_zero();
@@ -187,7 +194,7 @@ impl<N: Network> ZStatement<N> {
         };
         cast::<OnceLock<Result<Keys<N>>>>(cache)?
             .get_or_init(|| {
-                let sample = Self([Field::zero(); 11]).assignment(&Witness::empty()?)?;
+                let sample = Self([Field::zero(); 12]).assignment(&Witness::empty()?)?;
                 UniversalSRS::load()?.to_circuit_key(NAME, &sample)
             })
             .as_ref()
@@ -205,6 +212,7 @@ impl<N: Network> ZStatement<N> {
         if let Some(input) = input {
             witness.amount = input.opening.amount;
             witness.blind = input.opening.blind;
+            witness.serial_key = input.opening.serial_key()?;
             witness.path = input.path.clone();
         }
         for (slot, opening) in witness.outputs.iter_mut().zip(outputs) {
@@ -236,13 +244,17 @@ mod tests {
         type N = TestnetV0;
         let rng = &mut TestRng::fixed(230);
         let key = MlDsa65SigningKey::from_seed(&[42; 32]);
-        let address = ZAddress::from_ml_dsa_65_public_key(&key.public_key(), &ZViewKey::generate(rng).public_key())?;
+        let view = ZViewKey::generate(rng);
+        let address =
+            ZAddress::from_ml_dsa_65_public_key(&key.public_key(), &view.public_key(), view.serial_commitment()?)?;
         let (output, opening) = ZRecord::<N>::seal(Default::default(), &address, u64::MAX, rng)?;
+        assert!(opening.nullifier().is_err());
+        let opening = output.open(Default::default(), &address, &view)?;
         let zero = Field::zero();
         let mut witness = Witness::<N>::empty()?;
-        let setup = ZStatement([zero; 11]).assignment(&witness)?;
+        let setup = ZStatement([zero; 12]).assignment(&witness)?;
         witness.outputs[0] = (opening.owner, opening.amount, opening.blind);
-        let mut statement = ZStatement::new(zero, zero, zero, u64::MAX, 0, &[output])?;
+        let mut statement = ZStatement::new(zero, zero, zero, zero, u64::MAX, 0, &[output])?;
         let deposit = statement.assignment(&witness)?;
         assert_eq!(setup.num_constraints(), deposit.num_constraints());
         assert_eq!(setup.num_public(), deposit.num_public());
@@ -254,10 +266,24 @@ mod tests {
         witness.path = input.path;
         witness.amount = input.opening.amount;
         witness.blind = input.opening.blind;
-        let mut statement =
-            ZStatement::new(input.root, input.opening.nullifier()?, input.opening.owner, 0, u64::MAX, &[])?;
+        witness.serial_key = input.opening.serial_key()?;
+        let mut statement = ZStatement::new(
+            input.root,
+            input.opening.nullifier()?,
+            input.opening.serial_commitment()?,
+            input.opening.owner,
+            0,
+            u64::MAX,
+            &[],
+        )?;
         let withdrawal = statement.assignment(&witness)?;
         assert_eq!(setup.num_constraints(), withdrawal.num_constraints());
+        witness.serial_key += Field::one();
+        assert!(statement.assignment(&witness).is_err());
+        witness.serial_key -= Field::one();
+        statement.0[5] += Field::one();
+        assert!(statement.assignment(&witness).is_err());
+        statement.0[5] -= Field::one();
         statement.0[4] -= Field::one();
         assert!(statement.assignment(&witness).is_err());
         Ok(())

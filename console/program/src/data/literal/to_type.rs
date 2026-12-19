@@ -19,7 +19,7 @@ impl<N: Network> Literal<N> {
     /// Returns the type name of the literal.
     pub fn to_type(&self) -> LiteralType {
         match self {
-            Self::Address(..) => LiteralType::Address,
+            Self::Address(..) | Self::Transparent(..) => LiteralType::Address,
             Self::Boolean(..) => LiteralType::Boolean,
             Self::Field(..) => LiteralType::Field,
             Self::Group(..) => LiteralType::Group,
@@ -34,7 +34,7 @@ impl<N: Network> Literal<N> {
             Self::U64(..) => LiteralType::U64,
             Self::U128(..) => LiteralType::U128,
             Self::Scalar(..) => LiteralType::Scalar,
-            Self::Signature(..) => LiteralType::Signature,
+            Self::Signature(..) | Self::IdentitySignature(..) => LiteralType::Signature,
             Self::String(..) => LiteralType::String,
             Self::Identifier(..) => LiteralType::Identifier,
         }

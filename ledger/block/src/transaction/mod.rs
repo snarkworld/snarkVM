@@ -76,15 +76,7 @@ impl<N: Network> Transaction<N> {
         let transaction_id = *Self::transaction_tree(deployment_tree, Some(&fee))?.root();
         // Ensure the owner signed the correct transaction ID.
         ensure!(owner.verify(deployment_id), "Attempted to create a deployment transaction with an invalid owner");
-        // Ensure the owner matches the program owner in the deployment, if it exists.
-        if let Some(program_owner) = deployment.program_owner() {
-            ensure!(
-                owner.address() == program_owner,
-                "Attempted to create a deployment transaction with a provided owner '{}' and deployment owner '{}' that do not match",
-                owner.address(),
-                program_owner
-            )
-        }
+        deployment.check_owner(&owner)?;
         // Construct the deployment transaction.
         Ok(Self::Deploy(transaction_id.into(), deployment_id, owner, Box::new(deployment), fee))
     }

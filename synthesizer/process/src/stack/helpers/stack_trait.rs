@@ -22,6 +22,7 @@ impl<N: Network> snarkvm_synthesizer_program::sealed_execution::Sealed for Stack
 impl<N: Network> StackTrait<N> for Stack<N> {
     /// Checks that the given value matches the layout of the value type.
     fn matches_value_type(&self, value: &Value<N>, value_type: &ValueType<N>) -> Result<()> {
+        ensure!(!value.contains_identity(), "Varuna values cannot contain identity literals");
         // Ensure the value matches the declared value type in the register.
         match (value, value_type) {
             (Value::Plaintext(plaintext), ValueType::Constant(plaintext_type))
@@ -209,13 +210,13 @@ impl<N: Network> StackTrait<N> for Stack<N> {
 
     /// Returns the program owner.
     #[inline]
-    fn program_owner(&self) -> &Option<Address<N>> {
+    fn program_owner(&self) -> &Option<Literal<N>> {
         &self.program_owner
     }
 
     /// Sets the program owner.
     /// The program owner should only be set for programs that are deployed after `ConsensusVersion::V9` is active.
-    fn set_program_owner(&mut self, program_owner: Option<Address<N>>) {
+    fn set_program_owner(&mut self, program_owner: Option<Literal<N>>) {
         self.program_owner = program_owner;
     }
 
