@@ -32,7 +32,7 @@ impl<N: Network> Stack<N> {
             return Ok(());
         }
 
-        self.synthesize_function::<A, R>(function_name, false, rng)
+        self.synthesize_function::<A, R>(function_name, false, false, rng)
     }
 
     /// Builds the local transfer circuit from the credits program and a canonical sample.
@@ -49,13 +49,59 @@ impl<N: Network> Stack<N> {
         if self.transparent_transfers.read().contains_key(function_name) {
             return Ok(());
         }
-        self.synthesize_function::<A, R>(function_name, true, rng)
+        self.synthesize_function::<A, R>(function_name, true, false, rng)
+    }
+
+    pub fn synthesize_account<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
+        &self,
+        name: &Identifier<N>,
+        rng: &mut R,
+    ) -> Result<()> {
+        self.check_account_function(name)?;
+        if !self.account_keys.read().contains_key(name) {
+            self.synthesize_function::<A, R>(name, false, true, rng)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_account_function(&self, name: &Identifier<N>) -> Result<usize> {
+        ensure!(
+            N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()
+                && !crate::aleo_protocol_controls::is_built_in_program(self.program_id())
+                && (self.program().contains_constructor() || *self.program_edition() > 0),
+            "Unsupported account program"
+        );
+        let function = self.get_function_ref(name)?;
+        ensure!(
+            !function
+                .instructions()
+                .iter()
+                .any(|op| matches!(op, Instruction::Call(..) | Instruction::CallDynamic(..))),
+            "Nested account calls are disabled"
+        );
+        ensure!(
+            function
+                .input_types()
+                .iter()
+                .all(|v| matches!(v, ValueType::Public(_) | ValueType::Private(_) | ValueType::Record(_))),
+            "Unsupported account input"
+        );
+        let outputs = function.output_types();
+        ensure!(
+            outputs.iter().all(|v| matches!(
+                v,
+                ValueType::Public(_) | ValueType::Private(_) | ValueType::Record(_) | ValueType::Future(_)
+            )),
+            "Unsupported account output"
+        );
+        Ok(outputs.iter().filter(|ty| matches!(ty, ValueType::Record(_))).count())
     }
 
     fn synthesize_function<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
         &self,
         function_name: &Identifier<N>,
         transparent: bool,
+        account: bool,
         rng: &mut R,
     ) -> Result<()> {
         // Retrieve the program ID.
@@ -97,6 +143,37 @@ impl<N: Network> Stack<N> {
         let root_tvk = None;
         // Sample a dummy `caller` for circuit synthesis.
         let caller = None;
+
+        if account {
+            for input in &mut inputs {
+                if let Value::Record(record) = input {
+                    *record = Record::<N, Plaintext<N>>::from_plaintext(
+                        record.owner().clone(),
+                        record.data().clone(),
+                        *record.nonce(),
+                        U8::one(),
+                    )?;
+                }
+            }
+            let count = self.check_account_function(function_name)?;
+            let witness = snarkvm_ledger_block::AccountWitness::<N>::sample(count)?;
+            let views = vec![Field::zero(); input_types.iter().filter(|v| matches!(v, ValueType::Record(_))).count()];
+            let request = Request::prepare_account(
+                burner_address,
+                *program_id,
+                *function_name,
+                inputs,
+                &input_types,
+                &views,
+                program_checksum,
+                rng,
+            )?;
+            let authorization = Authorization::new(request.clone());
+            let call_stack = CallStack::Synthesize(vec![request], burner_private_key, authorization);
+            self.execute_account_function::<A, R>(call_stack, &witness, rng)?;
+            ensure!(self.account_keys.read().contains_key(function_name), "Missing account circuit keys");
+            return Ok(());
+        }
 
         // Compute the request, with a burner private key.
         let request = Request::sign(

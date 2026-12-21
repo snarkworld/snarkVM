@@ -32,6 +32,7 @@ impl<N: Network> Process<N> {
     ) -> Result<()> {
         let timer = timing_span!("Process::verify_execution").entered();
 
+        execution.check_account_signature()?;
         // Ensure the execution contains transitions.
         ensure!(!execution.is_empty(), "There are no transitions in the execution");
         // Ensure that the execution does not exceed the maximum number of transitions.
@@ -230,6 +231,7 @@ impl<N: Network> Process<N> {
                 parent,
                 &call_graph,
                 program_checksum.map(|checksum| *checksum),
+                execution.account(),
                 &transition_map,
                 &mut function_id_cache,
                 &network_id,
@@ -240,7 +242,14 @@ impl<N: Network> Process<N> {
 
             // Save the verifying key and its inputs.
             let transparent = transition.is_transparent_transfer();
-            let key = if transparent {
+            let key = if let Some(account) = execution.account() {
+                ensure!(
+                    account.edition == *stack.program_edition()
+                        && account.checksum == stack.program_checksum_as_field()?,
+                    "Account program revision mismatch"
+                );
+                stack.account_verifier(function.name())?
+            } else if transparent {
                 stack.transparent_transfer_verifier(function.name())?
             } else {
                 stack.get_verifying_key(function.name())?
@@ -363,6 +372,7 @@ impl<N: Network> Process<N> {
         parent: Option<&ProgramID<N>>,
         call_graph: &HashMap<N::TransitionID, Vec<N::TransitionID>>,
         program_checksum: Option<N::Field>,
+        account: Option<&snarkvm_ledger_block::AccountExecution<N>>,
         transition_map: &HashMap<N::TransitionID, (&Transition<N>, &Function<N>)>,
         function_id_cache: &mut HashMap<(ProgramID<N>, Identifier<N>), Field<N>>,
         network_id: &U16<N>,
@@ -399,6 +409,10 @@ impl<N: Network> Process<N> {
         verifier_inputs.extend(transition.inputs().iter().flat_map(|input| input.verifier_inputs()));
         // [Inputs] Extend the verifier inputs with the public inputs for 'self.caller'.
         verifier_inputs.extend([*is_root, *parent_x, *parent_y]);
+
+        if let Some(account) = account {
+            verifier_inputs.extend(account.public_inputs()?);
+        }
 
         // If there are function calls, append their inputs and outputs.
         let child_transition_ids = call_graph.get(transition.id()).ok_or_else(|| {

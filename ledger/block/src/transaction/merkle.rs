@@ -90,7 +90,8 @@ impl<N: Network> Transaction<N> {
                 bail!("Transition ID not found in fee transaction");
             }
             Self::Builtin(_, signed) => {
-                if let BuiltinAction::TransferPrivateAlias { transition, .. } = signed.body.action
+                if let BuiltinAction::TransferPrivateAlias { transition, .. }
+                | BuiltinAction::TransferPrivateMigrated { transition, .. } = signed.body.action
                     && *id == transition
                 {
                     return Ok(TransactionLeaf::new_execution(1, transition));
@@ -212,7 +213,9 @@ impl<N: Network> Transaction<N> {
     /// Commits to the signed intent and any private record transition.
     pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
         let leaf = TransactionLeaf::new_builtin(body.intent_field()?).to_bits_le();
-        if let BuiltinAction::TransferPrivateAlias { transition, .. } = body.action {
+        if let BuiltinAction::TransferPrivateAlias { transition, .. }
+        | BuiltinAction::TransferPrivateMigrated { transition, .. } = body.action
+        {
             return N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[
                 leaf,
                 TransactionLeaf::<N>::new_execution(1, transition).to_bits_le(),

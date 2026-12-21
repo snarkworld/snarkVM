@@ -841,10 +841,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             aborted.push((transaction, reason.to_string()));
                             continue 'outer;
                         }
-                        let confirmed = match self
-                            .finalize_builtin(signed, state.block_height())
-                            .map_err(|e| e.to_string())?
-                        {
+                        let confirmed = match self.finalize_builtin(signed, state).map_err(|e| e.to_string())? {
                             BuiltinOutcome::Unauthorized => {
                                 aborted.push((transaction, "Unauthorized account alias".to_string()));
                                 continue 'outer;
@@ -1197,13 +1194,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Ok(())
                     }
                     ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
-                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
+                        match self.finalize_builtin(signed, state).map_err(|e| e.to_string())? {
                             BuiltinOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
                         }
                     }
                     ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
-                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
+                        match self.finalize_builtin(signed, state).map_err(|e| e.to_string())? {
                             BuiltinOutcome::Rejected(operation)
                                 if std::slice::from_ref(&operation) == finalize.as_slice() =>
                             {

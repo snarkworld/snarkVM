@@ -15,18 +15,22 @@
 
 mod record;
 pub use record::{AliasRecord, RecordCall};
+mod notes;
+pub use notes::{AccountProgram, NoteAccount, NoteBatch, NoteRequest};
 mod bytes;
 pub(crate) mod serialize;
 
 use super::*;
 use console::{
     account::{
+        AccountNote,
         AliasRegistry,
         MlDsa65SigningKey,
         P521SigningKey,
         PrivateKey,
         Signature,
         TAddress,
+        ZAddress,
         p521_builtin_public_key,
         sign_ml_dsa_65_builtin_call,
         sign_p521_builtin_call,
@@ -34,7 +38,7 @@ use console::{
     network::MerklePath,
     types::Address,
 };
-use snarkvm_synthesizer_snark::{AliasStatement, Proof};
+use snarkvm_synthesizer_snark::{AliasStatement, MigrationStatement, Proof};
 
 const CALL_VERSION: u8 = 1;
 const CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
@@ -47,6 +51,11 @@ const REGISTER_ALIAS_AUTH: u8 = 3;
 const TRANSFER_ALIAS_AUTH: u8 = 4;
 const PROTECT_AUTH: u8 = 5;
 const PRIVATE_AUTH: u8 = 6;
+const MIGRATE_AUTH: u8 = 7;
+const PUBLISH_AUTH: u8 = 8;
+const DERIVED_AUTH: u8 = 9;
+const NOTES_AUTH: u8 = 10;
+const EXECUTE_AUTH: u8 = 11;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
 const ML_DSA_65_PUBLIC_KEY_SIZE: usize = 1952;
 const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
@@ -93,6 +102,50 @@ pub enum BuiltinAction<N: Network> {
     },
     ClaimLegacy {
         staker: Address<N>,
+    },
+    ExecuteAccount {
+        replacement: TAddress,
+        sharing: [u8; 64],
+        root: Field<N>,
+        size: u16,
+        payload: Field<N>,
+    },
+    TransferRecords {
+        replacement: TAddress,
+        sharing: [u8; 64],
+        root: Field<N>,
+        count: u8,
+        payload: Field<N>,
+    },
+    TransferNotes {
+        replacement: TAddress,
+        sharing: [u8; 64],
+        root: Field<N>,
+        count: u8,
+        payload: Field<N>,
+    },
+    MigrateAccount {
+        replacement: TAddress,
+        sharing: [u8; 64],
+    },
+    PublishAccount {
+        replacement: TAddress,
+        sharing: [u8; 64],
+    },
+    TransferAccount {
+        replacement: TAddress,
+        sharing: [u8; 64],
+        root: Option<Field<N>>,
+        recipient: Address<N>,
+        amount: u64,
+    },
+    TransferPrivateMigrated {
+        replacement: TAddress,
+        sharing: [u8; 64],
+        root: Field<N>,
+        seal: Field<N>,
+        transition: Field<N>,
+        payload: Field<N>,
     },
     RegisterAlias {
         replacement: TAddress,
@@ -141,6 +194,13 @@ enum BuiltinFunction {
     TransferAlias = 12,
     ProtectRecord = 13,
     TransferPrivateAlias = 14,
+    MigrateAccount = 15,
+    PublishAccount = 16,
+    TransferAccount = 17,
+    TransferPrivateMigrated = 18,
+    TransferNotes = 19,
+    TransferRecords = 21,
+    ExecuteAccount = 20,
 }
 
 impl BuiltinFunction {
@@ -157,6 +217,13 @@ impl BuiltinFunction {
             Self::BondLegacy => "bond_legacy",
             Self::UnbondLegacy => "unbond_legacy",
             Self::ClaimLegacy => "claim_legacy",
+            Self::ExecuteAccount => "execute_account",
+            Self::TransferRecords => "transfer_records",
+            Self::TransferNotes => "transfer_notes",
+            Self::MigrateAccount => "migrate_account",
+            Self::PublishAccount => "publish_account",
+            Self::TransferAccount => "transfer_account",
+            Self::TransferPrivateMigrated => "transfer_private_migrated",
             Self::RegisterAlias => "register_alias",
             Self::ProtectRecord => "protect_record",
             Self::TransferPrivateAlias => "transfer_private_alias",
@@ -190,7 +257,11 @@ impl<N: Network> BuiltinBody<N> {
             size.checked_mul(size).ok_or_else(|| anyhow!("Built-in storage charge overflow"))?
                 / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
         };
-        Ok(OPERATION_COST + storage_cost)
+        let compute = match self.action {
+            BuiltinAction::ExecuteAccount { .. } => AccountProgram::<N>::COMPUTE_BUDGET,
+            _ => OPERATION_COST,
+        };
+        Ok(compute + storage_cost)
     }
 
     /// Returns the checked sum of the fees in microcredits.
@@ -230,6 +301,13 @@ impl<N: Network> BuiltinBody<N> {
             (ClaimLegacy { .. }, _) => Ok(BuiltinFunction::ClaimLegacy),
             (
                 RegisterAlias { replacement }
+                | ExecuteAccount { replacement, .. }
+                | TransferRecords { replacement, .. }
+                | TransferNotes { replacement, .. }
+                | MigrateAccount { replacement, .. }
+                | PublishAccount { replacement, .. }
+                | TransferAccount { replacement, .. }
+                | TransferPrivateMigrated { replacement, .. }
                 | TransferAlias { replacement, .. }
                 | ProtectRecord { replacement, .. }
                 | TransferPrivateAlias { replacement, .. },
@@ -241,6 +319,22 @@ impl<N: Network> BuiltinBody<N> {
                     "Aliases require a legacy owner and an ML-DSA-65 key"
                 );
                 Ok(match self.action {
+                    ExecuteAccount { size, .. } => {
+                        ensure!((1..=AccountProgram::<N>::MAX_SIZE).contains(&size), "Invalid account program size");
+                        BuiltinFunction::ExecuteAccount
+                    }
+                    TransferRecords { count, .. } => {
+                        ensure!((1..=2).contains(&count), "Invalid encrypted record count");
+                        BuiltinFunction::TransferRecords
+                    }
+                    TransferNotes { count, .. } => {
+                        ensure!(count <= 2, "Too many note outputs");
+                        BuiltinFunction::TransferNotes
+                    }
+                    MigrateAccount { .. } => BuiltinFunction::MigrateAccount,
+                    PublishAccount { .. } => BuiltinFunction::PublishAccount,
+                    TransferAccount { .. } => BuiltinFunction::TransferAccount,
+                    TransferPrivateMigrated { .. } => BuiltinFunction::TransferPrivateMigrated,
                     RegisterAlias { .. } => BuiltinFunction::RegisterAlias,
                     ProtectRecord { .. } => BuiltinFunction::ProtectRecord,
                     TransferPrivateAlias { .. } => BuiltinFunction::TransferPrivateAlias,
@@ -262,29 +356,72 @@ impl<N: Network> BuiltinBody<N> {
         }
     }
 
-    fn alias_statement(&self) -> Result<AliasStatement<N>> {
-        let (
-            BuiltinAddress::Legacy(owner),
-            BuiltinAction::TransferAlias { root, replacement, .. }
-            | BuiltinAction::TransferPrivateAlias { root, replacement, .. },
-        ) = (self.signer, self.action)
+    fn migration_statement(&self) -> Result<MigrationStatement<N>> {
+        let BuiltinAddress::Legacy(owner) = self.signer else { bail!("Expected original owner") };
+        Ok(MigrationStatement { owner, intent: self.intent_field()? })
+    }
+
+    fn check_destination(&self, destination: &ZAddress) -> Result<()> {
+        let (BuiltinAction::MigrateAccount { replacement, sharing }
+        | BuiltinAction::PublishAccount { replacement, sharing }) = self.action
         else {
-            bail!("Expected an alias payment")
+            bail!("Expected account registration")
         };
-        let leaf = AliasRegistry::<N>::leaf(self.genesis, owner, replacement)?
-            .try_into()
-            .map_err(|_| anyhow!("Invalid alias leaf size"))?;
+        ensure!(
+            destination.signing_identity() == replacement && destination.sharing_digest() == sharing,
+            "Incorrect account destination"
+        );
+        Ok(())
+    }
+
+    fn alias_statement(&self) -> Result<AliasStatement<N>> {
+        let BuiltinAddress::Legacy(owner) = self.signer else { bail!("Expected original owner") };
+        let (root, leaf) = match self.action {
+            BuiltinAction::TransferAlias { root, replacement, .. }
+            | BuiltinAction::TransferPrivateAlias { root, replacement, .. } => {
+                (root, AliasRegistry::<N>::leaf(self.genesis, owner, replacement)?)
+            }
+            BuiltinAction::TransferAccount { root: Some(root), replacement, sharing, .. }
+            | BuiltinAction::TransferPrivateMigrated { root, replacement, sharing, .. } => {
+                (root, AliasRegistry::<N>::migration_leaf(self.genesis, owner, replacement, sharing)?)
+            }
+            _ => bail!("Expected a migrated payment"),
+        };
+        let leaf = leaf.try_into().map_err(|_| anyhow!("Invalid alias leaf size"))?;
         Ok(AliasStatement { root, leaf, intent: self.intent_field()? })
     }
 
     fn authorization_size(&self) -> Result<usize> {
         let ml = ML_DSA_65_PUBLIC_KEY_SIZE + ML_DSA_65_SIGNATURE_SIZE;
         match self.action {
+            BuiltinAction::ExecuteAccount { size, .. } => {
+                return Ok(1 + ml + AliasStatement::<N>::proof_size()? + usize::from(size));
+            }
+            BuiltinAction::TransferRecords { count, .. } | BuiltinAction::TransferNotes { count, .. } => {
+                let delivery = if matches!(self.action, BuiltinAction::TransferRecords { .. }) {
+                    4 * Field::<N>::SIZE_IN_BYTES + AliasStatement::<N>::proof_size()?
+                } else {
+                    0
+                };
+                return Ok(1
+                    + ml
+                    + AliasStatement::<N>::proof_size()?
+                    + Field::<N>::SIZE_IN_BYTES
+                    + 16
+                    + usize::from(count) * (AccountNote::<N>::SIZE_IN_BYTES + delivery));
+            }
+            BuiltinAction::MigrateAccount { .. } => {
+                return Ok(1 + ml + ZAddress::SIZE_IN_BYTES + AliasStatement::<N>::proof_size()?);
+            }
+            BuiltinAction::PublishAccount { .. } => return Ok(1 + ml + ZAddress::SIZE_IN_BYTES),
+            BuiltinAction::TransferAccount { root: None, .. } => return Ok(1 + ml),
             BuiltinAction::RegisterAlias { .. } => return Ok(1 + LEGACY_SIGNATURE_SIZE + ml),
-            BuiltinAction::TransferPrivateAlias { .. } => {
+            BuiltinAction::TransferPrivateMigrated { .. } | BuiltinAction::TransferPrivateAlias { .. } => {
                 return Ok(1 + ml + 2 * AliasStatement::<N>::proof_size()? + record::RECORD_WIRE_SIZE);
             }
-            BuiltinAction::TransferAlias { .. } | BuiltinAction::ProtectRecord { .. } => {
+            BuiltinAction::TransferAccount { root: Some(_), .. }
+            | BuiltinAction::TransferAlias { .. }
+            | BuiltinAction::ProtectRecord { .. } => {
                 return Ok(1 + ml + AliasStatement::<N>::proof_size()?);
             }
             _ => (),
@@ -300,6 +437,15 @@ impl<N: Network> BuiltinBody<N> {
 
     fn validate(&self) -> Result<()> {
         self.function()?;
+        if let BuiltinAction::PublishAccount { replacement, sharing }
+        | BuiltinAction::TransferAccount { replacement, sharing, root: None, .. } = self.action
+        {
+            ensure!(
+                self.signer
+                    == BuiltinAddress::Legacy(ZAddress::derive_account::<N>(self.genesis, replacement, sharing)?),
+                "Incorrect derived account"
+            );
+        }
         ensure!(self.network == N::ID, "Built-in network ID mismatch");
         ensure!(self.expires_at != 0, "Built-in expiry height is zero");
         self.total_fee()?;
@@ -324,6 +470,11 @@ struct MlDsa65Authorization {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BuiltinAuthorization<N: Network> {
     Legacy(Signature<N>),
+    MigrateAccount(Box<MlDsa65Authorization>, Box<ZAddress>, Box<Proof<N>>),
+    PublishAccount(Box<MlDsa65Authorization>, Box<ZAddress>),
+    Execute(Box<MlDsa65Authorization>, Box<Proof<N>>, Box<AccountProgram<N>>),
+    Notes(Box<MlDsa65Authorization>, Box<Proof<N>>, Box<NoteBatch<N>>),
+    Derived(Box<MlDsa65Authorization>),
     RegisterAlias(Signature<N>, Box<MlDsa65Authorization>),
     ProtectRecord(Box<MlDsa65Authorization>, Box<Proof<N>>),
     TransferPrivateAlias(Box<MlDsa65Authorization>, Box<Proof<N>>, Box<Proof<N>>, Box<Transition<N>>),
@@ -350,6 +501,66 @@ impl<N: Network> SignedBuiltin<N> {
         ensure!(TAddress::from_ml_dsa_65_public_key(&public_key)? == replacement, "Incorrect alias signing key");
         let signature = sign_ml_dsa_65_builtin_call(key, &body.to_bytes_le()?)?;
         Ok(Box::new(MlDsa65Authorization { public_key, signature }))
+    }
+
+    /// Registers both keys without including the legacy signatures or compute key in the transaction.
+    pub fn migrate_account<R: Rng + CryptoRng>(
+        body: BuiltinBody<N>,
+        old: &PrivateKey<N>,
+        new: &MlDsa65SigningKey,
+        destination: &ZAddress,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let BuiltinAction::MigrateAccount { replacement, .. } = body.action else {
+            bail!("Expected account migration")
+        };
+        body.check_destination(destination)?;
+        let auth = Self::sign_alias(&body, new, replacement)?;
+        let proof = body.migration_statement()?.prove(old, rng)?;
+        Ok(Self {
+            body,
+            authorization: BuiltinAuthorization::MigrateAccount(auth, Box::new(destination.clone()), Box::new(proof)),
+        })
+    }
+
+    /// Publishes a derived account's optional receiving key.
+    pub fn publish_account(body: BuiltinBody<N>, key: &MlDsa65SigningKey, destination: &ZAddress) -> Result<Self> {
+        let BuiltinAction::PublishAccount { replacement, .. } = body.action else { bail!("Expected key publication") };
+        body.check_destination(destination)?;
+        let auth = Self::sign_alias(&body, key, replacement)?;
+        Ok(Self { body, authorization: BuiltinAuthorization::PublishAccount(auth, Box::new(destination.clone())) })
+    }
+
+    /// Returns the complete public directory entry carried by a registration.
+    pub fn account_destination(&self) -> Result<&ZAddress> {
+        let destination = match &self.authorization {
+            BuiltinAuthorization::MigrateAccount(_, destination, _)
+            | BuiltinAuthorization::PublishAccount(_, destination) => destination,
+            _ => bail!("Expected a directory entry"),
+        };
+        self.body.check_destination(destination)?;
+        Ok(destination)
+    }
+
+    /// A migrated sender needs the frozen path. A derived sender can spend before publishing a key.
+    pub fn transfer_account<R: Rng + CryptoRng>(
+        body: BuiltinBody<N>,
+        key: &MlDsa65SigningKey,
+        path: Option<&MerklePath<N, 32>>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let BuiltinAction::TransferAccount { replacement, root, .. } = body.action else {
+            bail!("Expected account transfer")
+        };
+        let auth = Self::sign_alias(&body, key, replacement)?;
+        let authorization = match (root, path) {
+            (Some(_), Some(path)) => {
+                BuiltinAuthorization::TransferAlias(auth, Box::new(body.alias_statement()?.prove(path, rng)?))
+            }
+            (None, None) => BuiltinAuthorization::Derived(auth),
+            _ => bail!("Account witness does not match the transfer"),
+        };
+        Ok(Self { body, authorization })
     }
 
     /// Authorizes one immutable association with both the existing and replacement keys.
@@ -387,6 +598,13 @@ impl<N: Network> SignedBuiltin<N> {
                 body.action,
                 BuiltinAction::ProtectRecord { .. }
                     | BuiltinAction::TransferPrivateAlias { .. }
+                    | BuiltinAction::ExecuteAccount { .. }
+                    | BuiltinAction::TransferRecords { .. }
+                    | BuiltinAction::TransferNotes { .. }
+                    | BuiltinAction::MigrateAccount { .. }
+                    | BuiltinAction::PublishAccount { .. }
+                    | BuiltinAction::TransferAccount { .. }
+                    | BuiltinAction::TransferPrivateMigrated { .. }
                     | BuiltinAction::RegisterAlias { .. }
                     | BuiltinAction::TransferAlias { .. }
             ),
@@ -428,7 +646,66 @@ impl<N: Network> SignedBuiltin<N> {
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
         match (self.body.action, &self.authorization) {
-            (BuiltinAction::ProtectRecord { .. } | BuiltinAction::TransferPrivateAlias { .. }, _) => {
+            (
+                BuiltinAction::ExecuteAccount { replacement, .. },
+                BuiltinAuthorization::Execute(auth, proof, program),
+            ) => {
+                replacement.verify_ml_dsa_65_builtin_call(
+                    &auth.public_key,
+                    &self.body.to_bytes_le()?,
+                    &auth.signature,
+                )?;
+                return program.statement(&self.body)?.verify(proof);
+            }
+            (BuiltinAction::ExecuteAccount { .. }, _) => bail!("Incorrect program authorization"),
+            (
+                BuiltinAction::TransferRecords { replacement, .. } | BuiltinAction::TransferNotes { replacement, .. },
+                BuiltinAuthorization::Notes(auth, proof, notes),
+            ) => {
+                replacement.verify_ml_dsa_65_builtin_call(
+                    &auth.public_key,
+                    &self.body.to_bytes_le()?,
+                    &auth.signature,
+                )?;
+                notes.statement(&self.body)?.verify(proof)?;
+                return notes.verify_records();
+            }
+            (BuiltinAction::TransferRecords { .. } | BuiltinAction::TransferNotes { .. }, _) => {
+                bail!("Incorrect note authorization")
+            }
+            (
+                BuiltinAction::MigrateAccount { replacement, .. },
+                BuiltinAuthorization::MigrateAccount(auth, _, proof),
+            ) => {
+                self.account_destination()?;
+                replacement.verify_ml_dsa_65_builtin_call(
+                    &auth.public_key,
+                    &self.body.to_bytes_le()?,
+                    &auth.signature,
+                )?;
+                return self.body.migration_statement()?.verify(proof);
+            }
+            (BuiltinAction::PublishAccount { replacement, .. }, BuiltinAuthorization::PublishAccount(auth, _)) => {
+                self.account_destination()?;
+                return replacement.verify_ml_dsa_65_builtin_call(
+                    &auth.public_key,
+                    &self.body.to_bytes_le()?,
+                    &auth.signature,
+                );
+            }
+            (BuiltinAction::TransferAccount { replacement, root: None, .. }, BuiltinAuthorization::Derived(auth)) => {
+                return replacement.verify_ml_dsa_65_builtin_call(
+                    &auth.public_key,
+                    &self.body.to_bytes_le()?,
+                    &auth.signature,
+                );
+            }
+            (
+                BuiltinAction::ProtectRecord { .. }
+                | BuiltinAction::TransferPrivateMigrated { .. }
+                | BuiltinAction::TransferPrivateAlias { .. },
+                _,
+            ) => {
                 return self.verify_record();
             }
             (BuiltinAction::RegisterAlias { replacement }, BuiltinAuthorization::RegisterAlias(signature, auth)) => {
@@ -443,7 +720,11 @@ impl<N: Network> SignedBuiltin<N> {
                     &auth.signature,
                 );
             }
-            (BuiltinAction::TransferAlias { replacement, .. }, BuiltinAuthorization::TransferAlias(auth, proof)) => {
+            (
+                BuiltinAction::TransferAlias { replacement, .. }
+                | BuiltinAction::TransferAccount { replacement, root: Some(_), .. },
+                BuiltinAuthorization::TransferAlias(auth, proof),
+            ) => {
                 replacement.verify_ml_dsa_65_builtin_call(
                     &auth.public_key,
                     &self.body.to_bytes_le()?,
@@ -451,7 +732,14 @@ impl<N: Network> SignedBuiltin<N> {
                 )?;
                 return self.body.alias_statement()?.verify(proof);
             }
-            (BuiltinAction::RegisterAlias { .. } | BuiltinAction::TransferAlias { .. }, _) => {
+            (
+                BuiltinAction::MigrateAccount { .. }
+                | BuiltinAction::PublishAccount { .. }
+                | BuiltinAction::TransferAccount { .. }
+                | BuiltinAction::RegisterAlias { .. }
+                | BuiltinAction::TransferAlias { .. },
+                _,
+            ) => {
                 bail!("Incorrect alias authorization")
             }
             _ => (),

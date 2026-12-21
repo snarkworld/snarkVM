@@ -25,13 +25,13 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 mod address;
 
 mod alias;
-pub use alias::{AliasAuthorization, AliasRegistration, AliasRegistry};
+pub use alias::{AliasAuthorization, AliasRegistration, AliasRegistry, MigrationProof};
 
 mod payment_address;
 pub use payment_address::{PaymentAddress, ZAddress};
 
 mod private_payment;
-pub use private_payment::{PrivatePayment, RecordDecryptionKey};
+pub use private_payment::{AccountKeys, AccountNote, NoteOpening, PrivatePayment, RecordDecryptionKey};
 
 mod t_address;
 pub use t_address::{

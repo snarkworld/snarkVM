@@ -24,11 +24,13 @@ use ml_kem::{
     Encapsulate,
     Generate,
     KeyExport,
+    SharedKey,
     ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey},
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{CryptoRng, Result, Rng, TAddress, ToBytes, ZAddress, anyhow, ensure};
+use crate::{Address, Field, TAddress, ZAddress};
+use snarkvm_console_network::prelude::*;
 
 const HEADER: usize = 32 + 2;
 const ENCAPSULATION: usize = 1088;
@@ -150,6 +152,211 @@ impl PrivatePayment {
         index.write_le(&mut intent)?;
         destination.write_le(&mut intent)?;
         Ok(intent)
+    }
+}
+
+/// Private witness for an encrypted credits output. The owner and both account keys are committed together.
+pub struct NoteOpening<N: Network> {
+    pub owner: Address<N>,
+    pub keys: [Field<N>; 3],
+    pub amount: u64,
+    pub blind: Field<N>,
+}
+
+impl<N: Network> NoteOpening<N> {
+    pub const MASK_DOMAIN: &'static str = "aleo/pq/mask/v1";
+    pub const NOTE_DOMAIN: &'static str = "aleo/pq/note/v1";
+
+    pub fn commitment(&self) -> Result<Field<N>> {
+        let [a, b, c] = self.keys;
+        N::hash_psd8(&[
+            Field::new_domain_separator(Self::NOTE_DOMAIN),
+            self.owner.to_field()?,
+            a,
+            b,
+            c,
+            Field::from_u64(self.amount),
+            self.blind,
+        ])
+    }
+
+    fn mask(&self, context: Field<N>) -> Result<Field<N>> {
+        N::hash_psd4(&[Field::new_domain_separator(Self::MASK_DOMAIN), self.blind, context])
+    }
+}
+
+/// A single on-chain ML-KEM ciphertext, value commitment and masked amount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountNote<N: Network> {
+    pub kem: Box<[u8; ENCAPSULATION]>,
+    pub commitment: Field<N>,
+    pub encrypted: Field<N>,
+}
+
+impl<N: Network> AccountNote<N> {
+    pub const SIZE_IN_BYTES: usize = ENCAPSULATION + 2 * Field::<N>::SIZE_IN_BYTES;
+
+    pub fn context(&self) -> Result<Field<N>> {
+        N::hash_bhp1024(&self.kem.as_slice().to_bits_le())
+    }
+
+    fn opening(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        secret: &mut SharedKey,
+    ) -> Result<NoteOpening<N>> {
+        let mut material = Blake2b512::new()
+            .chain_update(b"aleo/pq/opening/v1")
+            .chain_update(N::ID.to_le_bytes())
+            .chain_update(genesis.to_bytes_le()?)
+            .chain_update(owner.to_bytes_le()?)
+            .chain_update(destination.to_bytes_le()?)
+            .chain_update(secret.as_slice())
+            .finalize();
+        secret.as_mut_slice().zeroize();
+        let blind = Field::new(N::Field::from_bytes_le_mod_order(&material));
+        material.as_mut_slice().zeroize();
+        let keys =
+            ZAddress::account_fields::<N>(genesis, destination.signing_identity(), destination.sharing_digest())?;
+        Ok(NoteOpening { owner, keys, amount: 0, blind })
+    }
+
+    /// Encapsulates one program record. The private opening is never serialized with the execution.
+    pub fn encapsulate_record<R: Rng + CryptoRng>(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        rng: &mut R,
+    ) -> Result<(Box<[u8; ENCAPSULATION]>, Field<N>)> {
+        let key =
+            EncapsulationKey::new(destination.encryption_key().into()).map_err(|_| anyhow!("Invalid ML-KEM key"))?;
+        let (kem, mut secret) = key.encapsulate_with_rng(rng);
+        let blind = Self::opening(genesis, owner, destination, &mut secret)?.blind;
+        Ok((Box::new(kem.into()), blind))
+    }
+
+    pub fn decapsulate_record(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        key: &RecordDecryptionKey,
+        kem: &[u8; ENCAPSULATION],
+    ) -> Result<Field<N>> {
+        ensure!(&key.destination(destination.signing_identity())? == destination, "Wrong record viewing key");
+        let mut secret = key.0.decapsulate(&Ciphertext::try_from(kem.as_slice())?);
+        Ok(Self::opening(genesis, owner, destination, &mut secret)?.blind)
+    }
+
+    /// Creates a witness and encrypted output for a verified recipient.
+    pub fn seal<R: Rng + CryptoRng>(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        amount: u64,
+        rng: &mut R,
+    ) -> Result<(Self, NoteOpening<N>)> {
+        ensure!(amount > 0, "Empty account note");
+        let key =
+            EncapsulationKey::new(destination.encryption_key().into()).map_err(|_| anyhow!("Invalid ML-KEM key"))?;
+        let (kem, mut secret) = key.encapsulate_with_rng(rng);
+        let mut opening = Self::opening(genesis, owner, destination, &mut secret)?;
+        opening.amount = amount;
+        let mut note = Self { kem: Box::new(kem.into()), commitment: opening.commitment()?, encrypted: Field::zero() };
+        note.encrypted = Field::from_u64(amount) + opening.mask(note.context()?)?;
+        Ok((note, opening))
+    }
+
+    /// Checks the complete opening before returning an amount or spend witness.
+    pub fn open(
+        &self,
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        key: &RecordDecryptionKey,
+    ) -> Result<NoteOpening<N>> {
+        ensure!(&key.destination(destination.signing_identity())? == destination, "Wrong viewing key");
+        let mut secret = key.0.decapsulate(&Ciphertext::try_from(self.kem.as_slice())?);
+        let mut opening = Self::opening(genesis, owner, destination, &mut secret)?;
+        let value = self.encrypted - opening.mask(self.context()?)?;
+        opening.amount = u64::read_le(value.to_bytes_le()?.as_slice())?;
+        ensure!(
+            opening.amount > 0 && Field::from_u64(opening.amount) == value && opening.commitment()? == self.commitment,
+            "Invalid account note"
+        );
+        Ok(opening)
+    }
+}
+
+impl<N: Network> ToBytes for AccountNote<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        writer.write_all(self.kem.as_slice())?;
+        self.commitment.write_le(&mut writer)?;
+        self.encrypted.write_le(writer)
+    }
+}
+
+impl<N: Network> FromBytes for AccountNote<N> {
+    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
+        Ok(Self {
+            kem: Box::new(<[u8; ENCAPSULATION]>::read_le(&mut reader)?),
+            commitment: Field::read_le(&mut reader)?,
+            encrypted: Field::read_le(reader)?,
+        })
+    }
+
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == Self::SIZE_IN_BYTES, "Invalid account note size");
+        Ok(Self::read_le(bytes)?)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_le(bytes)
+    }
+}
+
+/// A single high-entropy wallet backup derives independent signing and viewing secrets.
+pub struct AccountKeys {
+    pub signing: crate::MlDsa65SigningKey,
+    pub viewing: RecordDecryptionKey,
+}
+
+impl AccountKeys {
+    /// The input must be a uniformly random wallet secret. It is never a password or public key.
+    pub fn from_seed(seed: &[u8; 64]) -> Self {
+        let derive = |domain: &[u8]| -> Zeroizing<[u8; 64]> {
+            let mut digest = Blake2b512::new().chain_update(domain).chain_update(seed).finalize();
+            let bytes = Zeroizing::new(digest.as_slice().try_into().expect("BLAKE2b-512 always returns 64 bytes"));
+            digest.as_mut_slice().zeroize();
+            bytes
+        };
+        let signing = derive(b"aleo/pq/wallet/ml-dsa-65/v1");
+        let viewing = derive(b"aleo/pq/wallet/ml-kem-768/v1");
+        Self {
+            signing: crate::MlDsa65SigningKey::from_seed(signing.first_chunk::<32>().expect("The digest has 64 bytes")),
+            viewing: RecordDecryptionKey::from_seed(&viewing),
+        }
+    }
+
+    pub fn destination(&self) -> Result<ZAddress> {
+        self.viewing.destination(TAddress::from_ml_dsa_65_public_key(&self.signing.public_key())?)
+    }
+
+    /// Checks a backup against a derived address or an original owner and a trusted frozen root.
+    pub fn restore<N: Network>(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        seed: &[u8; 64],
+        migration: Option<(Field<N>, &snarkvm_console_network::MerklePath<N, 32>)>,
+    ) -> Result<Self> {
+        let wallet = Self::from_seed(seed);
+        let destination = wallet.destination()?;
+        if let Some((root, path)) = migration {
+            destination.verify_migration::<N>(genesis, owner, root, path)?;
+        } else {
+            ensure!(destination.account_address::<N>(genesis)? == owner, "Backup does not match account");
+        }
+        Ok(wallet)
     }
 }
 

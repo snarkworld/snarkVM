@@ -16,6 +16,17 @@
 use super::*;
 
 impl<N: Network> Record<N, Plaintext<N>> {
+    /// A distinct domain keeps a program record from being consumed under two serial-number rules.
+    pub fn account_commitment(
+        &self,
+        program: &ProgramID<N>,
+        name: &Identifier<N>,
+        view: &Field<N>,
+    ) -> Result<Field<N>> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() && self.version().is_one(), "Invalid account record");
+        N::hash_psd2(&[Field::new_domain_separator("aleo/pq/program-cm/v1"), self.to_commitment(program, name, view)?])
+    }
+
     /// Returns the record commitment.
     pub fn to_commitment(
         &self,

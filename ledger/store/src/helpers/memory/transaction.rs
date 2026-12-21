@@ -268,7 +268,7 @@ pub struct ExecutionMemory<N: Network> {
     /// The reverse ID map.
     reverse_id_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The inclusion map.
-    inclusion_map: MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>,
+    inclusion_map: MemoryMap<N::TransactionID, (N::StateRoot, Option<Vec<u8>>)>,
     /// The fee store.
     fee_store: FeeStore<N, FeeMemory<N>>,
 }
@@ -279,7 +279,7 @@ impl<N: Network> crate::sealed::Sealed for ExecutionMemory<N> {}
 impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
     type IDMap = MemoryMap<N::TransactionID, (Vec<N::TransitionID>, bool)>;
     type ReverseIDMap = MemoryMap<N::TransitionID, N::TransactionID>;
-    type InclusionMap = MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap = MemoryMap<N::TransactionID, (N::StateRoot, Option<Vec<u8>>)>;
     type FeeStorage = FeeMemory<N>;
 
     /// Initializes the execution storage.

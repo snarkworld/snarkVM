@@ -23,6 +23,40 @@ use std::collections::HashSet;
 
 type TotalAwaits = usize;
 
+impl<N: Network> Stack<N> {
+    /// Runs a checked top-level account future inside the caller's atomic checkpoint.
+    pub fn finalize_account(
+        self: &Arc<Self>,
+        state: FinalizeGlobalState,
+        store: &dyn FinalizeStoreTrait<N>,
+        future: &Future<N>,
+        intent: Field<N>,
+    ) -> Result<Vec<FinalizeOperation<N>>> {
+        ensure!(future.program_id() == self.program_id(), "Incorrect finalize program");
+        let name = *future.function_name();
+        let function = self.get_function_ref(&name)?;
+        let finalize = function.finalize_logic().ok_or_else(|| anyhow!("Missing finalize scope"))?;
+        let FinalizeState { mut counter, mut registers, .. } =
+            initialize_finalize_state(state, future, self, intent.into(), 0, false)?;
+        let mut operations = Vec::with_capacity(finalize.commands().len());
+        while counter < finalize.commands().len() {
+            finalize_command_except_await(
+                Some((*self.program_id(), *self.program_edition())),
+                Some(name),
+                store,
+                self,
+                &mut registers,
+                finalize.positions(),
+                &finalize.commands()[counter],
+                &mut counter,
+                &mut operations,
+                &name,
+            )?;
+        }
+        Ok(operations)
+    }
+}
+
 impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
     /// Finalizes the deployment and fee.
     /// This method assumes the given deployment **is valid**.

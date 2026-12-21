@@ -22,7 +22,6 @@ use crate::{
 };
 use console::network::prelude::*;
 use snarkvm_ledger_block::{Execution, Transaction, Transition};
-use snarkvm_synthesizer_snark::Proof;
 use snarkvm_utilities::StorageMode;
 
 use anyhow::Result;
@@ -38,7 +37,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
     /// The mapping of `transition ID` to `transaction ID`.
     type ReverseIDMap: for<'a> Map<'a, N::TransitionID, N::TransactionID>;
     /// The mapping of `transaction ID` to `(global state root, (optional) proof)`.
-    type InclusionMap: for<'a> Map<'a, N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap: for<'a> Map<'a, N::TransactionID, (N::StateRoot, Option<Vec<u8>>)>;
     /// The fee storage.
     type FeeStorage: FeeStorage<N>;
 
@@ -136,7 +135,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         // Retrieve the global state root.
         let global_state_root = execution.global_state_root();
         // Retrieve the proof.
-        let proof = execution.proof().cloned();
+        let proof = execution.stored_proof()?;
 
         atomic_batch_scope!(self, {
             // Store the transition IDs.
@@ -235,7 +234,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Return the execution.
-        Ok(Some(Execution::from(transitions.into_iter(), global_state_root, proof)?))
+        Ok(Some(Execution::from_stored(transitions.into_iter(), global_state_root, proof)?))
     }
 
     /// Returns the transaction for the given `transaction ID`.
@@ -265,7 +264,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Construct the execution.
-        let execution = Execution::from(transitions.into_iter(), global_state_root, proof)?;
+        let execution = Execution::from_stored(transitions.into_iter(), global_state_root, proof)?;
 
         // Retrieve the fee.
         let fee = match has_fee {

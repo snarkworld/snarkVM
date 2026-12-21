@@ -33,7 +33,7 @@ pub struct RecordCall<N: Network> {
 }
 
 impl<N: Network> RecordCall<N> {
-    fn body(self, owner: Address<N>, action: BuiltinAction<N>) -> Result<BuiltinBody<N>> {
+    pub(super) fn body(self, owner: Address<N>, action: BuiltinAction<N>) -> Result<BuiltinBody<N>> {
         let mut body = BuiltinBody {
             network: N::ID,
             genesis: self.genesis,
@@ -57,6 +57,7 @@ impl<N: Network> RecordCall<N> {
 /// A wallet's private opening for a single original record. Never transmit this object.
 pub struct AliasRecord<N: Network> {
     opening: RecordOpening<N>,
+    sharing: Option<[u8; 64]>,
     replacement: TAddress,
     genesis: N::BlockHash,
 }
@@ -84,7 +85,7 @@ impl<N: Network> AliasRecord<N> {
                 && opening.seal()? == seal,
             "Record backup does not match protection"
         );
-        Ok(Self { opening, replacement, genesis: protection.genesis })
+        Ok(Self { opening, sharing: None, replacement, genesis: protection.genesis })
     }
 
     /// Recovers a lost opening from the original record and the legacy wallet.
@@ -95,7 +96,7 @@ impl<N: Network> AliasRecord<N> {
         record: &Record<N, Plaintext<N>>,
     ) -> Result<Self> {
         let (_, opening) = RecordOpening::recover(old, record)?;
-        Ok(Self { opening, replacement, genesis })
+        Ok(Self { opening, sharing: None, replacement, genesis })
     }
 
     /// Proves ownership and inclusion without publishing the old commitment, amount or serial.
@@ -122,9 +123,17 @@ impl<N: Network> AliasRecord<N> {
         let auth = SignedBuiltin::sign_alias(&body, new, replacement)?;
         Ok((SignedBuiltin { body, authorization: BuiltinAuthorization::ProtectRecord(auth, Box::new(proof)) }, Self {
             opening,
+            sharing: None,
             replacement,
             genesis: call.genesis,
         }))
+    }
+
+    /// Selects the frozen three-key leaf for a migrated record owner.
+    pub fn with_destination(mut self, destination: &ZAddress) -> Result<Self> {
+        ensure!(self.replacement == destination.signing_identity(), "Wrong record destination");
+        self.sharing = Some(destination.sharing_digest());
+        Ok(self)
     }
 
     /// Spends into two standard encrypted credits records. The second output returns change.
@@ -141,16 +150,25 @@ impl<N: Network> AliasRecord<N> {
             call.genesis == self.genesis && TAddress::from_ml_dsa_65_public_key(&key.public_key())? == self.replacement,
             "Incorrect alias key or chain"
         );
-        let leaf = AliasRegistry::<N>::leaf(self.genesis, self.opening.owner, self.replacement)?;
+        let leaf = match self.sharing {
+            Some(sharing) => {
+                AliasRegistry::<N>::migration_leaf(self.genesis, self.opening.owner, self.replacement, sharing)?
+            }
+            None => AliasRegistry::<N>::leaf(self.genesis, self.opening.owner, self.replacement)?,
+        };
         ensure!(N::verify_merkle_path_psd(&witness.1, &witness.0, &leaf), "Wrong record alias path");
         let (payment, proof) = RecordPayment::prove(&self.opening, recipient, amount, rng)?;
         let transition = record_transition(self.opening.serial, self.opening.tag, payment)?;
-        let action = BuiltinAction::TransferPrivateAlias {
-            replacement: self.replacement,
-            root: witness.0,
-            seal: self.opening.seal()?,
-            transition: **transition.id(),
-            payload: N::hash_bhp1024(&transition.to_bytes_le()?.to_bits_le())?,
+        let replacement = self.replacement;
+        let root = witness.0;
+        let seal = self.opening.seal()?;
+        let id = **transition.id();
+        let payload = N::hash_bhp1024(&transition.to_bytes_le()?.to_bits_le())?;
+        let action = match self.sharing {
+            Some(sharing) => {
+                BuiltinAction::TransferPrivateMigrated { replacement, sharing, root, seal, transition: id, payload }
+            }
+            None => BuiltinAction::TransferPrivateAlias { replacement, root, seal, transition: id, payload },
         };
         let body = call.body(self.opening.owner, action)?;
         let auth = SignedBuiltin::sign_alias(&body, key, self.replacement)?;
@@ -222,7 +240,8 @@ impl<N: Network> SignedBuiltin<N> {
             }
             (
                 BuiltinAuthorization::TransferPrivateAlias(auth, membership, proof, tx),
-                BuiltinAction::TransferPrivateAlias { replacement, seal, transition, payload, .. },
+                BuiltinAction::TransferPrivateAlias { replacement, seal, transition, payload, .. }
+                | BuiltinAction::TransferPrivateMigrated { replacement, seal, transition, payload, .. },
             ) => {
                 replacement.verify_ml_dsa_65_builtin_call(
                     &auth.public_key,
@@ -257,18 +276,7 @@ pub(super) fn read_transition<N: Network, R: Read>(mut reader: R) -> IoResult<Tr
     let serial = Field::read_le(&mut reader)?;
     let tag = Field::read_le(&mut reader)?;
     let mut output = || -> IoResult<_> {
-        let cm = Field::read_le(&mut reader)?;
-        let mut cipher = || Ciphertext::try_from(vec![Field::read_le(&mut reader)?]).map_err(|e| error(e.to_string()));
-        let owner = Owner::Private(cipher()?);
-        let amount = Entry::Private(cipher()?);
-        let name = "microcredits".parse().map_err(|e: Error| error(e.to_string()))?;
-        let record = Record::<N, Ciphertext<N>>::from_ciphertext(
-            owner,
-            [(name, amount)].into_iter().collect(),
-            Group::read_le(&mut reader)?,
-            U8::new(1),
-        )
-        .map_err(|e| error(e.to_string()))?;
+        let (cm, record) = read_credits(&mut reader)?;
         Ok((cm, record, Field::read_le(&mut reader)?))
     };
     record_transition(serial, tag, RecordPayment { outputs: [output()?, output()?] }).map_err(|e| error(e.to_string()))
@@ -280,16 +288,42 @@ pub(super) fn write_transition<N: Network, W: Write>(tx: &Transition<N>, mut wri
     tag.write_le(&mut writer)?;
     for output in tx.outputs() {
         let Output::Record(cm, _, Some(record), Some(sender)) = output else { return Err(error("Invalid output")) };
-        let Owner::Private(owner) = record.owner() else { return Err(error("Invalid owner")) };
-        let Some(Entry::Private(amount)) = record.data().values().next() else { return Err(error("Invalid amount")) };
-        if owner.len() != 1 || amount.len() != 1 {
-            return Err(error("Malformed credits ciphertext"));
-        }
-        cm.write_le(&mut writer)?;
-        owner[0].write_le(&mut writer)?;
-        amount[0].write_le(&mut writer)?;
-        record.nonce().write_le(&mut writer)?;
+        write_credits(cm, record, &mut writer)?;
         sender.write_le(&mut writer)?;
     }
+    Ok(())
+}
+
+type EncryptedCredits<N> = (Field<N>, Record<N, Ciphertext<N>>);
+
+pub(super) fn read_credits<N: Network, R: Read>(mut reader: R) -> IoResult<EncryptedCredits<N>> {
+    let cm = Field::read_le(&mut reader)?;
+    let mut cipher = || Ciphertext::try_from(vec![Field::read_le(&mut reader)?]).map_err(|e| error(e.to_string()));
+    let owner = Owner::Private(cipher()?);
+    let amount = Entry::Private(cipher()?);
+    let name = "microcredits".parse().map_err(|e: Error| error(e.to_string()))?;
+    let record = Record::<N, Ciphertext<N>>::from_ciphertext(
+        owner,
+        [(name, amount)].into_iter().collect(),
+        Group::read_le(&mut reader)?,
+        U8::new(1),
+    )
+    .map_err(|e| error(e.to_string()))?;
+    Ok((cm, record))
+}
+pub(super) fn write_credits<N: Network, W: Write>(
+    cm: &Field<N>,
+    record: &Record<N, Ciphertext<N>>,
+    mut writer: W,
+) -> IoResult<()> {
+    let Owner::Private(owner) = record.owner() else { return Err(error("Invalid owner")) };
+    let Some(Entry::Private(amount)) = record.data().values().next() else { return Err(error("Invalid amount")) };
+    if owner.len() != 1 || amount.len() != 1 {
+        return Err(error("Malformed credits ciphertext"));
+    }
+    cm.write_le(&mut writer)?;
+    owner[0].write_le(&mut writer)?;
+    amount[0].write_le(&mut writer)?;
+    record.nonce().write_le(&mut writer)?;
     Ok(())
 }

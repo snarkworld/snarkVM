@@ -16,6 +16,38 @@
 use super::*;
 
 impl<N: Network> Request<N> {
+    /// Prepares a local request. Account authorization signs the complete proved execution.
+    pub fn prepare_account<R: Rng + CryptoRng>(
+        owner: Address<N>,
+        program_id: ProgramID<N>,
+        function: Identifier<N>,
+        inputs: Vec<Value<N>>,
+        types: &[ValueType<N>],
+        views: &[Field<N>],
+        checksum: Option<Field<N>>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Account requests disabled");
+        ensure!(
+            types.iter().filter(|t| matches!(t, ValueType::Record(_))).count() == views.len(),
+            "Incorrect input key count"
+        );
+        let session = PrivateKey::new(rng)?;
+        Self::prepare(
+            &session,
+            program_id,
+            function,
+            inputs.into_iter(),
+            types,
+            None,
+            true,
+            checksum,
+            false,
+            Some((owner, views)),
+            rng,
+        )
+    }
+
     /// Returns the request for a given private key, program ID, function name, inputs, input types, is_dynamic, and RNG, where:
     ///     challenge := HashToScalar(r * G, pk_sig, pr_sig, signer, \[tvk, tcm, function ID, is_root, program checksum?, input IDs\])
     ///     response := r - challenge * sk_sig
@@ -30,6 +62,34 @@ impl<N: Network> Request<N> {
         is_root: bool,
         program_checksum: Option<Field<N>>,
         is_dynamic: bool,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::prepare(
+            private_key,
+            program_id,
+            function_name,
+            inputs,
+            input_types,
+            root_tvk,
+            is_root,
+            program_checksum,
+            is_dynamic,
+            None,
+            rng,
+        )
+    }
+
+    fn prepare<R: Rng + CryptoRng>(
+        private_key: &PrivateKey<N>,
+        program_id: ProgramID<N>,
+        function_name: Identifier<N>,
+        inputs: impl ExactSizeIterator<Item = impl TryInto<Value<N>>>,
+        input_types: &[ValueType<N>],
+        root_tvk: Option<Field<N>>,
+        is_root: bool,
+        program_checksum: Option<Field<N>>,
+        is_dynamic: bool,
+        account: Option<(Address<N>, &[Field<N>])>,
         rng: &mut R,
     ) -> Result<Self> {
         // Ensure the number of inputs matches the number of input types.
@@ -67,11 +127,16 @@ impl<N: Network> Request<N> {
         let signer = Address::try_from(compute_key)?;
         // Compute the transition view key `tvk` as `r * signer`.
         let tvk = (*signer * r).to_x_coordinate();
+        let mut views = account.map(|(_, views)| views).unwrap_or_default().iter();
+        let signer = account.map_or(signer, |(owner, _)| owner);
         // Compute the transition commitment `tcm` as `Hash(tvk)`.
         let tcm = N::hash_psd2(&[tvk])?;
         // Compute the signer commitment `scm` as `Hash(signer || root_tvk)`.
         let root_tvk = root_tvk.unwrap_or(tvk);
-        let scm = N::hash_psd2(&[signer.deref().to_x_coordinate(), root_tvk])?;
+        let scm = match (account, program_checksum) {
+            (Some(_), Some(checksum)) => N::hash_psd4(&[signer.to_field()?, root_tvk, checksum])?,
+            _ => N::hash_psd2(&[signer.deref().to_x_coordinate(), root_tvk])?,
+        };
         // Compute 'is_root' as a field element.
         let is_root = if is_root { Field::<N>::one() } else { Field::<N>::zero() };
 
@@ -134,6 +199,19 @@ impl<N: Network> Request<N> {
                 }
                 // A record input is computed to its serial number.
                 ValueType::Record(record_name) => {
+                    if let Some(view) = views.next() {
+                        let Value::Record(record) = &input else { bail!("Missing account record") };
+                        ensure!(
+                            **record.owner() == signer && record.version().is_one(),
+                            "Incorrect account record owner or version"
+                        );
+                        let cm = record.account_commitment(&program_id, record_name, view)?;
+                        let gamma = N::hash_to_group_psd2(&[*view, cm])?;
+                        let sn = Record::<N, Plaintext<N>>::serial_number_from_gamma(&gamma, cm)?;
+                        let tag = Record::<N, Plaintext<N>>::tag(*view, cm)?;
+                        input_ids.push(InputID::Record(cm, gamma, *view, sn, tag));
+                        continue;
+                    }
                     // Compute the input ID (commitment, gamma, record view key, serial number, tag).
                     let input_id =
                         InputID::record(&program_id, record_name, &input, &signer, &view_key, &sk_sig, sk_tag)?;

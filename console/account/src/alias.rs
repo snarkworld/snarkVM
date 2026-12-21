@@ -25,12 +25,100 @@ use crate::{
     PrivateKey,
     Signature,
     TAddress,
+    ZAddress,
     t_address::sign_ml_dsa_65_with_context,
 };
 
 const ALIAS_DEPTH: u8 = 32;
 const REGISTER: &[u8] = b"aleo/pq/alias/register/v1";
 const AUTHORIZE: &[u8] = b"aleo/pq/alias/authorize/v1";
+
+/// A full-width, depth-32 proof over the address-sorted migration entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationProof {
+    pub index: u32,
+    pub siblings: [[u8; 64]; 32],
+}
+
+impl MigrationProof {
+    fn hash(domain: &[u8], level: u8, left: &[u8], right: &[u8]) -> [u8; 64] {
+        use blake2::{Blake2b512, Digest};
+        Blake2b512::new()
+            .chain_update(domain)
+            .chain_update([level])
+            .chain_update(left)
+            .chain_update(right)
+            .finalize()
+            .into()
+    }
+
+    fn leaf<N: Network>(entry: &[Field<N>]) -> Result<[u8; 64]> {
+        ensure!(entry.len() == 5, "Incorrect migration leaf width");
+        let mut bytes = N::ID.to_bytes_le()?;
+        for field in entry {
+            field.write_le(&mut bytes)?;
+        }
+        Ok(Self::hash(b"aleo/pq/registry/leaf/v1", 0, &bytes, &[]))
+    }
+
+    fn node(level: u8, left: &[u8; 64], right: &[u8; 64]) -> [u8; 64] {
+        Self::hash(b"aleo/pq/registry/node/v1", level, left, right)
+    }
+
+    /// Three little-endian fields store the complete digest without reduction.
+    fn fields<N: Network>(digest: &[u8; 64]) -> Result<[Field<N>; 3]> {
+        Ok([
+            Field::from_bits_le(&(&digest[..22]).to_bits_le())?,
+            Field::from_bits_le(&(&digest[22..44]).to_bits_le())?,
+            Field::from_bits_le(&(&digest[44..]).to_bits_le())?,
+        ])
+    }
+
+    pub fn build<N: Network>(leaves: &[Vec<Field<N>>], target: Option<usize>) -> Result<([Field<N>; 3], Option<Self>)> {
+        ensure!(
+            leaves.len() as u64 <= 1u64 << 32 && target.is_none_or(|i| i < leaves.len()),
+            "Invalid registry size or index"
+        );
+        let mut row = leaves.iter().map(|entry| Self::leaf::<N>(entry)).collect::<Result<Vec<_>>>()?;
+        let mut empty = Self::hash(b"aleo/pq/registry/empty/v1", 0, &[], &[]);
+        let mut index = target.unwrap_or_default();
+        let mut proof = Self { index: u32::try_from(index)?, siblings: [[0; 64]; 32] };
+        for level in 0..32u8 {
+            proof.siblings[usize::from(level)] = row.get(index ^ 1).copied().unwrap_or(empty);
+            index >>= 1;
+            row = row.chunks(2).map(|pair| Self::node(level, &pair[0], pair.get(1).unwrap_or(&empty))).collect();
+            empty = Self::node(level, &empty, &empty);
+        }
+        Ok((Self::fields(row.first().unwrap_or(&empty))?, target.map(|_| proof)))
+    }
+
+    /// Wallets supply the root fields from a trusted chain independently of the directory response.
+    pub fn verify<N: Network>(
+        &self,
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        destination: &ZAddress,
+        trusted: &[Field<N>; 3],
+    ) -> Result<()> {
+        let leaf = AliasRegistry::<N>::migration_leaf(
+            genesis,
+            owner,
+            destination.signing_identity(),
+            destination.sharing_digest(),
+        )?;
+        let mut digest = Self::leaf::<N>(&leaf)?;
+        for level in 0..32u8 {
+            let sibling = &self.siblings[usize::from(level)];
+            digest = if (self.index >> level) & 1 == 0 {
+                Self::node(level, &digest, sibling)
+            } else {
+                Self::node(level, sibling, &digest)
+            };
+        }
+        ensure!(&Self::fields::<N>(&digest)? == trusted, "Invalid migration digest path");
+        Ok(())
+    }
+}
 
 /// Proof of possession of both the legacy compute key's secret and the replacement ML-DSA key.
 #[derive(Clone)]
@@ -92,6 +180,8 @@ pub struct AliasRegistry<N: Network> {
 }
 
 impl<N: Network> AliasRegistry<N> {
+    pub const MIGRATION_DOMAIN: &'static str = "aleo/pq/migrate/leaf/v1";
+
     pub fn new(genesis: N::BlockHash) -> Result<Self> {
         Ok(Self { genesis, tree: N::merkle_tree_psd(&[])?, entries: HashMap::new(), closed: false })
     }
@@ -122,6 +212,17 @@ impl<N: Network> AliasRegistry<N> {
         owner.write_le(&mut bytes)?;
         signer.write_le(&mut bytes)?;
         bytes.to_bits_le().chunks(Field::<N>::size_in_data_bits()).map(Field::from_bits_le).collect()
+    }
+
+    /// Five fields, as in the original membership circuit, with a distinct domain for three-key bindings.
+    pub fn migration_leaf(
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        signer: TAddress,
+        sharing: [u8; 64],
+    ) -> Result<Vec<Field<N>>> {
+        let [a, b, c] = ZAddress::account_fields::<N>(genesis, signer, sharing)?;
+        Ok(vec![Field::new_domain_separator(Self::MIGRATION_DOMAIN), owner.to_field()?, a, b, c])
     }
 
     /// Registers a single, immutable replacement for the signer of the legacy signature.

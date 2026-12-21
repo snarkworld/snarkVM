@@ -57,6 +57,7 @@ impl<N: Network> Stack<N> {
             proving_keys: Default::default(),
             verifying_keys: Default::default(),
             transparent_transfers: Default::default(),
+            account_keys: Default::default(),
             program_address: program.id().to_address()?,
             program_checksum: program.to_checksum(),
             // Component names are unique within a program, so functions, closures, and views never collide here.

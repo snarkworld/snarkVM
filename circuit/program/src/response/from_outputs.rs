@@ -29,6 +29,36 @@ impl<A: Aleo> Response<A> {
         output_types: &[console::ValueType<A::Network>], // Note: Console type
         output_registers: &[Option<console::Register<A::Network>>], // Note: Console type
     ) -> Self {
+        Self::from_outputs_with_views(
+            signer,
+            network_id,
+            program_id,
+            function_name,
+            num_inputs,
+            tvk,
+            tcm,
+            outputs,
+            output_types,
+            output_registers,
+            None,
+        )
+    }
+
+    /// Account deliveries carry one checked recipient and symmetric view key per static record output.
+    pub fn from_outputs_with_views(
+        signer: &Address<A>,
+        network_id: &U16<A>,
+        program_id: &ProgramID<A>,
+        function_name: &Identifier<A>,
+        num_inputs: usize,
+        tvk: &Field<A>,
+        tcm: &Field<A>,
+        outputs: Vec<Value<A>>,
+        output_types: &[console::ValueType<A::Network>], // Note: Console type
+        output_registers: &[Option<console::Register<A::Network>>], // Note: Console type
+        deliveries: Option<&[(Field<A>, Field<A>)]>,
+    ) -> Self {
+        let mut views = deliveries.map(|entries| entries.iter());
         // Compute the function ID.
         let function_id = compute_function_id(network_id, program_id, function_name);
 
@@ -145,11 +175,28 @@ impl<A: Aleo> Response<A> {
                         let randomizer = A::hash_to_scalar_psd2(&[tvk.clone(), output_index]);
 
                         // Encrypt the record, using the randomizer.
-                        let (encrypted_record, record_view_key) = record.encrypt_symmetric(&randomizer);
+                        let (encrypted_record, record_view_key) = if let Some(views) = &mut views {
+                            let (recipient, view) = views.next().expect("One view key per record output");
+                            A::assert_eq(record.owner().deref().to_field(), recipient).expect("Recipient mismatch");
+                            A::assert_eq(record.nonce(), A::g_scalar_multiply(&randomizer))
+                                .expect("Record nonce mismatch");
+                            A::assert_eq(record.version(), snarkvm_circuit_types::U8::<A>::one())
+                                .expect("Invalid record version");
+                            (record.encrypt_symmetric_unchecked(view.clone()), view.clone())
+                        } else {
+                            record.encrypt_symmetric(&randomizer)
+                        };
 
-                        // Compute the record commitment.
                         let commitment =
                             record.to_commitment(program_id, &Identifier::constant(*record_name), &record_view_key);
+                        let commitment = if deliveries.is_some() {
+                            A::hash_psd2(&[
+                                Field::constant(console::Field::new_domain_separator("aleo/pq/program-cm/v1")),
+                                commitment,
+                            ])
+                        } else {
+                            commitment
+                        };
 
                         // Compute the record checksum, as the hash of the encrypted record.
                         let checksum = A::hash_bhp1024(&encrypted_record.to_bits_le());

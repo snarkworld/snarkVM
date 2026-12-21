@@ -154,8 +154,21 @@ impl<N: Network> ConfirmedTransaction<N> {
     fn accepted_builtin_operation_count(transaction: &Transaction<N>) -> Result<std::ops::RangeInclusive<usize>> {
         let Transaction::Builtin(_, call) = transaction else { bail!("Expected a built-in transaction") };
         Ok(match call.body.action {
-            BuiltinAction::Transfer { .. } | BuiltinAction::TransferAlias { .. } => 1..=3,
-            BuiltinAction::ProtectRecord { .. } | BuiltinAction::TransferPrivateAlias { .. } => 2..=2,
+            BuiltinAction::TransferAccount { .. }
+            | BuiltinAction::Transfer { .. }
+            | BuiltinAction::TransferAlias { .. } => 1..=3,
+            BuiltinAction::TransferPrivateMigrated { .. }
+            | BuiltinAction::ProtectRecord { .. }
+            | BuiltinAction::TransferPrivateAlias { .. } => 2..=2,
+            BuiltinAction::ExecuteAccount { .. } => 1..=17,
+            BuiltinAction::TransferRecords { count, .. } | BuiltinAction::TransferNotes { count, .. } => {
+                let notes = call.notes()?;
+                let flow = notes.deposit > 0 || notes.withdrawal > 0;
+                let n = 1 + usize::from(count) + usize::from(!notes.input.is_zero()) + usize::from(flow);
+                n..=n
+            }
+            BuiltinAction::MigrateAccount { .. } => 5..=5,
+            BuiltinAction::PublishAccount { .. } => 2..=2,
             BuiltinAction::RegisterAlias { .. } => 3..=3,
             BuiltinAction::BondValidator { .. } => 5..=7,
             BuiltinAction::BondPublic { .. } => 4..=6,

@@ -16,7 +16,7 @@
 use super::*;
 
 use console::{
-    account::{AliasRegistry, TAddress},
+    account::{AliasRegistry, MigrationProof, TAddress, ZAddress},
     network::MerklePath,
     types::{Boolean, U32},
 };
@@ -90,7 +90,22 @@ mapping alias_root:
 mapping protected_records:
     key as field.public;
     value as field.public;
+
+mapping sharing_keys:
+    key as address.public;
+    value as [u8; 1249u32].public;
+
+mapping sharing_owners:
+    key as [u8; 64u32].public;
+    value as address.public;
+
+mapping account_notes:
+    key as field.public;
+    value as boolean.public;
 ";
+
+type DirectoryEntry<N> = (ZAddress, Option<(Field<N>, MerklePath<N, 32>, MigrationProof)>);
+type FrozenRegistry<N> = (Field<N>, Option<MerklePath<N, 32>>, [Field<N>; 3], Option<MigrationProof>);
 
 /// The outcome of applying an authorized native transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
@@ -126,20 +141,84 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    fn directory_entry(&self, owner: Address<N>) -> Result<Option<ZAddress>> {
+        let entry = self.finalize_store().get_value_confirmed(
+            CREDITS_T_PROGRAM_ID.parse()?,
+            "sharing_keys".parse()?,
+            &Plaintext::from(Literal::Address(owner)),
+        )?;
+        entry
+            .map(|value| {
+                let Value::Plaintext(bytes) = value else { bail!("Malformed directory entry") };
+                ZAddress::from_bytes_le(&read_bytes::<N, { ZAddress::SIZE_IN_BYTES }>(bytes)?)
+            })
+            .transpose()
+    }
+
+    /// Resolves a receiving key against the sealed migration tree or the derived public identifier.
+    pub fn account_destination(&self, owner: Address<N>) -> Result<Option<ZAddress>> {
+        Ok(self.account_entry(owner)?.map(|(destination, _)| destination))
+    }
+
+    /// Returns both proofs for a migrated account and no path for a derived account.
+    pub fn account_entry(&self, owner: Address<N>) -> Result<Option<DirectoryEntry<N>>> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Account directory disabled");
+        let Some(destination) = self.directory_entry(owner)? else { return Ok(None) };
+        let genesis = self.block_store().get_block_hash(0)?.context("Missing directory genesis")?;
+        let paired = self.finalize_store().get_value_confirmed(
+            CREDITS_T_PROGRAM_ID.parse()?,
+            "aliases".parse()?,
+            &Plaintext::from(Literal::Address(owner)),
+        )?;
+        let proof = if let Some(signer) = paired {
+            ensure!(signer == Value::from(t_key(&destination.signing_identity())), "Directory signer mismatch");
+            let (root, path, strong) = self.account_witness(owner)?;
+            destination.verify_migration::<N>(genesis, owner, root, &path)?;
+            strong.verify::<N>(genesis, owner, &destination, &self.account_root_fields()?)?;
+            Some((root, path, strong))
+        } else {
+            ensure!(destination.account_address::<N>(genesis)? == owner, "Incorrect derived account");
+            None
+        };
+        Ok(Some((destination, proof)))
+    }
+
+    /// The registry is immutable once the freeze block has been committed.
+    pub fn account_root(&self) -> Result<Field<N>> {
+        self.registry_field(0)
+    }
+
+    pub fn account_root_fields(&self) -> Result<[Field<N>; 3]> {
+        Ok([self.registry_field(1)?, self.registry_field(2)?, self.registry_field(3)?])
+    }
+
+    fn registry_field(&self, index: u8) -> Result<Field<N>> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases disabled");
+        match self.finalize_store().get_value_confirmed(
+            CREDITS_T_PROGRAM_ID.parse()?,
+            "alias_root".parse()?,
+            &count_key(index),
+        )? {
+            Some(Value::Plaintext(Plaintext::Literal(Literal::Field(root), _))) => Ok(root),
+            _ => bail!("Alias registry is not frozen"),
+        }
+    }
+
     /// Rebuilds the public witness from the sealed registry. No signing secret is required.
     pub fn alias_witness(&self, owner: Address<N>) -> Result<(Field<N>, MerklePath<N, 32>)> {
-        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases disabled");
-        let stored = self
-            .finalize_store()
-            .get_value_confirmed(CREDITS_T_PROGRAM_ID.parse()?, "alias_root".parse()?, &count_key(0))?
-            .context("Alias registry is not frozen")?;
-        let (root, path) = self.alias_tree(Some(owner))?;
-        ensure!(stored == Value::from(Plaintext::from(Literal::Field(root))), "Alias registry root mismatch");
-        Ok((root, path.context("Unregistered alias owner")?))
+        let (root, path, _) = self.account_witness(owner)?;
+        Ok((root, path))
+    }
+
+    pub fn account_witness(&self, owner: Address<N>) -> Result<(Field<N>, MerklePath<N, 32>, MigrationProof)> {
+        let stored = self.account_root()?;
+        let (root, path, digest, strong) = self.alias_tree(Some(owner))?;
+        ensure!(stored == root && self.account_root_fields()? == digest, "Alias registry root mismatch");
+        Ok((root, path.context("Unregistered alias owner")?, strong.context("Missing migration proof")?))
     }
 
     // Storage iteration order is backend-dependent. The canonical key order is the owner's little-endian encoding.
-    fn alias_tree(&self, owner: Option<Address<N>>) -> Result<(Field<N>, Option<MerklePath<N, 32>>)> {
+    fn alias_tree(&self, owner: Option<Address<N>>) -> Result<FrozenRegistry<N>> {
         let entries = self.finalize_store().get_mapping_confirmed(CREDITS_T_PROGRAM_ID.parse()?, "aliases".parse()?)?;
         let mut pairs = Vec::with_capacity(entries.len());
         for (key, value) in entries {
@@ -157,24 +236,36 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 if owner == Some(address) {
                     index = Some(leaves.len());
                 }
-                leaves.push(AliasRegistry::<N>::leaf(genesis, address, signer)?);
+                leaves.push(match self.directory_entry(address)? {
+                    Some(destination) => {
+                        ensure!(destination.signing_identity() == signer, "Directory signer mismatch");
+                        AliasRegistry::<N>::migration_leaf(genesis, address, signer, destination.sharing_digest())?
+                    }
+                    None => AliasRegistry::<N>::leaf(genesis, address, signer)?,
+                });
             }
         }
         let tree = N::merkle_tree_psd::<32>(&leaves)?;
-        Ok((*tree.root(), index.map(|i| tree.prove(i, &leaves[i])).transpose()?))
+        let (digest, strong) = MigrationProof::build(&leaves, index)?;
+        Ok((*tree.root(), index.map(|i| tree.prove(i, &leaves[i])).transpose()?, digest, strong))
     }
 
     /// Creates the native mappings at activation and seals the registry before the freeze block's transactions.
     pub(super) fn initialize_credits_t_mappings(&self, height: u32) -> Result<Vec<FinalizeOperation<N>>> {
         if N::CREDITS_ALIAS_FREEZE_HEIGHT == Some(height) {
-            let (root, _) = self.alias_tree(None)?;
-            let op = self.finalize_store().insert_key_value(
-                CREDITS_T_PROGRAM_ID.parse()?,
-                "alias_root".parse()?,
-                count_key(0),
-                Value::from(Plaintext::from(Literal::Field(root))),
-            )?;
-            return Ok(vec![op]);
+            let (root, _, [a, b, c], _) = self.alias_tree(None)?;
+            return [root, a, b, c]
+                .into_iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    self.finalize_store().insert_key_value(
+                        CREDITS_T_PROGRAM_ID.parse()?,
+                        "alias_root".parse()?,
+                        count_key(u8::try_from(index)?),
+                        Value::from(Plaintext::from(Literal::Field(field))),
+                    )
+                })
+                .collect();
         }
         if N::CREDITS_T_ACTIVATION_HEIGHT != Some(height) {
             return Ok(Vec::new());
@@ -269,7 +360,48 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ensure!(*transaction.id() == transaction.to_root()?, "Incorrect built-in transaction ID");
         ensure!(self.alias_authorized(signed, false)?, "Unauthorized account alias");
         Self::builtin_fee(signed)?;
-        signed.verify()
+        signed.verify()?;
+        if matches!(signed.body.action, BuiltinAction::ExecuteAccount { .. }) {
+            self.account_future(signed, height)?;
+        }
+        Ok(())
+    }
+
+    fn account_future(&self, signed: &SignedBuiltin<N>, height: u32) -> Result<console::program::Future<N>> {
+        use console::program::Future;
+        use snarkvm_ledger_block::AccountProgram;
+        let request = signed.account_program()?;
+        let BuiltinAddress::Legacy(owner) = signed.body.signer else { bail!("Expected a standard account") };
+        ensure!(
+            !self.restrictions.is_program_restricted(&request.program, height)
+                && !self.restrictions.is_function_restricted(&request.program, &request.function, height)
+                && !self.restrictions.arguments().contains_key(&Locator::new(request.program, request.function)),
+            "Restricted program invocation"
+        );
+        let stack = self.process().get_stack(request.program)?;
+        ensure!(
+            !snarkvm_synthesizer_process::aleo_protocol_controls::is_built_in_program(&request.program)
+                && stack.program().imports().is_empty()
+                && (request.edition > 0 || stack.program().contains_constructor()),
+            "Unsupported program or edition"
+        );
+        let consensus = N::CONSENSUS_VERSION(height)?;
+        ensure!(
+            snarkvm_synthesizer_process::minimum_cost_in_microcredits_v3(&stack, &request.function, Some(consensus))?
+                <= AccountProgram::<N>::COMPUTE_BUDGET,
+            "Program exceeds the account compute budget"
+        );
+        macro_rules! evaluate {
+            ($process:expr, $network:path, $aleo:path) => {{
+                let request = cast_ref!(&request as AccountProgram<$network>);
+                let owner = cast_ref!(owner as Address<$network>);
+                let stack = $process.get_stack(request.program)?;
+                let future = try_vm_runtime(|| stack.evaluate_account::<$aleo>(request, *owner))
+                    .map_err(|_| anyhow!("Invalid account execution"))??;
+                Ok(cast_ref!(future as Future<N>).clone())
+            }};
+        }
+        process!(self, evaluate)
     }
 
     // Admission reads confirmed state. Finalization must also see registrations earlier in this block.
@@ -287,16 +419,57 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 store.get_value_confirmed(program, name.parse()?, key)
             }
         };
-        let paired = lookup("aliases", &Plaintext::from(Literal::Address(owner)))?;
+        let owner_key = Plaintext::from(Literal::Address(owner));
+        let paired = lookup("aliases", &owner_key)?;
+        let published = || lookup("sharing_keys", &owner_key);
         Ok(match signed.body.action {
+            BuiltinAction::MigrateAccount { replacement, sharing } => {
+                paired.is_none()
+                    && published()?.is_none()
+                    && lookup("alias_signers", &t_key(&replacement))?.is_none()
+                    && lookup("sharing_owners", &byte_array(&sharing))?.is_none()
+            }
+            BuiltinAction::ExecuteAccount { root, replacement, sharing, .. }
+            | BuiltinAction::TransferRecords { root, replacement, sharing, .. }
+            | BuiltinAction::TransferNotes { root, replacement, sharing, .. } => {
+                if lookup("alias_root", &count_key(0))? != Some(Value::from(Plaintext::from(Literal::Field(root)))) {
+                    return Ok(false);
+                }
+                if let Some(signer) = paired {
+                    if signer != Value::from(t_key(&replacement)) || published()?.is_none() {
+                        return Ok(false);
+                    }
+                } else if ZAddress::derive_account::<N>(signed.body.genesis, replacement, sharing)? != owner {
+                    return Ok(false);
+                }
+                if matches!(signed.body.action, BuiltinAction::ExecuteAccount { .. }) {
+                    return Ok(true);
+                }
+                let notes = signed.notes()?;
+                if !notes.input.is_zero()
+                    && lookup("account_notes", &Plaintext::from(Literal::Field(notes.input)))?
+                        != Some(Value::from(Plaintext::from(Literal::Boolean(Boolean::new(true)))))
+                {
+                    return Ok(false);
+                }
+                for output in &notes.outputs {
+                    if lookup("account_notes", &Plaintext::from(Literal::Field(output.commitment)))?.is_some() {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            BuiltinAction::PublishAccount { .. } => paired.is_none() && published()?.is_none(),
+            BuiltinAction::TransferAccount { root: None, .. } => paired.is_none(),
             BuiltinAction::RegisterAlias { replacement } => {
-                paired.is_none() && lookup("alias_signers", &t_key(&replacement))?.is_none()
+                paired.is_none() && published()?.is_none() && lookup("alias_signers", &t_key(&replacement))?.is_none()
             }
             BuiltinAction::ProtectRecord { replacement, lock, .. } => {
                 paired == Some(Value::from(t_key(&replacement)))
                     && lookup("protected_records", &Plaintext::from(Literal::Field(lock)))?.is_none()
             }
-            BuiltinAction::TransferPrivateAlias { replacement, root, seal, .. } => {
+            BuiltinAction::TransferPrivateMigrated { replacement, root, seal, .. }
+            | BuiltinAction::TransferPrivateAlias { replacement, root, seal, .. } => {
                 let serial = signed
                     .record_transition()
                     .and_then(|t| t.serial_numbers().next())
@@ -306,11 +479,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     && lookup("alias_root", &count_key(0))? == Some(Value::from(Plaintext::from(Literal::Field(root))))
                     && lookup("protected_records", &key)? == Some(Value::from(Plaintext::from(Literal::Field(seal))))
             }
-            BuiltinAction::TransferAlias { replacement, root, .. } => {
+            BuiltinAction::TransferAccount { replacement, root: Some(root), .. }
+            | BuiltinAction::TransferAlias { replacement, root, .. } => {
                 paired == Some(Value::from(t_key(&replacement)))
                     && lookup("alias_root", &count_key(0))? == Some(Value::from(Plaintext::from(Literal::Field(root))))
             }
-            _ => paired.is_none(),
+            _ => paired.is_none() && published()?.is_none(),
         })
     }
 
@@ -336,13 +510,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         match signed.body.action {
             BuiltinAction::Transfer { .. } => (),
-            BuiltinAction::RegisterAlias { .. } => {
+            BuiltinAction::MigrateAccount { .. } | BuiltinAction::RegisterAlias { .. } => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height < h), "Alias registration closed")
             }
             BuiltinAction::ProtectRecord { .. } => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Aliases disabled")
             }
-            BuiltinAction::TransferPrivateAlias { .. } | BuiltinAction::TransferAlias { .. } => {
+            BuiltinAction::ExecuteAccount { .. }
+            | BuiltinAction::TransferRecords { .. }
+            | BuiltinAction::TransferNotes { .. }
+            | BuiltinAction::PublishAccount { .. }
+            | BuiltinAction::TransferAccount { .. }
+            | BuiltinAction::TransferPrivateMigrated { .. }
+            | BuiltinAction::TransferPrivateAlias { .. }
+            | BuiltinAction::TransferAlias { .. } => {
                 ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height > h), "Alias tree has not frozen")
             }
             BuiltinAction::BondLegacy { .. }
@@ -380,13 +561,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Debits the fee and runs the action in a separate checkpoint within the block's atomic scope.
-    pub(super) fn finalize_builtin(&self, signed: &SignedBuiltin<N>, height: u32) -> Result<BuiltinOutcome<N>> {
+    pub(super) fn finalize_builtin(
+        &self,
+        signed: &SignedBuiltin<N>,
+        state: FinalizeGlobalState,
+    ) -> Result<BuiltinOutcome<N>> {
+        let height = state.block_height();
         Self::ensure_builtin_active(signed, height)?;
 
         let body = &signed.body;
         if !self.alias_authorized(signed, true)? {
             return Ok(BuiltinOutcome::Unauthorized);
         }
+        let invocation = if matches!(body.action, BuiltinAction::ExecuteAccount { .. }) {
+            let Ok(future) = self.account_future(signed, height) else { return Ok(BuiltinOutcome::Unauthorized) };
+            Some((self.process().get_stack(future.program_id())?, future, body.intent_field()?))
+        } else {
+            None
+        };
         let account = Identifier::from_str("account")?;
         let payer_key = body.signer.mapping_key()?;
         let payer_balance = self.builtin_balance(ProgramID::credits(), account, &payer_key)?;
@@ -413,7 +605,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Value::from(Plaintext::from(Literal::Field(*seal))),
                 )
                 .map(|op| Some(vec![op])),
-            BuiltinAction::TransferPrivateAlias { .. } => {
+            BuiltinAction::TransferPrivateMigrated { .. } | BuiltinAction::TransferPrivateAlias { .. } => {
                 let serial = signed
                     .record_transition()
                     .and_then(|t| t.serial_numbers().next())
@@ -423,6 +615,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     .remove_key_value(CREDITS_T_PROGRAM_ID.parse()?, "protected_records".parse()?, &key)
                     .and_then(|op| Ok(Some(vec![op.context("Missing protected record")?])))
             }
+            BuiltinAction::ExecuteAccount { .. } => invocation
+                .context("Missing account invocation")
+                .map(|(stack, future, intent)| stack.finalize_account(state, store, &future, intent).ok()),
+            BuiltinAction::TransferRecords { .. } | BuiltinAction::TransferNotes { .. } => {
+                self.finalize_notes(payer_key, signed, balance_after_fee)
+            }
+            BuiltinAction::MigrateAccount { .. } | BuiltinAction::PublishAccount { .. } => {
+                self.finalize_directory(payer_key, signed).map(Some)
+            }
+            BuiltinAction::TransferAccount { recipient, amount, .. } => self.finalize_builtin_transfer(
+                payer_key,
+                &BuiltinAddress::Legacy(*recipient),
+                account,
+                balance_after_fee,
+                *amount,
+            ),
             BuiltinAction::RegisterAlias { replacement } => {
                 self.finalize_registration(payer_key, replacement).map(Some)
             }
@@ -450,6 +658,70 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(error)
             }
         }
+    }
+
+    fn finalize_notes(
+        &self,
+        owner: Plaintext<N>,
+        signed: &SignedBuiltin<N>,
+        balance: u64,
+    ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
+        let notes = signed.notes()?;
+        let Some(updated) = balance.checked_sub(notes.deposit).and_then(|b| b.checked_add(notes.withdrawal)) else {
+            return Ok(None);
+        };
+        let store = self.finalize_store();
+        let program = CREDITS_T_PROGRAM_ID.parse()?;
+        let mapping = "account_notes".parse()?;
+        let mut ops = Vec::with_capacity(4);
+        if notes.deposit > 0 || notes.withdrawal > 0 {
+            ops.push(store.update_key_value(
+                ProgramID::credits(),
+                "account".parse()?,
+                owner,
+                Value::from(amount_value(updated)),
+            )?);
+        }
+        let state = |active| Value::from(Plaintext::from(Literal::Boolean(Boolean::new(active))));
+        if !notes.input.is_zero() {
+            // Retain spent commitments so that no subsequent deposit can recreate an old input.
+            ops.push(store.update_key_value(
+                program,
+                mapping,
+                Plaintext::from(Literal::Field(notes.input)),
+                state(false),
+            )?);
+        }
+        for output in &notes.outputs {
+            ops.push(store.insert_key_value(
+                program,
+                mapping,
+                Plaintext::from(Literal::Field(output.commitment)),
+                state(true),
+            )?);
+        }
+        Ok(Some(ops))
+    }
+
+    fn finalize_directory(&self, owner: Plaintext<N>, signed: &SignedBuiltin<N>) -> Result<Vec<FinalizeOperation<N>>> {
+        let program = CREDITS_T_PROGRAM_ID.parse()?;
+        let destination = signed.account_destination()?;
+        let store = self.finalize_store();
+        let mut operations = if let BuiltinAction::MigrateAccount { replacement, sharing } = signed.body.action {
+            let mut ops = self.finalize_registration(owner.clone(), &replacement)?;
+            ops.push(store.insert_key_value(
+                program,
+                "sharing_owners".parse()?,
+                byte_array(&sharing),
+                Value::from(owner.clone()),
+            )?);
+            ops
+        } else {
+            Vec::with_capacity(1)
+        };
+        let value = Value::from(byte_array(&destination.to_bytes_le()?));
+        operations.push(store.insert_key_value(program, "sharing_keys".parse()?, owner, value)?);
+        Ok(operations)
     }
 
     fn finalize_registration(&self, owner: Plaintext<N>, replacement: &TAddress) -> Result<Vec<FinalizeOperation<N>>> {
@@ -505,19 +777,23 @@ fn count_key<N: Network>(index: u8) -> Plaintext<N> {
     Plaintext::from(Literal::U8(U8::new(index)))
 }
 
-fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
-    let Plaintext::Array(bytes, _) = value else {
-        bail!("Invalid transparent address mapping value");
-    };
-    ensure!(bytes.len() == TAddress::SIZE_IN_BYTES, "Invalid transparent address mapping value length");
-    let mut address = [0; TAddress::SIZE_IN_BYTES];
-    for (target, byte) in address.iter_mut().zip_eq(bytes) {
-        let Plaintext::Literal(Literal::U8(value), _) = byte else {
-            bail!("Invalid transparent address mapping key byte");
-        };
+fn byte_array<N: Network>(bytes: &[u8]) -> Plaintext<N> {
+    Plaintext::Array(bytes.iter().map(|&b| Plaintext::from(Literal::U8(U8::new(b)))).collect(), Default::default())
+}
+
+fn read_bytes<N: Network, const LEN: usize>(value: Plaintext<N>) -> Result<[u8; LEN]> {
+    let Plaintext::Array(bytes, _) = value else { bail!("Invalid native byte array") };
+    ensure!(bytes.len() == LEN, "Invalid native byte array length");
+    let mut result = [0; LEN];
+    for (target, byte) in result.iter_mut().zip_eq(bytes) {
+        let Plaintext::Literal(Literal::U8(value), _) = byte else { bail!("Expected native byte") };
         *target = *value;
     }
-    TAddress::try_from(address)
+    Ok(result)
+}
+
+fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
+    TAddress::try_from(read_bytes::<N, { TAddress::SIZE_IN_BYTES }>(value)?)
 }
 
 const MIN_BOND_CALL: u64 = 1_000_000;
@@ -1115,7 +1391,7 @@ mod tests {
         let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
         let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing development transfer height")?;
         let staking = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing development staking height")?;
-        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 11);
+        assert_eq!(vm.initialize_credits_t_mappings(transfers)?.len(), 14);
         Ok((vm, staking))
     }
 
@@ -1148,7 +1424,7 @@ mod tests {
         let signed = signer.sign(height, action)?;
         signed.verify()?;
         let outcome = atomic_batch_scope!(vm.finalize_store(), {
-            let outcome = vm.finalize_builtin(&signed, height)?;
+            let outcome = vm.finalize_builtin(&signed, crate::vm::test_helpers::sample_finalize_state(height))?;
             match &outcome {
                 BuiltinOutcome::UnpayableFee | BuiltinOutcome::Unauthorized => (),
                 BuiltinOutcome::Accepted(operations) => {
@@ -1512,7 +1788,10 @@ mod tests {
             "aliases",
             "alias_signers",
             "alias_root",
-            "protected_records"
+            "protected_records",
+            "sharing_keys",
+            "sharing_owners",
+            "account_notes",
         ]);
         let address_type: console::program::PlaintextType<CurrentNetwork> =
             format!("[u8; {}u32]", TAddress::SIZE_IN_BYTES).parse()?;
@@ -2208,7 +2487,7 @@ mod tests {
             Value::from(amount_value(legacy_opening)),
         )?;
         assert!(matches!(
-            atomic_batch_scope!(store, { vm.finalize_builtin(&deposit, height) })?,
+            atomic_batch_scope!(store, { vm.finalize_builtin(&deposit, crate::vm::test_helpers::sample_finalize_state(height)) })?,
             BuiltinOutcome::Accepted(operations) if operations.len() == 3
         ));
         let (transfer_fee, transfer) = execute(&vm, height, &p521, BuiltinAction::Transfer {

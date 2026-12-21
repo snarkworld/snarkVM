@@ -73,6 +73,13 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             13 => BuiltinFunction::ProtectRecord,
             14 => BuiltinFunction::TransferPrivateAlias,
             12 => BuiltinFunction::TransferAlias,
+            15 => BuiltinFunction::MigrateAccount,
+            16 => BuiltinFunction::PublishAccount,
+            17 => BuiltinFunction::TransferAccount,
+            18 => BuiltinFunction::TransferPrivateMigrated,
+            19 => BuiltinFunction::TransferNotes,
+            21 => BuiltinFunction::TransferRecords,
+            20 => BuiltinFunction::ExecuteAccount,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -134,6 +141,43 @@ impl<N: Network> BuiltinAction<N> {
                 amount.write_le(writer)
             }
             Self::ClaimLegacy { staker } => staker.write_le(writer),
+            Self::ExecuteAccount { replacement, sharing, root, size, payload } => {
+                replacement.write_le(&mut writer)?;
+                sharing.write_le(&mut writer)?;
+                root.write_le(&mut writer)?;
+                size.write_le(&mut writer)?;
+                payload.write_le(writer)
+            }
+            Self::TransferRecords { replacement, sharing, root, count, payload }
+            | Self::TransferNotes { replacement, sharing, root, count, payload } => {
+                replacement.write_le(&mut writer)?;
+                sharing.write_le(&mut writer)?;
+                root.write_le(&mut writer)?;
+                count.write_le(&mut writer)?;
+                payload.write_le(writer)
+            }
+            Self::MigrateAccount { replacement, sharing } | Self::PublishAccount { replacement, sharing } => {
+                replacement.write_le(&mut writer)?;
+                sharing.write_le(writer)
+            }
+            Self::TransferAccount { replacement, sharing, root, recipient, amount } => {
+                replacement.write_le(&mut writer)?;
+                sharing.write_le(&mut writer)?;
+                root.is_some().write_le(&mut writer)?;
+                if let Some(root) = root {
+                    root.write_le(&mut writer)?;
+                }
+                recipient.write_le(&mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::TransferPrivateMigrated { replacement, sharing, root, seal, transition, payload } => {
+                replacement.write_le(&mut writer)?;
+                sharing.write_le(&mut writer)?;
+                root.write_le(&mut writer)?;
+                seal.write_le(&mut writer)?;
+                transition.write_le(&mut writer)?;
+                payload.write_le(writer)
+            }
             Self::RegisterAlias { replacement } => replacement.write_le(writer),
             Self::ProtectRecord { replacement, lock, seal } => {
                 replacement.write_le(&mut writer)?;
@@ -189,6 +233,50 @@ impl<N: Network> BuiltinAction<N> {
             BuiltinFunction::UnbondLegacy => {
                 Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
             }
+            BuiltinFunction::ExecuteAccount => Self::ExecuteAccount {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                size: u16::read_le(&mut reader)?,
+                payload: Field::read_le(reader)?,
+            },
+            BuiltinFunction::TransferRecords => Self::TransferRecords {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                count: u8::read_le(&mut reader)?,
+                payload: Field::read_le(reader)?,
+            },
+            BuiltinFunction::TransferNotes => Self::TransferNotes {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                count: u8::read_le(&mut reader)?,
+                payload: Field::read_le(reader)?,
+            },
+            BuiltinFunction::MigrateAccount => Self::MigrateAccount {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(reader)?,
+            },
+            BuiltinFunction::PublishAccount => Self::PublishAccount {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(reader)?,
+            },
+            BuiltinFunction::TransferAccount => Self::TransferAccount {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(&mut reader)?,
+                root: bool::read_le(&mut reader)?.then(|| Field::read_le(&mut reader)).transpose()?,
+                recipient: Address::read_le(&mut reader)?,
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::TransferPrivateMigrated => Self::TransferPrivateMigrated {
+                replacement: TAddress::read_le(&mut reader)?,
+                sharing: <[u8; 64]>::read_le(&mut reader)?,
+                root: Field::read_le(&mut reader)?,
+                seal: Field::read_le(&mut reader)?,
+                transition: Field::read_le(&mut reader)?,
+                payload: Field::read_le(reader)?,
+            },
             BuiltinFunction::RegisterAlias => Self::RegisterAlias { replacement: TAddress::read_le(reader)? },
             BuiltinFunction::ProtectRecord => Self::ProtectRecord {
                 replacement: TAddress::read_le(&mut reader)?,
@@ -237,11 +325,60 @@ impl<N: Network> BuiltinAuthorization<N> {
             Ok(proof)
         };
         match (tag, body.signer) {
+            (EXECUTE_AUTH, BuiltinAddress::Legacy(_)) => {
+                let BuiltinAction::ExecuteAccount { size, .. } = body.action else {
+                    return Err(error("Incorrect program action"));
+                };
+                Ok(Self::Execute(
+                    read_ml(&mut reader)?,
+                    Box::new(read_proof(&mut reader)?),
+                    Box::new(AccountProgram::read(size, reader)?),
+                ))
+            }
+            (NOTES_AUTH, BuiltinAddress::Legacy(_)) => {
+                let (BuiltinAction::TransferRecords { count, .. } | BuiltinAction::TransferNotes { count, .. }) =
+                    body.action
+                else {
+                    return Err(error("Incorrect note action"));
+                };
+                Ok(Self::Notes(
+                    read_ml(&mut reader)?,
+                    Box::new(read_proof(&mut reader)?),
+                    Box::new(NoteBatch::read(
+                        count,
+                        matches!(body.action, BuiltinAction::TransferRecords { .. }),
+                        reader,
+                        read_proof,
+                    )?),
+                ))
+            }
+            (MIGRATE_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::MigrateAccount { .. }) =>
+            {
+                Ok(Self::MigrateAccount(
+                    read_ml(&mut reader)?,
+                    Box::new(ZAddress::read_le(&mut reader)?),
+                    Box::new(read_proof(&mut reader)?),
+                ))
+            }
+            (PUBLISH_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::PublishAccount { .. }) =>
+            {
+                Ok(Self::PublishAccount(read_ml(&mut reader)?, Box::new(ZAddress::read_le(reader)?)))
+            }
+            (DERIVED_AUTH, BuiltinAddress::Legacy(_))
+                if matches!(body.action, BuiltinAction::TransferAccount { root: None, .. }) =>
+            {
+                Ok(Self::Derived(read_ml(&mut reader)?))
+            }
             (PROTECT_AUTH, BuiltinAddress::Legacy(_)) if matches!(body.action, BuiltinAction::ProtectRecord { .. }) => {
                 Ok(Self::ProtectRecord(read_ml(&mut reader)?, Box::new(read_proof(&mut reader)?)))
             }
             (PRIVATE_AUTH, BuiltinAddress::Legacy(_))
-                if matches!(body.action, BuiltinAction::TransferPrivateAlias { .. }) =>
+                if matches!(
+                    body.action,
+                    BuiltinAction::TransferPrivateAlias { .. } | BuiltinAction::TransferPrivateMigrated { .. }
+                ) =>
             {
                 Ok(Self::TransferPrivateAlias(
                     read_ml(&mut reader)?,
@@ -256,7 +393,10 @@ impl<N: Network> BuiltinAuthorization<N> {
                 Ok(Self::RegisterAlias(Signature::read_le(&mut reader)?, read_ml(&mut reader)?))
             }
             (TRANSFER_ALIAS_AUTH, BuiltinAddress::Legacy(_))
-                if matches!(body.action, BuiltinAction::TransferAlias { .. }) =>
+                if matches!(
+                    body.action,
+                    BuiltinAction::TransferAlias { .. } | BuiltinAction::TransferAccount { root: Some(_), .. }
+                ) =>
             {
                 let auth = read_ml(&mut reader)?;
                 let proof = read_proof(&mut reader)?;
@@ -281,6 +421,38 @@ impl<N: Network> BuiltinAuthorization<N> {
 
     pub(super) fn write_le<W: Write>(&self, signer: BuiltinAddress<N>, mut writer: W) -> IoResult<()> {
         match (self, signer) {
+            (Self::Execute(auth, proof, program), BuiltinAddress::Legacy(_)) => {
+                EXECUTE_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                proof.write_le(&mut writer)?;
+                writer.write_all(&program.encode().map_err(|e| error(e.to_string()))?)
+            }
+            (Self::Notes(auth, proof, notes), BuiltinAddress::Legacy(_)) => {
+                NOTES_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                proof.write_le(&mut writer)?;
+                notes.write(writer)
+            }
+            (Self::MigrateAccount(auth, destination, proof), BuiltinAddress::Legacy(_)) => {
+                MIGRATE_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                destination.write_le(&mut writer)?;
+                proof.write_le(writer)
+            }
+            (Self::PublishAccount(auth, destination), BuiltinAddress::Legacy(_)) => {
+                PUBLISH_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(&mut writer)?;
+                destination.write_le(writer)
+            }
+            (Self::Derived(auth), BuiltinAddress::Legacy(_)) => {
+                DERIVED_AUTH.write_le(&mut writer)?;
+                auth.public_key.write_le(&mut writer)?;
+                auth.signature.write_le(writer)
+            }
             (Self::RegisterAlias(signature, auth), BuiltinAddress::Legacy(_)) => {
                 REGISTER_ALIAS_AUTH.write_le(&mut writer)?;
                 signature.write_le(&mut writer)?;

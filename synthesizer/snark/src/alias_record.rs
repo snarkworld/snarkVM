@@ -21,7 +21,7 @@ use circuit::{
     environment::prelude::{One as _, ToBits as _, ToField as _, Zero as _},
 };
 use console::{
-    account::{GraphKey, PrivateKey, ViewKey},
+    account::{GraphKey, PrivateKey, Signature, ViewKey},
     program::{Ciphertext, Entry, Identifier, Literal, Owner, Plaintext, ProgramID, Record, StatePath},
     types::{Address, Field, Scalar, U8, U64},
 };
@@ -68,6 +68,74 @@ macro_rules! cached_keys {
             .map_err(|e| anyhow!("Record circuit setup: {e}"))
     }};
 }
+
+const MIGRATE: &str = "credits_t.aleo/migrate_account";
+
+/// The public intent includes both key commitments, the original address, chain, expiry and fee.
+pub struct MigrationStatement<N: Network> {
+    pub owner: Address<N>,
+    pub intent: Field<N>,
+}
+
+impl<N: Network> MigrationStatement<N> {
+    fn domains() -> [Field<N>; 2] {
+        ["aleo.migrate.signer.v1", "aleo.migrate.sharing.v1"].map(Field::new_domain_separator)
+    }
+
+    fn signatures<R: Rng + CryptoRng>(&self, old: &PrivateKey<N>, rng: &mut R) -> Result<[Signature<N>; 2]> {
+        ensure!(Address::try_from(old)? == self.owner, "Incorrect migration owner");
+        let [signing, sharing] = Self::domains();
+        Ok([old.sign(&[signing, self.intent], rng)?, old.sign(&[sharing, self.intent], rng)?])
+    }
+
+    fn synthesize<A: Aleo<Network = N>>(
+        &self,
+        signatures: &[Signature<N>; 2],
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| {
+            let owner = circuit::Field::<A>::new(Mode::Public, self.owner.to_field()?);
+            let intent = circuit::Field::<A>::new(Mode::Public, self.intent);
+            let address = circuit::Address::<A>::new(Mode::Private, self.owner);
+            A::assert_eq(address.to_field(), owner)?;
+            for (signature, domain) in signatures.iter().zip_eq(Self::domains()) {
+                let signature = circuit::Signature::<A>::new(Mode::Private, *signature);
+                A::assert(signature.verify(&address, &[circuit::Field::constant(domain), intent.clone()]))?;
+            }
+            ensure!(A::is_satisfied(), "Invalid migration authorization");
+            Ok(A::eject_assignment_and_reset())
+        })
+    }
+
+    fn assignment(&self, signatures: &[Signature<N>; 2]) -> Result<circuit::Assignment<N::Field>> {
+        macro_rules! assign {
+            ($network:ty,$aleo:ty) => {{ cast::<MigrationStatement<$network>>(self)?.synthesize::<$aleo>(cast(signatures)?)? }};
+        }
+        dispatch!(N, assign)
+    }
+
+    fn keys() -> Result<&'static Keys<N>> {
+        cached_keys!(N, MIGRATE, {
+            // Only circuit setup uses this public, deterministic example.
+            let key = PrivateKey::<N>::try_from(Field::one())?;
+            let example = Self { owner: Address::try_from(&key)?, intent: Field::one() };
+            example.assignment(&example.signatures(&key, &mut snarkvm_utilities::FixedRng::new([1; 32]))?)?
+        })
+    }
+
+    pub fn prove<R: Rng + CryptoRng>(&self, old: &PrivateKey<N>, rng: &mut R) -> Result<Proof<N>> {
+        let assignment = self.assignment(&self.signatures(old, rng)?)?;
+        Self::keys()?.0.prove(MIGRATE, VERSION, &assignment, rng)
+    }
+
+    pub fn verify(&self, proof: &Proof<N>) -> Result<()> {
+        let inputs = [N::Field::one(), *self.owner.to_field()?, *self.intent];
+        ensure!(Self::keys()?.1.verify(MIGRATE, VERSION, &inputs, proof), "Invalid account migration proof");
+        Ok(())
+    }
+}
+
+mod notes;
+pub use notes::{AccountStatement, DeliveryStatement, NoteStatement};
 
 fn credits<N: Network>(owner: Address<N>, amount: u64, randomizer: Scalar<N>) -> Result<Credits<N>> {
     let data =
@@ -333,6 +401,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_requires_both_distinct_legacy_signatures() -> Result<()> {
+        fn check<N: Network>() -> Result<u64> {
+            let rng = &mut TestRng::fixed(313);
+            let key = PrivateKey::<N>::new(rng)?;
+            let statement = MigrationStatement { owner: Address::try_from(&key)?, intent: Field::one() };
+            let [a, b] = statement.signatures(&key, rng)?;
+            let assignment = statement.assignment(&[a, b])?;
+            assert_eq!(assignment.num_public(), 3);
+            assert!(statement.assignment(&[a, a]).is_err());
+            assert!(statement.assignment(&[b, a]).is_err());
+            assert!(statement.assignment(&[b, b]).is_err());
+            Ok(assignment.num_constraints())
+        }
+        assert_eq!(check::<MainnetV0>()?, check::<TestnetV0>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_private_alias_record_schema() -> Result<()> {
+        let key = PrivateKey::<MainnetV0>::try_from(Field::one())?;
+        let owner = Address::try_from(&key)?;
+        let record = credits(owner, 42, Scalar::one())?;
+        let (_, opening) = RecordOpening::recover(&key, &record)?;
+        let view = ViewKey::try_from(&key)?;
+        let restored = RecordOpening::restore(view, &record, opening.serial)?;
+        assert_eq!(restored.seal()?, opening.seal()?);
+
+        let data = record.data().clone();
+        let mut extra = data.clone();
+        extra.insert("extra".parse()?, Entry::Private(Plaintext::from(Literal::U64(U64::one()))));
+        let private = record.owner().clone();
+        let value = Plaintext::from(Literal::U64(U64::new(42)));
+        let public_amount = [("microcredits".parse()?, Entry::Public(value.clone()))].into_iter().collect();
+        let wrong_type = [("microcredits".parse()?, Entry::Private(Plaintext::from(Literal::U8(U8::new(42)))))]
+            .into_iter()
+            .collect();
+        for (owner, data, version) in [
+            (private.clone(), data.clone(), 0),
+            (private.clone(), data.clone(), 2),
+            (Owner::Public(owner), data.clone(), 1),
+            (Owner::Private(value), data, 1),
+            (private.clone(), Default::default(), 1),
+            (private.clone(), public_amount, 1),
+            (private.clone(), wrong_type, 1),
+            (private, extra, 1),
+        ] {
+            let invalid = Credits::from_plaintext(owner, data, *record.nonce(), U8::new(version))?;
+            assert!(RecordOpening::recover(&key, &invalid).is_err());
+            assert!(RecordOpening::restore(view, &invalid, opening.serial).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_private_alias_inclusion_requires_the_same_record() -> Result<()> {
+        let rng = &mut TestRng::fixed(101);
+        let key = PrivateKey::<TestnetV0>::new(rng)?;
+        let owner = Address::try_from(&key)?;
+        let record = credits(owner, 9, Scalar::rand(rng))?;
+        let other = credits(owner, 9, Scalar::rand(rng))?;
+        let (cm, first) = RecordOpening::recover(&key, &record)?;
+        let (other_cm, second) = RecordOpening::recover(&key, &other)?;
+        assert_ne!(first.serial, second.serial);
+        assert_ne!(first.tag, second.tag);
+        assert_ne!(first.seal()?, second.seal()?);
+        let path = StatePath::single_record(cm, Field::one(), Default::default())?;
+        let other_path = StatePath::single_record(other_cm, Field::one(), Default::default())?;
+        assert!(RecordOpening::protect(&key, &record, &other_path, rng).is_err());
+        assert!(RecordOpening::assignment(&key, &record, &other_path).is_err());
+        assert_eq!(
+            RecordOpening::assignment(&key, &record, &path)?.num_constraints(),
+            RecordOpening::assignment(&key, &other, &other_path)?.num_constraints()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_private_alias_amount_boundaries() -> Result<()> {
+        let rng = &mut TestRng::fixed(102);
+        let key = PrivateKey::<TestnetV0>::new(rng)?;
+        let owner = Address::try_from(&key)?;
+        let recipient = Address::try_from(&PrivateKey::new(rng)?)?;
+        let coins = [Scalar::rand(rng), Scalar::rand(rng)];
+        let input = |amount| RecordOpening::recover(&key, &credits(owner, amount, Scalar::one())?);
+        let (_, maximum) = input(u64::MAX)?;
+        let (_, one) = input(1)?;
+        let outputs = |payment, change| -> Result<_> {
+            Ok([credits(recipient, payment, coins[0])?, credits(owner, change, coins[1])?])
+        };
+        assert!(RecordPayment::prove(&one, recipient, 0, rng).is_err());
+        assert!(RecordPayment::prove(&one, recipient, 2, rng).is_err());
+        let full = RecordPayment::assignment(&maximum, &outputs(u64::MAX, 0)?, &coins)?;
+        let partial = RecordPayment::assignment(&maximum, &outputs(1, u64::MAX - 1)?, &coins)?;
+        assert_eq!(full.num_constraints(), partial.num_constraints());
+        assert!(RecordPayment::assignment(&maximum, &outputs(u64::MAX - 1, 0)?, &coins).is_err());
+        // A wrapping u64 sum would incorrectly conserve the one-microcredit input.
+        assert!(RecordPayment::assignment(&one, &outputs(u64::MAX, 2)?, &coins).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_private_alias_conservation_and_ownership() -> Result<()> {
         type N = MainnetV0;
         let rng = &mut TestRng::fixed(41);
@@ -349,6 +518,9 @@ mod tests {
         RecordOpening::verify(path.global_state_root(), owner, lock, seal, &proof)?;
         assert!(RecordOpening::verify(path.global_state_root(), recipient, lock, seal, &proof).is_err());
         assert!(RecordOpening::verify(path.global_state_root(), owner, lock, seal + Field::one(), &proof).is_err());
+        assert!(RecordOpening::verify(path.global_state_root(), owner, lock + Field::one(), seal, &proof).is_err());
+        let other_root = (*path.global_state_root() + Field::one()).into();
+        assert!(RecordOpening::verify(other_root, owner, lock, seal, &proof).is_err());
         let coins = [Scalar::one(); 2];
         let outputs = [credits(recipient, 4, coins[0])?, credits(owner, 6, coins[1])?];
         let n = RecordPayment::assignment(&opening, &outputs, &coins)?.num_constraints();
@@ -359,12 +531,27 @@ mod tests {
         let other = [credits(owner, 3, coins[0])?, credits(owner, 7, coins[1])?];
         assert_eq!(n, RecordPayment::assignment(&opening, &other, &coins)?.num_constraints());
         let (payment, proof) = RecordPayment::prove(&opening, recipient, 4, rng)?;
-        let mut fields = payment.outputs.map(|(cm, cipher, sender)| {
+        let fields = payment.outputs.map(|(cm, cipher, sender)| {
             [cm, N::hash_bhp1024(&cipher.to_bits_le()).expect("Valid fixed credits ciphertext"), sender]
         });
         RecordPayment::verify(owner, opening.serial, opening.tag, seal, fields, &proof)?;
-        fields[0][1] += Field::one();
-        assert!(RecordPayment::verify(owner, opening.serial, opening.tag, seal, fields, &proof).is_err());
+        for (signer, serial, tag, seal) in [
+            (recipient, opening.serial, opening.tag, seal),
+            (owner, opening.serial + Field::one(), opening.tag, seal),
+            (owner, opening.serial, opening.tag + Field::one(), seal),
+            (owner, opening.serial, opening.tag, seal + Field::one()),
+        ] {
+            assert!(RecordPayment::verify(signer, serial, tag, seal, fields, &proof).is_err());
+        }
+        let verify = |outputs| RecordPayment::verify(owner, opening.serial, opening.tag, seal, outputs, &proof);
+        assert!(verify([fields[1], fields[0]]).is_err());
+        for output in 0..2 {
+            for field in 0..3 {
+                let mut changed = fields;
+                changed[output][field] += Field::one();
+                assert!(verify(changed).is_err(), "Unbound output {output}, field {field}");
+            }
+        }
         Ok(())
     }
 }

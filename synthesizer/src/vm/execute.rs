@@ -21,6 +21,85 @@ use console::network::varuna_version_from_consensus;
 use snarkvm_synthesizer_error::*;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
+    /// Proves a single deployed function with account authorization. A separate public fee pays for the execution.
+    pub fn execute_with_account<R: Rng + CryptoRng>(
+        &self,
+        sender: snarkvm_ledger_block::NoteAccount<'_, N>,
+        key: &console::account::MlDsa65SigningKey,
+        sponsor: &PrivateKey<N>,
+        (program, name): (ProgramID<N>, Identifier<N>),
+        inputs: Vec<Value<N>>,
+        input_views: &[Field<N>],
+        recipients: &[snarkvm_ledger_block::NoteAccount<'_, N>],
+        rng: &mut R,
+    ) -> Result<Transaction<N>> {
+        let query = Query::VM(self.block_store().clone());
+        let genesis = self.block_store().get_block_hash(0)?.context("Missing account genesis")?;
+        self.execute_account_with_query(
+            sender,
+            key,
+            sponsor,
+            (program, name),
+            inputs,
+            input_views,
+            recipients,
+            genesis,
+            self.account_root()?,
+            &query,
+            rng,
+        )
+    }
+
+    /// Proves against a wallet-supplied query and independently authenticated genesis and frozen root.
+    pub fn execute_account_with_query<R: Rng + CryptoRng>(
+        &self,
+        sender: snarkvm_ledger_block::NoteAccount<'_, N>,
+        key: &console::account::MlDsa65SigningKey,
+        sponsor: &PrivateKey<N>,
+        (program, name): (ProgramID<N>, Identifier<N>),
+        inputs: Vec<Value<N>>,
+        input_views: &[Field<N>],
+        recipients: &[snarkvm_ledger_block::NoteAccount<'_, N>],
+        genesis: N::BlockHash,
+        root: Field<N>,
+        query: &dyn QueryTrait<N>,
+        rng: &mut R,
+    ) -> Result<Transaction<N>> {
+        let height = query.current_block_height()?;
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|freeze| height >= freeze), "Account executions inactive");
+        let stack = self.process.get_stack(program)?;
+        ensure!(stack.check_account_function(&name)? == recipients.len(), "Incorrect record recipients");
+        let types = stack.get_function_ref(&name)?.input_types();
+        let (approval, witness) = snarkvm_ledger_block::AccountExecution::prepare(
+            genesis,
+            root,
+            sender,
+            key,
+            *stack.program_edition(),
+            stack.program_checksum_as_field()?,
+            recipients,
+            rng,
+        )?;
+        let request = console::program::Request::prepare_account(
+            sender.owner,
+            program,
+            name,
+            inputs,
+            &types,
+            input_views,
+            stack.program().contains_constructor().then_some(approval.checksum),
+            rng,
+        )?;
+        let authorization = Authorization::new(request);
+        let (execution, _) = self.prove_authorization(authorization, query, Some(&witness), rng)?;
+        let execution = execution.sign_account(approval, key)?;
+        let version = N::CONSENSUS_VERSION(height)?;
+        let (base, _) = execution_cost(&self.process, &execution, version)?;
+        let payment = self.authorize_fee_public(sponsor, base, 0, execution.to_execution_id()?, rng)?;
+        let fee = self.execute_fee_authorization_raw(payment, query, rng)?;
+        Transaction::from_execution(execution, Some(fee))
+    }
+
     /// Returns a new execute transaction.
     ///
     /// If a `fee_record` is provided, then a private fee will be included in the transaction;
@@ -180,6 +259,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         query: &dyn QueryTrait<N>,
         rng: &mut R,
     ) -> Result<(Execution<N>, Response<N>), VmExecError> {
+        self.prove_authorization(authorization, query, None, rng)
+    }
+
+    fn prove_authorization<R: Rng + CryptoRng>(
+        &self,
+        authorization: Authorization<N>,
+        query: &dyn QueryTrait<N>,
+        account: Option<&snarkvm_ledger_block::AccountWitness<N>>,
+        rng: &mut R,
+    ) -> Result<(Execution<N>, Response<N>), VmExecError> {
         let timer = timing_span!("VM::execute_authorization_raw").entered();
 
         // Construct the locator of the main function.
@@ -201,7 +290,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Prepare the authorization.
                 let authorization = cast_ref!(authorization as Authorization<$network>);
                 // Execute the call.
-                let (response, mut trace) = $process.execute::<$aleo, _>(authorization.clone(), rng)?;
+                use snarkvm_ledger_block::AccountWitness;
+                let witness = match account {
+                    Some(w) => Some(cast_ref!(&w as AccountWitness<$network>)),
+                    None => None,
+                };
+                let (response, mut trace) =
+                    $process.execute_with_witness::<$aleo, _>(authorization.clone(), witness, rng)?;
                 timing_event!("Execute the call");
 
                 // Prepare the assignments.

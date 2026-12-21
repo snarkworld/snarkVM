@@ -24,6 +24,15 @@ impl<N: Network> Process<N> {
         authorization: Authorization<N>,
         rng: &mut R,
     ) -> Result<(Response<N>, Trace<N>), ProcessExecError> {
+        self.execute_with_witness::<A, R>(authorization, None, rng)
+    }
+
+    pub fn execute_with_witness<A: circuit::Aleo<Network = N>, R: CryptoRng + Rng>(
+        &self,
+        authorization: Authorization<N>,
+        account: Option<&snarkvm_ledger_block::AccountWitness<N>>,
+        rng: &mut R,
+    ) -> Result<(Response<N>, Trace<N>), ProcessExecError> {
         let timer = timing_span!("Process::execute").entered();
 
         // Retrieve the main request (without popping it).
@@ -54,7 +63,11 @@ impl<N: Network> Process<N> {
         // Retrieve the stack.
         let stack = self.get_stack(request.program_id())?;
         // Execute the circuit.
-        let Some(response) = stack.execute_function::<A, R>(call_stack, caller, root_tvk, rng)? else {
+        let response = match account {
+            Some(witness) => stack.execute_account_function::<A, R>(call_stack, witness, rng)?,
+            None => stack.execute_function::<A, R>(call_stack, caller, root_tvk, rng)?,
+        };
+        let Some(response) = response else {
             return Err(anyhow!("Response should be present in `Execute` mode.").into());
         };
         timing_event!("Execute the function");

@@ -135,6 +135,72 @@ impl<A: Aleo> Request<A> {
         signature: Option<&Signature<A>>,
         function_id: Option<Field<A>>,
     ) -> (Boolean<A>, Option<Vec<Field<A>>>) {
+        Self::check_inputs::<CREATE_MESSAGE, false>(
+            network_id,
+            program_id,
+            function_name,
+            input_ids,
+            inputs,
+            input_types,
+            signer,
+            sk_tag,
+            tvk,
+            tcm,
+            signature,
+            function_id,
+        )
+    }
+
+    /// Verifies the account request and binds its transition keys and inputs to the public account statement.
+    pub fn verify_account(
+        &self,
+        input_types: &[console::ValueType<A::Network>],
+        tpk: &Group<A>,
+        root_tvk: Field<A>,
+        is_root: Boolean<A>,
+        signer: &Field<A>,
+        checksum: Option<Field<A>>,
+    ) -> Boolean<A> {
+        let (inputs, _) = Self::check_inputs::<false, true>(
+            &self.network_id,
+            &self.program_id,
+            &self.function_name,
+            &self.input_ids,
+            &self.inputs,
+            input_types,
+            &self.signer,
+            &self.sk_tag,
+            &self.tvk,
+            &self.tcm,
+            None,
+            None,
+        );
+        inputs
+            & is_root
+            & self.signer.to_field().is_equal(signer)
+            & root_tvk.is_equal(&self.tvk)
+            & tpk.is_equal(&self.to_tpk())
+            & self.tcm.is_equal(&A::hash_psd2(std::slice::from_ref(&self.tvk)))
+            & self.scm.is_equal(&match checksum {
+                Some(checksum) => A::hash_psd4(&[self.signer.to_field(), root_tvk, checksum]),
+                None => A::hash_psd2(&[self.signer.to_field(), root_tvk]),
+            })
+    }
+
+    fn check_inputs<const CREATE_MESSAGE: bool, const ACCOUNT: bool>(
+        network_id: &U16<A>,
+        program_id: &ProgramID<A>,
+        function_name: &Identifier<A>,
+        input_ids: &[InputID<A>],
+        inputs: &[Value<A>],
+        input_types: &[console::ValueType<A::Network>],
+        signer: &Address<A>,
+        sk_tag: &Field<A>,
+        tvk: &Field<A>,
+        tcm: &Field<A>,
+        signature: Option<&Signature<A>>,
+        function_id: Option<Field<A>>,
+    ) -> (Boolean<A>, Option<Vec<Field<A>>>) {
         // Ensure the signature response matches the `CREATE_MESSAGE` flag.
         match CREATE_MESSAGE {
             true => assert!(signature.is_some()),
@@ -272,6 +338,19 @@ impl<A: Aleo> Request<A> {
                         };
                         // Compute the record commitment.
                         let candidate_commitment = record.to_commitment(program_id, &record_name, record_view_key);
+                        if ACCOUNT {
+                            let domain = Field::constant(console::Field::new_domain_separator("aleo/pq/program-cm/v1"));
+                            let cm = A::hash_psd2(&[domain, candidate_commitment]);
+                            let point = A::hash_to_group_psd2(&[record_view_key.clone(), cm.clone()]);
+                            let sn = Record::<A, Plaintext<A>>::serial_number_from_gamma(&point, cm.clone());
+                            let expected_tag = Record::<A, Plaintext<A>>::tag(record_view_key.clone(), cm.clone());
+                            return record.version().is_equal(&snarkvm_circuit_types::U8::<A>::one())
+                                & record.owner().deref().is_equal(signer)
+                                & commitment.is_equal(&cm)
+                                & gamma.deref().is_equal(&point)
+                                & serial_number.is_equal(&sn)
+                                & tag.is_equal(&expected_tag);
+                        }
                         // Compute the `candidate_serial_number` from `gamma`.
                         let candidate_serial_number =
                             Record::<A, Plaintext<A>>::serial_number_from_gamma(gamma, candidate_commitment.clone());

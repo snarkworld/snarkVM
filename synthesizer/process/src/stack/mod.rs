@@ -336,6 +336,8 @@ pub struct Stack<N: Network> {
     verifying_keys: Arc<RwLock<IndexMap<Identifier<N>, VerifyingKey<N>>>>,
     /// Transfer circuits for transparent recipients have a distinct input hash and future layout.
     transparent_transfers: Arc<RwLock<IndexMap<Identifier<N>, (ProvingKey<N>, VerifyingKey<N>)>>>,
+    /// A deployment has a separate request and record circuit for account executions.
+    account_keys: Arc<RwLock<IndexMap<Identifier<N>, (ProvingKey<N>, VerifyingKey<N>)>>>,
     /// The program address.
     program_address: Address<N>,
     /// The program checksum.
@@ -524,6 +526,14 @@ impl<N: Network> Stack<N> {
             Some(view_types) => Ok(view_types.clone()),
             None => bail!("View types for '{name}' do not exist"),
         }
+    }
+
+    pub(crate) fn account_verifier(&self, name: &Identifier<N>) -> Result<VerifyingKey<N>> {
+        self.account_keys
+            .read()
+            .get(name)
+            .map(|(_, key)| key.clone())
+            .ok_or_else(|| anyhow!("Missing account verifier for '{name}'"))
     }
 
     pub(crate) fn transparent_transfer_verifier(&self, name: &Identifier<N>) -> Result<VerifyingKey<N>> {

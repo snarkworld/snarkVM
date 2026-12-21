@@ -956,6 +956,31 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             false => InclusionVersion::V1,
         };
 
+        if let Some(account) = execution.account() {
+            ensure!(
+                N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|freeze| block_height >= freeze)
+                    && self.block_store().get_block_hash(0)? == Some(account.genesis)
+                    && self.account_root()? == account.root,
+                "Incorrect account chain or migration root"
+            );
+            let transition = execution.peek()?;
+            let program = *transition.program_id();
+            let name = *transition.function_name();
+            let stack = execution_stacks.get(&program).context("Account program unavailable")?;
+            ensure!(
+                *stack.program_edition() == account.edition && stack.program_checksum_as_field()? == account.checksum,
+                "Incorrect account program revision"
+            );
+            ensure!(stack.check_account_function(&name)? == transition.records().count(), "Invalid record count");
+            macro_rules! prepare_account {
+                ($process:expr, $network:path, $aleo:path) => {{
+                    let stack = $process.get_stack(*cast_ref!(program as ProgramID<$network>))?;
+                    stack.synthesize_account::<$aleo, _>(cast_ref!(name as Identifier<$network>), &mut rand::rng())
+                }};
+            }
+            process!(self, prepare_account)?;
+        }
+
         for transfer in execution.transitions().filter(|transition| transition.is_transparent_transfer()) {
             let height = block_height.checked_add(1).context("Candidate height overflow")?;
             ensure!(

@@ -287,7 +287,7 @@ pub struct ExecutionDB<N: Network> {
     /// The reverse ID map.
     reverse_id_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The inclusion map.
-    inclusion_map: DataMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>,
+    inclusion_map: DataMap<N::TransactionID, (N::StateRoot, Option<Vec<u8>>)>,
     /// The fee store.
     fee_store: FeeStore<N, FeeDB<N>>,
 }
@@ -298,7 +298,7 @@ impl<N: Network> crate::sealed::Sealed for ExecutionDB<N> {}
 impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
     type IDMap = DataMap<N::TransactionID, (Vec<N::TransitionID>, bool)>;
     type ReverseIDMap = DataMap<N::TransitionID, N::TransactionID>;
-    type InclusionMap = DataMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap = DataMap<N::TransactionID, (N::StateRoot, Option<Vec<u8>>)>;
     type FeeStorage = FeeDB<N>;
 
     /// Initializes the execution storage.

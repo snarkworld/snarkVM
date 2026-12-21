@@ -30,6 +30,7 @@ use snarkvm_ledger_block::{
 };
 use snarkvm_synthesizer_program::FinalizeOperation;
 
+use anyhow::Context;
 use serde_json::{Value, json};
 
 type CurrentNetwork = TestnetV0;
@@ -1025,5 +1026,369 @@ fn alias_dual_authorization_and_membership() -> Result<()> {
     let mut bad = json;
     bad["builtin"]["body"]["extra"] = json!(1);
     assert!(serde_json::from_value::<CurrentTransaction>(bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn private_alias_bodies_require_activation_and_legacy_owner() -> Result<()> {
+    let (mut body, old) = golden_body()?;
+    let rng = &mut TestRng::fixed(911);
+    let new = MlDsa65SigningKey::generate(rng);
+    let replacement = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    let [root, seal, transition, payload] = [11, 12, 13, 14].map(CurrentField::from_u64);
+    let owner = Address::try_from(&old)?;
+    for (tag, name, fields, action) in [
+        (13u8, "protect_record", vec![root, seal], BuiltinAction::ProtectRecord { replacement, lock: root, seal }),
+        (14, "transfer_private_alias", vec![root, seal, transition, payload], BuiltinAction::TransferPrivateAlias {
+            replacement,
+            root,
+            seal,
+            transition,
+            payload,
+        }),
+    ] {
+        body.signer = BuiltinAddress::Legacy(owner);
+        body.action = action;
+        let mut wire = vec![1];
+        body.network.write_le(&mut wire)?;
+        body.genesis.write_le(&mut wire)?;
+        wire.push(tag);
+        wire.extend(replacement.as_bytes());
+        for field in fields {
+            field.write_le(&mut wire)?;
+        }
+        wire.extend(body.salt);
+        body.state_root.write_le(&mut wire)?;
+        body.expires_at.write_le(&mut wire)?;
+        body.base_fee.write_le(&mut wire)?;
+        body.priority_fee.write_le(&mut wire)?;
+        wire.push(0);
+        owner.write_le(&mut wire)?;
+        let decode = BuiltinBody::<CurrentNetwork>::from_bytes_le;
+        if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+            assert!(decode(&wire).is_err());
+            assert!(body.to_bytes_le().is_err());
+            assert!(body.minimum_base_fee().is_err());
+            continue;
+        }
+        assert_eq!(body.function_name()?, name);
+        assert_eq!(body.to_bytes_le()?, wire);
+        assert_eq!(decode(&wire)?, body);
+        assert!(SignedBuiltin::sign_legacy(body.clone(), &old, rng).is_err());
+        assert!(decode(&wire[..wire.len() - 1]).is_err());
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_err());
+        let mut wrong_scheme = wire.clone();
+        wrong_scheme[36..101].copy_from_slice(GOLDEN_RECIPIENT.parse::<TAddress>()?.as_bytes());
+        assert!(decode(&wrong_scheme).is_err());
+        body.signer = BuiltinAddress::Transparent(replacement);
+        assert!(body.to_bytes_le().is_err());
+        wire.truncate(wire.len() - 33);
+        wire.push(1);
+        wire.extend(replacement.as_bytes());
+        assert!(decode(&wire).is_err());
+    }
+    Ok(())
+}
+
+fn check_private_alias_frame(signed: SignedBuiltin<CurrentNetwork>, payment: bool) -> Result<()> {
+    use snarkvm_synthesizer_snark::AliasStatement;
+    let bytes = signed.to_bytes_le()?;
+    let auth = signed.body.to_bytes_le()?.len();
+    let proof = auth + 1 + 1952 + 3309;
+    let proof_size = AliasStatement::<CurrentNetwork>::proof_size()?;
+    let expected = if payment { proof + 2 * proof_size + 12 * 32 } else { proof + proof_size };
+    assert_eq!(bytes.len(), expected);
+    assert_eq!(bytes[auth], if payment { 6 } else { 5 });
+    let decode = SignedBuiltin::<CurrentNetwork>::from_bytes_le;
+    assert_eq!(decode(&bytes)?, signed);
+    let mut invalid = bytes.clone();
+    invalid[auth] = if payment { 5 } else { 6 };
+    assert!(decode(&invalid).is_err());
+    for end in [auth, proof, bytes.len() - 1] {
+        assert!(decode(&bytes[..end]).is_err());
+    }
+    for offset in [auth + 1, proof - 1, proof, proof + 1, proof + 9] {
+        let mut invalid = bytes.clone();
+        invalid[offset] ^= 1;
+        assert!(decode(&invalid).is_err(), "Accepted modified authorization byte {offset}");
+    }
+    if payment {
+        let mut swapped = bytes.clone();
+        swapped[proof..proof + 2 * proof_size].rotate_left(proof_size);
+        assert!(decode(&swapped).is_err());
+        for offset in [proof + proof_size + 1, proof + proof_size + 9] {
+            let mut invalid = bytes.clone();
+            invalid[offset] ^= 1;
+            assert!(decode(&invalid).is_err());
+        }
+        for field in 0..12 {
+            let mut invalid = bytes.clone();
+            invalid[proof + 2 * proof_size + field * 32] ^= 1;
+            assert!(decode(&invalid).is_err(), "Accepted modified record field {field}");
+        }
+    }
+    let fee = signed.body.base_fee;
+    let tx = CurrentTransaction::from_builtin(signed)?;
+    let size = u64::try_from(tx.to_bytes_le()?.len())?;
+    let storage = if size <= CurrentNetwork::EXECUTION_STORAGE_PENALTY_THRESHOLD {
+        size
+    } else {
+        size * size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
+    };
+    assert_eq!(fee, 1000 + storage);
+    let json = serde_json::to_value(&tx)?;
+    assert_eq!(serde_json::from_value::<CurrentTransaction>(json.clone())?, tx);
+    let body = &json["builtin"]["body"];
+    assert!(body.get("amount").is_none() && body.get("recipient").is_none());
+    for field in ["seal", "lock", "root", "payload", "transition"] {
+        if let Some(original) = body[field].as_str() {
+            let mut invalid = json.clone();
+            invalid["builtin"]["body"][field] = json!(format!("0{original}"));
+            assert!(serde_json::from_value::<CurrentTransaction>(invalid).is_err(), "Accepted noncanonical {field}");
+        }
+    }
+    let mut extra = json.clone();
+    extra["builtin"]["body"]["amount"] = json!(1);
+    assert!(serde_json::from_value::<CurrentTransaction>(extra).is_err());
+    let mut truncated = json;
+    truncated["builtin"]["authorization"].as_array_mut().context("Missing authorization")?.pop();
+    assert!(serde_json::from_value::<CurrentTransaction>(truncated).is_err());
+
+    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
+    let receipt = ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; 2])?;
+    let wire = receipt.to_bytes_le()?;
+    assert_eq!(ConfirmedTransaction::from_bytes_le(&wire)?, receipt);
+    assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&receipt.to_string())?, receipt);
+    let count = 5 + tx.to_bytes_le()?.len();
+    for invalid_count in [1u16, 3] {
+        assert!(
+            ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; usize::from(invalid_count)]).is_err()
+        );
+        let mut invalid = wire.clone();
+        invalid[count..count + 2].copy_from_slice(&invalid_count.to_le_bytes());
+        assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(invalid.as_slice()).is_err());
+        assert!(ConfirmedTransaction::<CurrentNetwork>::read_le_unchecked(invalid.as_slice()).is_err());
+    }
+    if payment {
+        assert!(ConfirmedTransaction::rejected_builtin(0, tx, vec![write]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn private_alias_authorization_and_receipts() -> Result<()> {
+    use snarkvm_console::{
+        account::{AliasRegistry, ViewKey},
+        program::{Entry, Literal, Owner, Plaintext, Record, StatePath},
+        types::{Scalar, U8, U64},
+    };
+    use snarkvm_ledger_block::{AliasRecord, RecordCall};
+    use snarkvm_synthesizer_snark::RecordOpening;
+
+    if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+        return Ok(());
+    }
+    let rng = &mut TestRng::fixed(912);
+    let (body, key) = golden_body()?;
+    let owner = Address::try_from(&key)?;
+    let view = ViewKey::try_from(&key)?;
+    let new = MlDsa65SigningKey::generate(rng);
+    let replacement = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    let make_record = |amount| {
+        Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_plaintext(
+            Owner::Private(Plaintext::from(Literal::Address(owner))),
+            [("microcredits".parse()?, Entry::Private(Plaintext::from(Literal::U64(U64::new(amount)))))]
+                .into_iter()
+                .collect(),
+            CurrentNetwork::g_scalar_multiply(&Scalar::one()),
+            U8::one(),
+        )
+    };
+    let record = make_record(42)?;
+    let (cm, opening) = RecordOpening::recover(&key, &record)?;
+    let state = StatePath::single_record(cm, CurrentField::one(), body.genesis)?;
+    let call = RecordCall {
+        genesis: body.genesis,
+        state_root: state.global_state_root(),
+        expires_at: body.expires_at,
+        salt: body.salt,
+        priority_fee: 3,
+    };
+    let stale = RecordCall { state_root: body.state_root, ..call };
+    assert!(AliasRecord::protect(stale, &key, &new, &record, &state, rng).is_err());
+    let (protection, ticket) = AliasRecord::protect(call, &key, &new, &record, &state, rng)?;
+    assert_eq!(ticket.recovery_serial(), opening.serial);
+    assert!(AliasRecord::restore(&protection.body, &view, &make_record(43)?, opening.serial).is_err());
+    assert!(AliasRecord::restore(&body, &view, &record, opening.serial).is_err());
+    let mut altered = protection.body.clone();
+    let BuiltinAction::ProtectRecord { seal, .. } = &mut altered.action else { bail!("Expected protection") };
+    *seal += CurrentField::one();
+    assert!(AliasRecord::restore(&altered, &view, &record, opening.serial).is_err());
+    let restored = AliasRecord::recover(call.genesis, &key, replacement, &record)?;
+    let leaf = AliasRegistry::<CurrentNetwork>::leaf(call.genesis, owner, replacement)?;
+    let tree = CurrentNetwork::merkle_tree_psd::<32>(std::slice::from_ref(&leaf))?;
+    let witness = (*tree.root(), tree.prove(0, &leaf)?);
+    let other_chain = RecordCall { genesis: CurrentField::from_u64(3).into(), ..call };
+    assert!(restored.transfer(other_chain, &new, &witness, owner, 1, rng).is_err());
+    let wrong = (witness.0 + CurrentField::one(), witness.1.clone());
+    assert!(restored.transfer(call, &new, &wrong, owner, 1, rng).is_err());
+    let payment = restored.transfer(call, &new, &witness, owner, 42, rng)?;
+    let transition = payment.record_transition().context("Missing alias transition")?;
+    let (_, cipher) = transition.outputs()[1].record().context("Missing change")?;
+    let change = cipher.decrypt(&view)?;
+    assert!(
+        matches!(change.data().get(&"microcredits".parse::<snarkvm_console::program::Identifier<CurrentNetwork>>()?),
+        Some(Entry::Private(Plaintext::Literal(Literal::U64(value), _))) if **value == 0)
+    );
+    check_private_alias_frame(protection, false)?;
+    check_private_alias_frame(payment, true)
+}
+
+#[test]
+fn migration_proof_and_account_authorizations() -> Result<()> {
+    use snarkvm_console::account::{AliasRegistry, ComputeKey, RecordDecryptionKey};
+    let rng = &mut TestRng::fixed(52);
+    let (mut body, old) = golden_body()?;
+    let BuiltinAddress::Legacy(owner) = body.signer else { bail!("Expected original owner") };
+    let new = MlDsa65SigningKey::generate(rng);
+    let replacement = TAddress::from_ml_dsa_65_public_key(&new.public_key())?;
+    let destination = RecordDecryptionKey::generate(rng).destination(replacement)?;
+    let sharing = destination.sharing_digest();
+    body.action = BuiltinAction::MigrateAccount { replacement, sharing };
+    if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+        assert!(body.to_bytes_le().is_err());
+        return Ok(());
+    }
+    let roundtrip = |signed: SignedBuiltin<CurrentNetwork>| -> Result<()> {
+        let bytes = signed.to_bytes_le()?;
+        assert_eq!(signed, SignedBuiltin::from_bytes_le(&bytes)?);
+        let tx = Transaction::from_builtin(signed.clone())?;
+        assert_eq!(tx, serde_json::from_str(&serde_json::to_string(&tx)?)?);
+        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad = bytes.clone();
+        bad[36] ^= 1;
+        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bad).is_err());
+        let mut bad = signed.clone();
+        bad.body.salt[0] ^= 1;
+        assert!(bad.verify().is_err());
+        let size = 34 + bytes.len() as u64;
+        assert_eq!(
+            signed.body.minimum_base_fee()?,
+            1000 + size * size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
+        );
+        Ok(())
+    };
+    assert!(SignedBuiltin::sign_legacy(body.clone(), &old, rng).is_err());
+    let wrong = RecordDecryptionKey::generate(rng).destination(replacement)?;
+    assert!(SignedBuiltin::migrate_account(body.clone(), &old, &new, &wrong, rng).is_err());
+    let signed = SignedBuiltin::migrate_account(body.clone(), &old, &new, &destination, rng)?;
+    let compute = ComputeKey::try_from(&old)?.to_bytes_le()?;
+    assert!(!signed.to_bytes_le()?.windows(compute.len()).any(|window| window == compute));
+    roundtrip(signed)?;
+    let leaf = AliasRegistry::<CurrentNetwork>::migration_leaf(body.genesis, owner, replacement, sharing)?;
+    let tree = CurrentNetwork::merkle_tree_psd::<32>(std::slice::from_ref(&leaf))?;
+    let path = tree.prove(0, &leaf)?;
+    let recipient = destination.account_address::<CurrentNetwork>(body.genesis)?;
+    destination.verify_migration::<CurrentNetwork>(body.genesis, owner, *tree.root(), &path)?;
+    assert!(wrong.verify_migration::<CurrentNetwork>(body.genesis, owner, *tree.root(), &path).is_err());
+    body.action =
+        BuiltinAction::TransferAccount { replacement, sharing, root: Some(*tree.root()), recipient, amount: 42 };
+    assert!(SignedBuiltin::transfer_account(body.clone(), &new, None, rng).is_err());
+    roundtrip(SignedBuiltin::transfer_account(body.clone(), &new, Some(&path), rng)?)?;
+    body.action = BuiltinAction::PublishAccount { replacement, sharing };
+    assert!(SignedBuiltin::publish_account(body.clone(), &new, &destination).is_err());
+    body.signer = BuiltinAddress::Legacy(recipient);
+    roundtrip(SignedBuiltin::publish_account(body.clone(), &new, &destination)?)?;
+    body.action = BuiltinAction::TransferAccount { replacement, sharing, root: None, recipient: owner, amount: 1 };
+    roundtrip(SignedBuiltin::transfer_account(body.clone(), &new, None, rng)?)?;
+    body.signer = BuiltinAddress::Legacy(owner);
+    assert!(SignedBuiltin::transfer_account(body, &new, None, rng).is_err());
+    Ok(())
+}
+
+#[test]
+fn public_program_and_record_requests_are_bounded_and_gated() -> Result<()> {
+    use snarkvm_console::{
+        account::AccountKeys,
+        program::{Literal, ProgramID},
+        types::{Field, U64},
+    };
+    use snarkvm_ledger_block::{AccountProgram, NoteAccount, NoteRequest, RecordCall};
+    let (mut body, old) = golden_body()?;
+    let rng = &mut TestRng::fixed(150);
+    let keys = AccountKeys::from_seed(&[99; 64]);
+    let destination = keys.destination()?;
+    let owner = destination.account_address::<CurrentNetwork>(body.genesis)?;
+    let replacement = destination.signing_identity();
+    let sharing = destination.sharing_digest();
+    let root = Field::one();
+    let payload = Field::one();
+    for action in [
+        BuiltinAction::TransferRecords { replacement, sharing, root, count: 0, payload },
+        BuiltinAction::TransferRecords { replacement, sharing, root, count: 3, payload },
+        BuiltinAction::ExecuteAccount { replacement, sharing, root, size: 0, payload },
+        BuiltinAction::ExecuteAccount { replacement, sharing, root, size: 1025, payload },
+    ] {
+        body.action = action;
+        assert!(body.to_bytes_le().is_err());
+    }
+    for action in [
+        BuiltinAction::TransferRecords { replacement, sharing, root, count: 1, payload },
+        BuiltinAction::ExecuteAccount { replacement, sharing, root, size: 128, payload },
+    ] {
+        body.action = action;
+        assert_eq!(body.to_bytes_le().is_ok(), CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_some());
+        assert!(SignedBuiltin::sign_legacy(body.clone(), &old, rng).is_err());
+    }
+    let sender = NoteAccount { owner, destination: &destination, path: None };
+    let call = RecordCall {
+        genesis: body.genesis,
+        state_root: body.state_root,
+        expires_at: body.expires_at,
+        salt: body.salt,
+        priority_fee: 0,
+    };
+    let mut invoke = AccountProgram {
+        program: ProgramID::credits(),
+        function: "save".parse()?,
+        edition: 1,
+        checksum: root,
+        inputs: vec![],
+    };
+    assert!(invoke.clone().sign(call, root, sender, &keys.signing, rng).is_err());
+    invoke.program = "counter.aleo".parse()?;
+    invoke.inputs = vec![Literal::U64(U64::one()); 17];
+    assert!(invoke.clone().sign(call, root, sender, &keys.signing, rng).is_err());
+    invoke.inputs.truncate(1);
+    let unrelated = AccountKeys::from_seed(&[98; 64]);
+    assert!(invoke.clone().sign(call, root, sender, &unrelated.signing, rng).is_err());
+    let request = NoteRequest { root, sender, input: None, deposit: 42, withdrawal: 0, outputs: &[(sender, 42)] };
+    if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+        assert!(invoke.sign(call, root, sender, &keys.signing, rng).is_err());
+        assert!(request.sign_records(call, &keys.signing, rng).is_err());
+        return Ok(());
+    }
+    for (signed, compute) in [
+        (invoke.sign(call, root, sender, &keys.signing, rng)?, AccountProgram::<CurrentNetwork>::COMPUTE_BUDGET),
+        (request.sign_records(call, &keys.signing, rng)?, 1000),
+    ] {
+        let mut bytes = signed.to_bytes_le()?;
+        let size = 34 + u64::try_from(bytes.len())?;
+        assert_eq!(
+            signed.body.minimum_base_fee()?,
+            compute + size * size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
+        );
+        assert_eq!(signed, SignedBuiltin::from_bytes_le(&bytes)?);
+        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+        let tx = Transaction::from_builtin(signed)?;
+        let mut json = serde_json::to_value(&tx)?;
+        assert_eq!(tx, serde_json::from_value(json.clone())?);
+        json["builtin"]["body"]["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Transaction<CurrentNetwork>>(json).is_err());
+    }
     Ok(())
 }

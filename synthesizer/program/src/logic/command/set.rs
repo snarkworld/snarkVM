@@ -95,10 +95,12 @@ impl<N: Network> Set<N> {
             && matches!(key, Plaintext::Literal(Literal::Address(_), _))
         {
             let native = ProgramID::from_str("credits_t.aleo")?;
-            let aliases = Identifier::from_str("aliases")?;
-            if store.contains_mapping_speculative(&native, &aliases)?
-                && store.contains_key_speculative(native, aliases, &key)?
-            {
+            let registered = |name: &str| -> Result<bool> {
+                let mapping = Identifier::from_str(name)?;
+                Ok(store.contains_mapping_speculative(&native, &mapping)?
+                    && store.contains_key_speculative(native, mapping, &key)?)
+            };
+            if registered("aliases")? || registered("sharing_keys")? {
                 let previous = store.get_value_speculative(*stack.program_id(), self.mapping, &key)?;
                 let balance = |entry: &Value<N>| -> Result<u64> {
                     match entry {

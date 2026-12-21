@@ -20,12 +20,18 @@ impl<N: Network> Serialize for Execution<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut execution = serializer.serialize_struct("Execution", 2 + self.proof.is_some() as usize)?;
+                let mut execution = serializer.serialize_struct(
+                    "Execution",
+                    2 + self.proof.is_some() as usize + self.account.is_some() as usize,
+                )?;
                 execution
                     .serialize_field("transitions", &self.transitions.values().collect::<Vec<&Transition<N>>>())?;
                 execution.serialize_field("global_state_root", &self.global_state_root)?;
                 if let Some(proof) = &self.proof {
                     execution.serialize_field("proof", proof)?;
+                }
+                if let Some(auth) = self.account() {
+                    execution.serialize_field("account", &auth.to_bytes_le().map_err(ser::Error::custom)?)?;
                 }
                 execution.end()
             }
@@ -50,7 +56,22 @@ impl<'de, N: Network> Deserialize<'de> for Execution<N> {
                     serde_json::from_value(execution.get_mut("proof").unwrap_or(&mut serde_json::Value::Null).take())
                         .map_err(de::Error::custom)?;
                 // Recover the execution.
-                Self::from(transitions.into_iter(), global_state_root, proof).map_err(de::Error::custom)
+                let count = transitions.len();
+                let mut result =
+                    Self::from(transitions.into_iter(), global_state_root, proof).map_err(de::Error::custom)?;
+                if let Some(account) = execution.get_mut("account") {
+                    if count != 1 {
+                        return Err(de::Error::custom("Expected one account transition"));
+                    }
+                    let bytes: Vec<u8> = serde_json::from_value(account.take()).map_err(de::Error::custom)?;
+                    let mut slice = bytes.as_slice();
+                    let auth = AccountExecution::read_le(&mut slice).map_err(de::Error::custom)?;
+                    if !slice.is_empty() {
+                        return Err(de::Error::custom("Trailing account data"));
+                    }
+                    result.attach_account(auth).map_err(de::Error::custom)?;
+                }
+                Ok(result)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "execution"),
         }
@@ -77,6 +98,29 @@ mod tests {
         assert_eq!(expected, Execution::from_str(expected_string)?);
         assert_eq!(expected, serde_json::from_str(&candidate_string)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_execution_storage_is_unchanged() -> Result<()> {
+        let execution = crate::transaction::execution::test_helpers::sample_execution(&mut TestRng::fixed(860), 0);
+        let encoded = bincode::serialize(&(execution.global_state_root(), execution.proof()))?;
+        let bytes = execution.stored_proof()?;
+        assert!(bytes.is_some());
+        assert_eq!(encoded, bincode::serialize(&(execution.global_state_root(), &bytes))?);
+        assert_eq!(
+            execution,
+            Execution::from_stored(execution.transitions().cloned(), execution.global_state_root(), bytes.clone())?
+        );
+        let mut trailing = bytes.context("Missing proof")?;
+        trailing.push(0);
+        assert!(
+            Execution::from_stored(execution.transitions().cloned(), execution.global_state_root(), Some(trailing))
+                .is_err()
+        );
+        let mut framed = execution.to_bytes_le()?;
+        framed[0] = 2;
+        assert!(Execution::<console::network::MainnetV0>::from_bytes_le(&framed).is_err());
         Ok(())
     }
 

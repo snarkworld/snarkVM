@@ -19,6 +19,58 @@ use snarkvm_synthesizer_error::*;
 use std::sync::OnceLock;
 
 impl<N: Network> Stack<N> {
+    /// Evaluates a single public call. The VM supplies the authenticated account and commits the resulting future.
+    pub fn evaluate_account<A: circuit::Aleo<Network = N>>(
+        &self,
+        request: &snarkvm_ledger_block::AccountProgram<N>,
+        signer: Address<N>,
+    ) -> Result<Future<N>> {
+        ensure!(
+            request.program == *self.program_id()
+                && request.edition == *self.program_edition()
+                && request.checksum == self.program_checksum_as_field()?,
+            "Account program revision mismatch"
+        );
+        let function = self.get_function_ref(&request.function)?;
+        ensure!(function.inputs().len() == request.inputs.len(), "Wrong public input count");
+        ensure!(
+            function.instructions().len() <= 32 && function.outputs().len() == 1,
+            "Unsupported account function shape"
+        );
+        let finalize = function.finalize_logic().ok_or_else(|| anyhow!("Missing account finalize scope"))?;
+        ensure!(
+            finalize.commands().len() <= 16
+                && !finalize.commands().iter().any(|c| matches!(c, crate::Command::Await(_))),
+            "Unsupported account finalize scope"
+        );
+        let stack = CallStack::Evaluate(Authorization::try_from((vec![], vec![]))?);
+        let mut registers = Registers::<N, A>::new(stack, self.get_register_types(&request.function)?.clone());
+        registers.set_signer(signer);
+        registers.set_caller(signer);
+        for (input, literal) in function.inputs().iter().zip_eq(&request.inputs) {
+            let ValueType::Public(PlaintextType::Literal(_)) = input.value_type() else {
+                bail!("Expected public literal inputs")
+            };
+            let value = Value::from(Plaintext::from(literal));
+            self.matches_value_type(&value, input.value_type())?;
+            registers.store(self, input.register(), value)?;
+        }
+        for instruction in function.instructions() {
+            ensure!(
+                !matches!(instruction, Instruction::Call(..) | Instruction::CallDynamic(..)),
+                "Nested account calls are disabled"
+            );
+            instruction.evaluate(self, &mut registers)?;
+        }
+        let output = function.outputs().first().ok_or_else(|| anyhow!("Missing future"))?;
+        let Value::Future(future) = registers.load(self, output.operand())? else { bail!("Expected a single future") };
+        ensure!(
+            future.program_id() == &request.program && future.function_name() == &request.function,
+            "Incorrect program future"
+        );
+        Ok(future)
+    }
+
     /// Evaluates a program closure on the given inputs.
     ///
     /// # Errors

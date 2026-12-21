@@ -129,3 +129,116 @@ fn private_payment_interop() -> Result<()> {
     assert!(child.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn account_address_binds_both_keys_and_chain() -> Result<()> {
+    use snarkvm_console_network::{Network, TestnetV0, prelude::FromBytes};
+    let signer = |n| TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[n; 32]).public_key());
+    let key = RecordDecryptionKey::from_seed(&[8; 64]);
+    let destination = key.destination(signer(1)?)?;
+    let genesis = Default::default();
+    let address = destination.account_address::<MainnetV0>(genesis)?;
+    assert_eq!(address.to_string().len(), 63);
+    assert_eq!(address, address.to_string().parse()?);
+    assert_ne!(address, key.destination(signer(2)?)?.account_address::<MainnetV0>(genesis)?);
+    assert_ne!(
+        address,
+        RecordDecryptionKey::from_seed(&[9; 64]).destination(signer(1)?)?.account_address::<MainnetV0>(genesis)?
+    );
+    assert_ne!(address.to_string(), destination.account_address::<TestnetV0>(Default::default())?.to_string());
+    let other = <MainnetV0 as Network>::BlockHash::from_bytes_le(&[1; 32])?;
+    assert_ne!(address, destination.account_address::<MainnetV0>(other)?);
+    Ok(())
+}
+
+#[test]
+fn account_note_rejects_mismatched_keys_and_ciphertext() -> Result<()> {
+    use snarkvm_console_account::{AccountNote, Field, FromBytes, One};
+    let rng = &mut TestRng::fixed(553);
+    let signer = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::generate(rng).public_key())?;
+    let key = RecordDecryptionKey::generate(rng);
+    let destination = key.destination(signer)?;
+    let genesis = Default::default();
+    let owner = destination.account_address::<MainnetV0>(genesis)?;
+    let other = RecordDecryptionKey::generate(rng);
+    let other_owner = other.destination(signer)?.account_address::<MainnetV0>(genesis)?;
+    assert!(AccountNote::seal(genesis, owner, &destination, 0, rng).is_err());
+    let (note, opening) = AccountNote::seal(genesis, owner, &destination, u64::MAX, rng)?;
+    assert_eq!(note.commitment, opening.commitment()?);
+    let bytes = note.to_bytes_le()?;
+    assert_eq!(bytes.len(), AccountNote::<MainnetV0>::SIZE_IN_BYTES);
+    assert_eq!(note, AccountNote::from_bytes_le(&bytes)?);
+    assert_eq!(note.open(genesis, owner, &destination, &key)?.amount, u64::MAX);
+    assert!(note.open(genesis, other_owner, &destination, &key).is_err());
+    assert!(note.open(genesis, owner, &destination, &other).is_err());
+    let mut changed = note.clone();
+    changed.kem[0] ^= 1;
+    assert!(changed.open(genesis, owner, &destination, &key).is_err());
+    let mut changed = note.clone();
+    changed.encrypted += Field::one();
+    assert!(changed.open(genesis, owner, &destination, &key).is_err());
+    let mut changed = note;
+    changed.commitment += Field::one();
+    assert!(changed.open(genesis, owner, &destination, &key).is_err());
+    Ok(())
+}
+
+#[test]
+fn account_seed_recovers_both_keys_and_checks_owner() -> Result<()> {
+    use snarkvm_console_account::{AccountKeys, Address, AliasRegistry, PrivateKey};
+    use snarkvm_console_network::Network;
+    type N = MainnetV0;
+    let genesis = Default::default();
+    let seed = [32; 64];
+    let keys = AccountKeys::from_seed(&seed);
+    let destination = keys.destination()?;
+    let address = destination.account_address::<N>(genesis)?;
+    let restored = AccountKeys::restore(genesis, address, &seed, None)?;
+    assert_eq!(restored.destination()?, destination);
+    assert!(AccountKeys::restore(genesis, address, &[33; 64], None).is_err());
+    let mut rng = TestRng::fixed(770);
+    let owner = Address::<N>::try_from(&PrivateKey::new(&mut rng)?)?;
+    let leaf =
+        AliasRegistry::migration_leaf(genesis, owner, destination.signing_identity(), destination.sharing_digest())?;
+    let tree = N::merkle_tree_psd::<32>(std::slice::from_ref(&leaf))?;
+    let path = tree.prove(0, &leaf)?;
+    let proof = Some((*tree.root(), &path));
+    assert!(AccountKeys::restore(genesis, owner, &seed, None).is_err());
+    assert!(AccountKeys::restore(genesis, owner, &[33; 64], proof).is_err());
+    assert_eq!(AccountKeys::restore(genesis, owner, &seed, proof)?.destination()?, destination);
+    Ok(())
+}
+
+#[test]
+fn migration_digest_covers_non_power_of_two_registries() -> Result<()> {
+    use snarkvm_console_account::{AccountKeys, AliasRegistry, MigrationProof};
+    use snarkvm_console_network::Network;
+    type N = MainnetV0;
+    let genesis = <N as Network>::BlockHash::default();
+    let mut leaves = Vec::new();
+    let mut accounts = Vec::new();
+    for seed in [43, 44, 45] {
+        let keys = AccountKeys::from_seed(&[seed; 64]);
+        let destination = keys.destination()?;
+        let owner = destination.account_address::<N>(genesis)?;
+        leaves.push(AliasRegistry::<N>::migration_leaf(
+            genesis,
+            owner,
+            destination.signing_identity(),
+            destination.sharing_digest(),
+        )?);
+        accounts.push((owner, destination));
+    }
+    let (trusted, _) = MigrationProof::build(&leaves, None)?;
+    assert_ne!(trusted, MigrationProof::build::<N>(&[], None)?.0);
+    assert!(MigrationProof::build(&leaves, Some(3)).is_err());
+    for (i, (owner, destination)) in accounts.iter().enumerate() {
+        let (root, proof) = MigrationProof::build(&leaves, Some(i))?;
+        assert_eq!(root, trusted);
+        let mut proof = proof.ok_or_else(|| anyhow!("Missing path"))?;
+        proof.verify::<N>(genesis, *owner, destination, &trusted)?;
+        proof.siblings[31][63] ^= 1;
+        assert!(proof.verify::<N>(genesis, *owner, destination, &trusted).is_err());
+    }
+    Ok(())
+}

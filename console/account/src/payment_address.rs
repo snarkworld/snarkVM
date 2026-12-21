@@ -15,16 +15,20 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
+use blake2::{Blake2b512, Digest};
 use ml_kem::ml_kem_768::EncapsulationKey;
-use snarkvm_console_network::Network;
+use snarkvm_console_network::{MerklePath, Network};
 
 use crate::{
     Address,
+    AliasRegistry,
     Deserialize,
     Deserializer,
     Display,
     Error,
+    Field,
     Formatter,
+    FromBits,
     FromBytes,
     FromBytesDeserializer,
     FromStr,
@@ -36,7 +40,9 @@ use crate::{
     Result,
     Serialize,
     Serializer,
+    SizeInDataBits,
     TAddress,
+    ToBits,
     ToBytes,
     ToBytesSerializer,
     Write,
@@ -75,6 +81,61 @@ impl ZAddress {
 
     pub const fn encryption_key(&self) -> &[u8; 1184] {
         &self.encryption_key
+    }
+
+    /// Commits to the canonical ML-KEM key independently of its owner for duplicate detection.
+    pub fn sharing_digest(&self) -> [u8; 64] {
+        Blake2b512::new().chain_update(b"aleo/pq/sharing/v1").chain_update(self.encryption_key).finalize().into()
+    }
+
+    /// The public identifier of an account created after the migration window.
+    pub fn account_address<N: Network>(&self, genesis: N::BlockHash) -> Result<Address<N>> {
+        Self::derive_account::<N>(genesis, self.identity, self.sharing_digest())
+    }
+
+    /// Public transfers need only the commitment. Wallets check the full key before encrypting.
+    pub fn derive_account<N: Network>(
+        genesis: N::BlockHash,
+        signer: TAddress,
+        sharing: [u8; 64],
+    ) -> Result<Address<N>> {
+        Ok(Address::new(N::hash_to_group_psd4(&Self::account_fields::<N>(genesis, signer, sharing)?)?))
+    }
+
+    /// Lossless field encoding of the chain-specific BLAKE2b-512 commitment to both keys.
+    pub fn account_fields<N: Network>(
+        genesis: N::BlockHash,
+        signer: TAddress,
+        sharing: [u8; 64],
+    ) -> Result<[Field<N>; 3]> {
+        ensure!(signer.is_ml_dsa_65(), "Expected an ML-DSA-65 account");
+        let digest = Blake2b512::new()
+            .chain_update(b"aleo/pq/account/v1")
+            .chain_update(N::ID.to_le_bytes())
+            .chain_update(genesis.to_bytes_le()?)
+            .chain_update(signer.as_bytes())
+            .chain_update(sharing)
+            .finalize();
+        let fields = digest
+            .as_slice()
+            .to_bits_le()
+            .chunks(Field::<N>::size_in_data_bits())
+            .map(Field::from_bits_le)
+            .collect::<Result<Vec<_>>>()?;
+        fields.try_into().map_err(|_| anyhow!("Invalid account digest width"))
+    }
+
+    /// Checks a migrated directory entry against a root obtained independently from the chain.
+    pub fn verify_migration<N: Network>(
+        &self,
+        genesis: N::BlockHash,
+        owner: Address<N>,
+        root: Field<N>,
+        path: &MerklePath<N, 32>,
+    ) -> Result<()> {
+        let leaf = AliasRegistry::<N>::migration_leaf(genesis, owner, self.identity, self.sharing_digest())?;
+        ensure!(N::verify_merkle_path_psd(path, &root, &leaf), "Invalid account migration proof");
+        Ok(())
     }
 
     fn binding_message<N: Network>(&self, genesis: N::BlockHash, revision: u64) -> Result<Vec<u8>> {

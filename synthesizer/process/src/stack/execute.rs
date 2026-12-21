@@ -221,7 +221,18 @@ impl<N: Network> Stack<N> {
         console_root_tvk: Option<Field<N>>,
         rng: &mut R,
     ) -> Result<Option<Response<N>>, StackExecError> {
-        A::with_fresh_circuit(|| self.execute_function_inner::<A, R>(call_stack, console_caller, console_root_tvk, rng))
+        A::with_fresh_circuit(|| {
+            self.execute_function_inner::<A, R>(call_stack, console_caller, console_root_tvk, None, rng)
+        })
+    }
+
+    pub(crate) fn execute_account_function<A: circuit::Aleo<Network = N>, R: CryptoRng + Rng>(
+        &self,
+        stack: CallStack<N>,
+        witness: &snarkvm_ledger_block::AccountWitness<N>,
+        rng: &mut R,
+    ) -> Result<Option<Response<N>>, StackExecError> {
+        A::with_fresh_circuit(|| self.execute_function_inner::<A, R>(stack, None, None, Some(witness), rng))
     }
 
     /// Executes a program function on the given inputs, in the current circuit state.
@@ -230,6 +241,7 @@ impl<N: Network> Stack<N> {
         mut call_stack: CallStack<N>,
         console_caller: Option<ProgramID<N>>,
         console_root_tvk: Option<Field<N>>,
+        account: Option<&snarkvm_ledger_block::AccountWitness<N>>,
         rng: &mut R,
     ) -> Result<Option<Response<N>>, StackExecError> {
         let timer = timing_span!("Stack::execute_function").entered();
@@ -285,8 +297,7 @@ impl<N: Network> Stack<N> {
             recipient.and_then(|index| console_request.inputs().get(index)),
             Some(Value::Plaintext(Plaintext::Literal(Literal::Transparent(_), _)))
         );
-        // Only the credits transfers have a second trusted circuit layout. Authorization and
-        // local evaluation do not create proof keys for user programs.
+        // Only the credits transfer circuits accept a wide recipient.
         if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
             && (self.program_id() == &ProgramID::credits()
                 || matches!(call_stack, CallStack::Execute(..) | CallStack::Synthesize(..)))
@@ -330,7 +341,11 @@ impl<N: Network> Stack<N> {
         let call_stack_type = call_stack.type_as_string();
 
         // Ensure the request is well-formed.
-        if !console_request.verify(&input_types, console_is_root, program_checksum) {
+        if let Some(witness) = account {
+            if self.check_account_function(function.name())? != witness.outputs.len() || !console_is_root {
+                return Err(anyhow!("Invalid account program or record count").into());
+            }
+        } else if !console_request.verify(&input_types, console_is_root, program_checksum) {
             return Err(anyhow!("[Execute] Request is invalid").into());
         }
         timing_event!("Verify the console request");
@@ -365,7 +380,37 @@ impl<N: Network> Stack<N> {
         let caller = Ternary::ternary(&is_root, request.signer(), &parent);
 
         // Ensure the request has a valid signature, inputs, and transition view key.
-        A::assert(request.verify(&input_types, &tpk, Some(root_tvk), is_root, program_checksum))?;
+        let deliveries = if let Some(witness) = account {
+            use circuit::{Boolean, Field as F, Mode};
+            use snarkvm_ledger_block::{AccountPath, AccountWitness};
+            let root = F::<A>::new(Mode::Public, witness.root);
+            let bind = |who: &AccountPath<N>, mode: Mode| -> Result<_> {
+                let fields = who.leaf.map(|f| F::<A>::new(mode, f));
+                let path = circuit::merkle_tree::MerklePath::<A, 32>::new(Mode::Private, who.path.clone());
+                let member: Boolean<A> = A::verify_merkle_path_psd(&path, &root, &fields.to_vec());
+                let derived = A::hash_to_group_psd4(&fields[2..]).to_x_coordinate();
+                A::assert(member | derived.is_equal(&fields[1]))?;
+                Ok(fields)
+            };
+            let sender = bind(&witness.sender, Mode::Public)?;
+            A::assert(request.verify_account(&input_types, &tpk, root_tvk, is_root, &sender[1], program_checksum))?;
+            let mut views = Vec::with_capacity(witness.outputs.len());
+            for delivery in &witness.outputs {
+                let recipient = bind(&delivery.recipient, Mode::Private)?;
+                A::assert_eq(&recipient[0], &sender[0])?;
+                let mut material = vec![
+                    F::<A>::constant(Field::new_domain_separator(AccountWitness::<N>::VIEW_DOMAIN)),
+                    F::new(Mode::Private, delivery.blind),
+                    F::new(Mode::Public, delivery.context),
+                ];
+                material.extend_from_slice(&recipient);
+                views.push((recipient[1].clone(), A::hash_psd8(&material)));
+            }
+            Some(views)
+        } else {
+            A::assert(request.verify(&input_types, &tpk, Some(root_tvk), is_root, program_checksum))?;
+            None
+        };
         timing_event!("Verify the circuit request");
 
         // Set the transition signer.
@@ -576,7 +621,7 @@ impl<N: Network> Stack<N> {
         }
 
         // Construct the response.
-        let response = circuit::Response::from_outputs(
+        let response = circuit::Response::from_outputs_with_views(
             request.signer(),
             request.network_id(),
             request.program_id(),
@@ -587,6 +632,7 @@ impl<N: Network> Stack<N> {
             outputs,
             &output_types,
             &output_registers,
+            deliveries.as_deref(),
         );
         timing_event!("Construct the response");
 
@@ -650,7 +696,14 @@ impl<N: Network> Stack<N> {
         // If the circuit is in `Synthesize` or `Execute` mode, synthesize the circuit key, if it does not exist.
         if matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::Execute(..)) {
             // If the proving key does not exist, then synthesize it.
-            if transparent_transfer {
+            if account.is_some() {
+                if matches!(registers.call_stack_ref(), CallStack::Synthesize(..)) {
+                    let keys = self.universal_srs.to_circuit_key(&function.name().to_string(), &assignment)?;
+                    self.account_keys.write().entry(*function.name()).or_insert(keys);
+                } else {
+                    self.synthesize_account::<A, R>(function.name(), rng)?;
+                }
+            } else if transparent_transfer {
                 if matches!(registers.call_stack_ref(), CallStack::Synthesize(..)) {
                     let keys = self.universal_srs.to_circuit_key(&function.name().to_string(), &assignment)?;
                     self.transparent_transfers.write().entry(*function.name()).or_insert(keys);
@@ -699,9 +752,8 @@ impl<N: Network> Stack<N> {
         // If the circuit is in `Execute` mode, then execute the circuit into a transition.
         else if let CallStack::Execute(_, trace, translations) = registers.call_stack_ref() {
             registers.ensure_console_and_circuit_registers_match()?;
-
-            // Construct the transition.
-            let transition = Transition::from(
+            let views = account.map(|w| w.outputs.iter().map(|d| d.view).collect::<Vec<_>>());
+            let transition = Transition::from_with_views(
                 &console_request,
                 // Note console_response was set to Some above except in the Synthesize and
                 // CheckDeployment modes.
@@ -710,10 +762,13 @@ impl<N: Network> Stack<N> {
                     .expect("console_response is None in execute_function in CallStack::Execute mode"),
                 &output_types,
                 &output_registers,
+                views.as_deref(),
             )?;
 
             // Retrieve the proving key.
-            let proving_key = if transparent_transfer {
+            let proving_key = if account.is_some() {
+                self.account_keys.read().get(function.name()).ok_or_else(|| anyhow!("Missing account key"))?.0.clone()
+            } else if transparent_transfer {
                 self.transparent_transfers
                     .read()
                     .get(function.name())

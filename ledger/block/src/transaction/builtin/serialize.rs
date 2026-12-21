@@ -136,6 +136,41 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["staker"] = json!(staker);
                 fields["amount"] = json!(amount);
             }
+            BuiltinAction::ExecuteAccount { replacement, sharing, root, size, payload } => {
+                fields["replacement"] = json!(replacement);
+                fields["sharing"] = json!(sharing.as_slice());
+                fields["root"] = json!(root);
+                fields["size"] = json!(size);
+                fields["payload"] = json!(payload);
+            }
+            BuiltinAction::TransferRecords { replacement, sharing, root, count, payload }
+            | BuiltinAction::TransferNotes { replacement, sharing, root, count, payload } => {
+                fields["replacement"] = json!(replacement);
+                fields["sharing"] = json!(sharing.as_slice());
+                fields["root"] = json!(root);
+                fields["count"] = json!(count);
+                fields["payload"] = json!(payload);
+            }
+            BuiltinAction::MigrateAccount { replacement, sharing }
+            | BuiltinAction::PublishAccount { replacement, sharing } => {
+                fields["replacement"] = json!(replacement);
+                fields["sharing"] = json!(sharing.as_slice());
+            }
+            BuiltinAction::TransferAccount { replacement, sharing, root, recipient, amount } => {
+                fields["replacement"] = json!(replacement);
+                fields["sharing"] = json!(sharing.as_slice());
+                fields["root"] = json!(root);
+                fields["recipient"] = json!(recipient);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::TransferPrivateMigrated { replacement, sharing, root, seal, transition, payload } => {
+                fields["replacement"] = json!(replacement);
+                fields["sharing"] = json!(sharing.as_slice());
+                fields["root"] = json!(root);
+                fields["seal"] = json!(seal);
+                fields["transition"] = json!(transition);
+                fields["payload"] = json!(payload);
+            }
             BuiltinAction::RegisterAlias { replacement } => fields["replacement"] = json!(replacement),
             BuiltinAction::ProtectRecord { replacement, lock, seal } => {
                 fields["replacement"] = json!(replacement);
@@ -222,6 +257,10 @@ impl<N: Network> BuiltinAction<N> {
             }
             Ok(value)
         };
+        let sharing = |fields: &mut Value| -> Result<[u8; 64], D::Error> {
+            let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(fields, "sharing")?;
+            bytes.try_into().map_err(|_| de::Error::custom("Invalid sharing digest length"))
+        };
         let (action, arguments): (_, &[_]) = match function {
             "transfer_in" | "transfer" | "transfer_out" => {
                 let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
@@ -278,6 +317,67 @@ impl<N: Network> BuiltinAction<N> {
                     amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
                 },
                 &["staker", "amount"],
+            ),
+            "execute_account" => (
+                Self::ExecuteAccount {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    sharing: sharing(fields)?,
+                    root: field(fields, "root")?,
+                    size: DeserializeExt::take_from_value::<D>(fields, "size")?,
+                    payload: field(fields, "payload")?,
+                },
+                &["replacement", "sharing", "root", "size", "payload"],
+            ),
+            "transfer_records" => (
+                Self::TransferRecords {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    sharing: sharing(fields)?,
+                    root: field(fields, "root")?,
+                    count: DeserializeExt::take_from_value::<D>(fields, "count")?,
+                    payload: field(fields, "payload")?,
+                },
+                &["replacement", "sharing", "root", "count", "payload"],
+            ),
+            "transfer_notes" => (
+                Self::TransferNotes {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    sharing: sharing(fields)?,
+                    root: field(fields, "root")?,
+                    count: DeserializeExt::take_from_value::<D>(fields, "count")?,
+                    payload: field(fields, "payload")?,
+                },
+                &["replacement", "sharing", "root", "count", "payload"],
+            ),
+            "migrate_account" | "publish_account" => {
+                let replacement = t_address::<D>(fields, "replacement")?;
+                let sharing = sharing(fields)?;
+                let action = if function == "migrate_account" {
+                    Self::MigrateAccount { replacement, sharing }
+                } else {
+                    Self::PublishAccount { replacement, sharing }
+                };
+                (action, &["replacement", "sharing"])
+            }
+            "transfer_account" => (
+                Self::TransferAccount {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    sharing: sharing(fields)?,
+                    root: if fields.get("root") == Some(&Value::Null) { None } else { Some(field(fields, "root")?) },
+                    recipient: legacy_address::<N, D>(fields, "recipient")?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                },
+                &["replacement", "sharing", "root", "recipient", "amount"],
+            ),
+            "transfer_private_migrated" => (
+                Self::TransferPrivateMigrated {
+                    replacement: t_address::<D>(fields, "replacement")?,
+                    sharing: sharing(fields)?,
+                    root: field(fields, "root")?,
+                    seal: field(fields, "seal")?,
+                    transition: field(fields, "transition")?,
+                    payload: field(fields, "payload")?,
+                },
+                &["replacement", "sharing", "root", "seal", "transition", "payload"],
             ),
             "register_alias" => {
                 (Self::RegisterAlias { replacement: t_address::<D>(fields, "replacement")? }, &["replacement"])

@@ -130,6 +130,25 @@ impl<N: Network> Transition<N> {
         output_types: &[ValueType<N>],
         output_registers: &[Option<Register<N>>],
     ) -> Result<Self> {
+        Self::from_with_views(request, response, output_types, output_registers, None)
+    }
+
+    /// Materializes the same encrypted outputs that the response circuit commits to.
+    pub fn from_with_views(
+        request: &Request<N>,
+        response: &Response<N>,
+        output_types: &[ValueType<N>],
+        output_registers: &[Option<Register<N>>],
+        views: Option<&[Field<N>]>,
+    ) -> Result<Self> {
+        if let Some(keys) = views {
+            ensure!(
+                N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()
+                    && keys.len() == output_types.iter().filter(|t| matches!(t, ValueType::Record(_))).count(),
+                "Incorrect account record keys"
+            );
+        }
+        let mut views = views.map(|keys| keys.iter());
         let network_id = *request.network_id();
         let program_id = *request.program_id();
         let function_name = *request.function_name();
@@ -286,6 +305,11 @@ impl<N: Network> Transition<N> {
                     output_type,
                     output_register,
                     caller_value,
+                    if matches!(output_type, ValueType::Record(_)) {
+                        views.as_mut().and_then(|it| it.next())
+                    } else {
+                        None
+                    },
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -452,6 +476,7 @@ impl<N: Network> Transition<N> {
                     output_type,
                     output_register,
                     caller_value,
+                    None,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -750,6 +775,7 @@ impl<N: Network> Transition<N> {
         output_type: &ValueType<N>,
         output_register: &Option<Register<N>>,
         caller_value: Option<&Value<N>>,
+        view: Option<&Field<N>>,
     ) -> Result<Output<N>> {
         // Construct the transition output.
         match (output_id, output) {
@@ -803,10 +829,19 @@ impl<N: Network> Transition<N> {
                 let randomizer = N::hash_to_scalar_psd2(&[*tvk, output_index])?;
 
                 // Encrypt the record, using the randomizer.
-                let (record_ciphertext, record_view_key) = record.encrypt_symmetric(randomizer)?;
+                let (record_ciphertext, record_view_key) = match view {
+                    Some(key) => {
+                        ensure!(*record.nonce() == N::g_scalar_multiply(&randomizer), "Incorrect record nonce");
+                        (record.encrypt_symmetric_unchecked(key)?, *key)
+                    }
+                    None => record.encrypt_symmetric(randomizer)?,
+                };
 
                 // Compute the record commitment.
-                let candidate_cm = record.to_commitment(program_id, record_name, &record_view_key)?;
+                let candidate_cm = match view {
+                    Some(key) => record.account_commitment(program_id, record_name, key)?,
+                    None => record.to_commitment(program_id, record_name, &record_view_key)?,
+                };
                 // Ensure the commitment matches.
                 ensure!(*commitment == candidate_cm, "The output record commitment is incorrect");
 
