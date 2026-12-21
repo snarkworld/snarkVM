@@ -32,6 +32,7 @@ use snarkvm_utilities::{cfg_sort_by_cached_key, defer};
 
 /// Uniqueness tracking accumulated while assembling a candidate block's transactions.
 struct CandidateTransactionDetails<N: Network> {
+    height: u32,
     /// The IDs of the transitions in this block.
     transition_ids: IndexSet<N::TransitionID>,
     /// The IDs of the transition inputs in this block.
@@ -60,9 +61,10 @@ struct CandidateTransactionDetails<N: Network> {
     block_combined_density: u64,
 }
 
-impl<N: Network> Default for CandidateTransactionDetails<N> {
-    fn default() -> Self {
+impl<N: Network> CandidateTransactionDetails<N> {
+    fn new(height: u32) -> Self {
         Self {
+            height,
             transition_ids: IndexSet::new(),
             input_ids: IndexSet::new(),
             output_ids: IndexSet::new(),
@@ -77,9 +79,7 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             block_combined_density: 0,
         }
     }
-}
 
-impl<N: Network> CandidateTransactionDetails<N> {
     /// Records a transaction: extends uniqueness sets and updates counters.
     ///
     /// A frozen deployment is recorded with `record_frozen_deployment` instead.
@@ -592,7 +592,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             // Initialize a counter for the confirmed transaction index.
             let mut counter = 0u32;
             // Accumulate per-block uniqueness checks.
-            let mut candidate_transaction_details = CandidateTransactionDetails::<N>::default();
+            let mut candidate_transaction_details = CandidateTransactionDetails::<N>::new(state.block_height());
             let mut builtin_ids = HashSet::new();
             // Accumulate per-block spend.
             let mut block_spend = 0u64;
@@ -1042,7 +1042,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Note: This will abort the entire atomic batch.
                     return Err(format!("Mismatch in {} transaction index", transaction.variant()));
                 }
-                self.ensure_records_unlocked(transaction.transaction(), true).map_err(|e| e.to_string())?;
+                self.ensure_records_unlocked(transaction.transaction(), true, state.block_height())
+                    .map_err(|e| e.to_string())?;
                 // Process the transaction in an isolated atomic batch.
                 // - If the transaction succeeds, the finalize operations are stored.
                 // - If the transaction fails, the atomic batch is aborted and no finalize operations are stored.
@@ -1305,15 +1306,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
         }
 
-        if let Err(error) = self.ensure_records_unlocked(transaction, true) {
+        if let Err(error) = self.ensure_records_unlocked(transaction, true, candidate_transaction_details.height) {
             return ShouldAbortResult::Abort(error.to_string());
         }
         if let Err(error) = Self::ensure_credits_t_namespace(transaction) {
             return ShouldAbortResult::Abort(error.to_string());
         }
 
-        if let Transaction::Deploy(_, _, owner, deployment, _) = transaction
-            && let Err(error) = self.check_program_alias(deployment, owner)
+        if let Transaction::Deploy(_, _, owner, deployment, fee) = transaction
+            && let Err(error) = fee.check_program_owner(owner).and_then(|_| self.check_program_alias(deployment, owner))
         {
             return ShouldAbortResult::Abort(error.to_string());
         }
@@ -1539,7 +1540,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let mut aborted_transactions = Vec::with_capacity(transactions.len());
 
         // Accumulate per-block uniqueness checks.
-        let mut candidate_transaction_details = CandidateTransactionDetails::<N>::default();
+        let mut candidate_transaction_details = CandidateTransactionDetails::<N>::new(state.block_height());
         // Determine the transaction spend limit. These unwraps are safe, see tests in consensus_heights.rs
         let consensus_version = N::CONSENSUS_VERSION(state.block_height()).unwrap();
         let transaction_spend_limit =

@@ -33,6 +33,12 @@ impl<N: Network> Process<N> {
         let timer = timing_span!("Process::verify_execution").entered();
 
         execution.check_account_signature()?;
+        if let Some(account) = execution.account() {
+            account.verify_historical_inputs()?;
+        } else if let Some(binding) = execution.legacy_signer() {
+            let root = execution.peek()?;
+            binding.verify(*root.tcm(), *root.scm())?;
+        }
         // Ensure the execution contains transitions.
         ensure!(!execution.is_empty(), "There are no transitions in the execution");
         // Ensure that the execution does not exceed the maximum number of transitions.

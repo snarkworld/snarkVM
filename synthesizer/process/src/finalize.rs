@@ -406,6 +406,33 @@ fn finalize_fee_transition<N: Network, P: FinalizeStorage<N>>(
     stack: &Arc<Stack<N>>,
     fee: &Fee<N>,
 ) -> Result<Vec<FinalizeOperation<N>>, IndexedFinalizeError<N, Command<N>>> {
+    // The authenticated public fee debits the same account mapping inside the enclosing atomic scope.
+    if let Some(account) = fee.account() {
+        let debit = || -> Result<_> {
+            ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| state.block_height() > h), "Account fees inactive");
+            ensure!(fee.is_fee_public() && fee.payer() == Some(account.owner), "Invalid account fee payer");
+            let credits = ProgramID::credits();
+            let name = "account".parse()?;
+            let key = Plaintext::from(Literal::Address(account.owner));
+            let Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) =
+                store.get_value_speculative(credits, name, &key)?
+            else {
+                bail!("Missing account fee balance")
+            };
+            let amount = (*fee.base_amount()?)
+                .checked_add(*fee.priority_amount()?)
+                .ok_or_else(|| anyhow!("Account fee overflow"))?;
+            let remaining =
+                (*balance).checked_sub(amount).ok_or_else(|| anyhow!("Insufficient account fee balance"))?;
+            let value = Value::from(Literal::U64(U64::new(remaining)));
+            Ok(vec![store.update_key_value(credits, name, key, value)?])
+        };
+        return debit().into_indexed(
+            Some((*fee.program_id(), *stack.program_edition())),
+            Some(*fee.function_name()),
+            None::<(usize, Command<N>)>,
+        );
+    }
     // Construct the call graph.
     let consensus_version = N::CONSENSUS_VERSION(state.block_height()).into_indexed(
         Some((*fee.program_id(), *stack.program_edition())),

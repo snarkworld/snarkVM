@@ -27,7 +27,7 @@ type Keys<N> = (ProvingKey<N>, VerifyingKey<N>);
 /// The only public circuit inputs are the frozen root and a digest binding the leaf to this intent.
 pub struct AliasStatement<N: Network> {
     pub root: Field<N>,
-    pub leaf: [Field<N>; 5],
+    pub leaf: [Field<N>; 7],
     pub intent: Field<N>,
 }
 
@@ -92,7 +92,7 @@ impl<N: Network> AliasStatement<N> {
             cache.downcast_ref::<OnceLock<Result<Keys<N>>>>().ok_or_else(|| anyhow!("Unknown alias key network"))?;
         cache
             .get_or_init(|| {
-                let leaf = [Field::<N>::zero(); 5];
+                let leaf = [Field::<N>::zero(); 7];
                 let tree = N::merkle_tree_psd::<32>(&[leaf.to_vec()])?;
                 let example = Self { root: *tree.root(), leaf, intent: Field::zero() };
                 let assignment = example.assignment(&tree.prove(0, &leaf.to_vec())?)?;
@@ -121,12 +121,12 @@ mod tests {
     #[test]
     fn alias_circuit_matches_native_membership() -> Result<()> {
         fn check<N: Network>() -> Result<u64> {
-            let leaves = [vec![Field::<N>::zero(); 5], vec![Field::one(); 5]];
+            let leaves = [vec![Field::<N>::zero(); 7], vec![Field::one(); 7]];
             let tree = N::merkle_tree_psd::<32>(&leaves)?;
             let mut counts = [0; 2];
             for (index, leaf) in leaves.iter().enumerate() {
                 let path = tree.prove(index, leaf)?;
-                let statement = AliasStatement::<N> { root: *tree.root(), leaf: [leaf[0]; 5], intent: Field::one() };
+                let statement = AliasStatement::<N> { root: *tree.root(), leaf: [leaf[0]; 7], intent: Field::one() };
                 assert!(N::verify_merkle_path_psd(&path, &statement.root, leaf));
                 let assignment = statement.assignment(&path)?;
                 assert_eq!(assignment.num_public(), 3);

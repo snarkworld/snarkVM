@@ -148,7 +148,21 @@ impl<A: Aleo> Request<A> {
             tcm,
             signature,
             function_id,
+            &[],
         )
+    }
+
+    /// Checks either frozen membership or direct derivation for a signer or record recipient.
+    /// Only the membership path includes the chain domain and the original owner.
+    pub fn verify_account_address(
+        root: &Field<A>,
+        leaf: &[Field<A>; 7],
+        path: &snarkvm_circuit_collections::merkle_tree::MerklePath<A, 32>,
+        migrated: &Boolean<A>,
+    ) -> Boolean<A> {
+        let member = A::verify_merkle_path_psd(path, root, &leaf.to_vec());
+        let derived = A::hash_to_group_psd8(&leaf[2..]).to_x_coordinate();
+        Boolean::ternary(migrated, &member, &derived.is_equal(&leaf[1]))
     }
 
     /// Verifies the account request and binds its transition keys and inputs to the public account statement.
@@ -159,6 +173,7 @@ impl<A: Aleo> Request<A> {
         root_tvk: Field<A>,
         is_root: Boolean<A>,
         signer: &Field<A>,
+        seals: &[Field<A>],
         checksum: Option<Field<A>>,
     ) -> Boolean<A> {
         let (inputs, _) = Self::check_inputs::<false, true>(
@@ -174,6 +189,7 @@ impl<A: Aleo> Request<A> {
             &self.tcm,
             None,
             None,
+            seals,
         );
         inputs
             & is_root
@@ -200,7 +216,9 @@ impl<A: Aleo> Request<A> {
         tcm: &Field<A>,
         signature: Option<&Signature<A>>,
         function_id: Option<Field<A>>,
+        seals: &[Field<A>],
     ) -> (Boolean<A>, Option<Vec<Field<A>>>) {
+        let mut seals = seals.iter();
         // Ensure the signature response matches the `CREATE_MESSAGE` flag.
         match CREATE_MESSAGE {
             true => assert!(signature.is_some()),
@@ -340,16 +358,31 @@ impl<A: Aleo> Request<A> {
                         let candidate_commitment = record.to_commitment(program_id, &record_name, record_view_key);
                         if ACCOUNT {
                             let domain = Field::constant(console::Field::new_domain_separator("aleo/pq/program-cm/v1"));
+                            let seal = seals.next().unwrap_or_else(|| A::halt("Missing record certificate slot"));
+                            let historical = A::hash_psd8(&[
+                                Field::constant(console::Field::new_domain_separator("aleo/pq/historical/v1")),
+                                signer.to_field(),
+                                candidate_commitment.clone(),
+                                serial_number.clone(),
+                                tag.clone(),
+                            ]);
+                            let old = seal.is_equal(&historical)
+                                & commitment.is_equal(&candidate_commitment)
+                                & serial_number.is_equal(&Record::<A, Plaintext<A>>::serial_number_from_gamma(
+                                    gamma,
+                                    candidate_commitment.clone(),
+                                ));
                             let cm = A::hash_psd2(&[domain, candidate_commitment]);
                             let point = A::hash_to_group_psd2(&[record_view_key.clone(), cm.clone()]);
                             let sn = Record::<A, Plaintext<A>>::serial_number_from_gamma(&point, cm.clone());
                             let expected_tag = Record::<A, Plaintext<A>>::tag(record_view_key.clone(), cm.clone());
-                            return record.version().is_equal(&snarkvm_circuit_types::U8::<A>::one())
-                                & record.owner().deref().is_equal(signer)
-                                & commitment.is_equal(&cm)
+                            let current = commitment.is_equal(&cm)
                                 & gamma.deref().is_equal(&point)
                                 & serial_number.is_equal(&sn)
                                 & tag.is_equal(&expected_tag);
+                            return record.version().is_equal(&snarkvm_circuit_types::U8::<A>::one())
+                                & record.owner().deref().is_equal(signer)
+                                & Boolean::ternary(&seal.is_zero(), &current, &old);
                         }
                         // Compute the `candidate_serial_number` from `gamma`.
                         let candidate_serial_number =

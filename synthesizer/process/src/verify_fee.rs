@@ -52,6 +52,9 @@ impl<N: Network> Process<N> {
         }
 
         // Determine if the fee is private.
+        if let Some(binding) = fee.legacy_signer() {
+            binding.verify(*fee.tcm(), *fee.scm())?;
+        }
         let is_fee_private = fee.is_fee_private();
         // Determine if the fee is public.
         let is_fee_public = fee.is_fee_public();
@@ -253,6 +256,13 @@ impl<N: Network> Process<N> {
         inputs.extend(fee.inputs().iter().flat_map(|input| input.verifier_inputs()));
         // Extend the verifier inputs with the public inputs for 'self.caller'
         inputs.extend([*Field::<N>::one(), *parent_x, *parent_y]);
+        if let Some(account) = fee.account() {
+            ensure!(
+                account.edition == *stack.program_edition() && account.checksum == stack.program_checksum_as_field()?,
+                "Incorrect account fee revision"
+            );
+            inputs.extend(account.public_inputs()?);
+        }
         // Extend the inputs with the output IDs.
         inputs.extend(fee.outputs().iter().flat_map(|output| output.verifier_inputs()));
         timing_event!("Construct the verifier inputs");
@@ -260,7 +270,10 @@ impl<N: Network> Process<N> {
         trace!("Fee public inputs ({} elements): {:#?}", inputs.len(), inputs);
 
         // Retrieve the verifying key.
-        let verifying_key = stack.get_verifying_key(fee.function_name())?;
+        let verifying_key = match fee.account() {
+            Some(_) => stack.account_verifier(fee.function_name())?,
+            None => stack.get_verifying_key(fee.function_name())?,
+        };
 
         // Ensure the fee proof is valid.
         Trace::verify_fee_proof(varuna_version, inclusion_version, (verifying_key, vec![inputs]), fee)?;

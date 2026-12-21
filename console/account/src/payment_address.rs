@@ -88,40 +88,45 @@ impl ZAddress {
         Blake2b512::new().chain_update(b"aleo/pq/sharing/v1").chain_update(self.encryption_key).finalize().into()
     }
 
-    /// The public identifier of an account created after the migration window.
-    pub fn account_address<N: Network>(&self, genesis: N::BlockHash) -> Result<Address<N>> {
-        Self::derive_account::<N>(genesis, self.identity, self.sharing_digest())
+    /// The signing digest in a directory entry excludes the scheme tag.
+    pub fn key_digest(&self) -> Result<[u8; 64]> {
+        ensure!(self.identity.is_ml_dsa_65(), "Expected an ML-DSA-65 account");
+        Ok(self.identity.as_bytes()[1..].try_into()?)
     }
 
-    /// Public transfers need only the commitment. Wallets check the full key before encrypting.
-    pub fn derive_account<N: Network>(
-        genesis: N::BlockHash,
-        signer: TAddress,
-        sharing: [u8; 64],
-    ) -> Result<Address<N>> {
-        Ok(Address::new(N::hash_to_group_psd4(&Self::account_fields::<N>(genesis, signer, sharing)?)?))
+    /// Checks a directory or off-chain response against the expected post-window owner.
+    pub fn from_account_parts<N: Network>(
+        owner: Address<N>,
+        key_digest: [u8; 64],
+        sharing_key: [u8; 1184],
+    ) -> Result<Self> {
+        let destination = Self::new(TAddress::from_ml_dsa_65_digest(key_digest), sharing_key)?;
+        ensure!(destination.derived_address::<N>()? == owner, "Incorrect derived account");
+        Ok(destination)
     }
 
-    /// Lossless field encoding of the chain-specific BLAKE2b-512 commitment to both keys.
-    pub fn account_fields<N: Network>(
-        genesis: N::BlockHash,
-        signer: TAddress,
-        sharing: [u8; 64],
-    ) -> Result<[Field<N>; 3]> {
+    /// The public identifier of a post-window account is the same on every chain.
+    pub fn derived_address<N: Network>(&self) -> Result<Address<N>> {
+        Self::derive_account::<N>(self.identity, self.sharing_digest())
+    }
+
+    /// Wallets passing a chain context derive the same identifier as offline recipients.
+    pub fn account_address<N: Network>(&self, _genesis: N::BlockHash) -> Result<Address<N>> {
+        self.derived_address::<N>()
+    }
+
+    /// Public transactions need only the two key digests.
+    pub fn derive_account<N: Network>(signer: TAddress, sharing: [u8; 64]) -> Result<Address<N>> {
+        Ok(Address::new(N::hash_to_group_psd8(&Self::account_fields::<N>(signer, sharing)?)?))
+    }
+
+    /// Packs the ordered 1024 bits of the signing and sharing digests without field reduction.
+    pub fn account_fields<N: Network>(signer: TAddress, sharing: [u8; 64]) -> Result<[Field<N>; 5]> {
         ensure!(signer.is_ml_dsa_65(), "Expected an ML-DSA-65 account");
-        let digest = Blake2b512::new()
-            .chain_update(b"aleo/pq/account/v1")
-            .chain_update(N::ID.to_le_bytes())
-            .chain_update(genesis.to_bytes_le()?)
-            .chain_update(signer.as_bytes())
-            .chain_update(sharing)
-            .finalize();
-        let fields = digest
-            .as_slice()
-            .to_bits_le()
-            .chunks(Field::<N>::size_in_data_bits())
-            .map(Field::from_bits_le)
-            .collect::<Result<Vec<_>>>()?;
+        let mut bits = (&signer.as_bytes()[1..]).to_bits_le();
+        sharing.write_bits_le(&mut bits);
+        let fields =
+            bits.chunks(Field::<N>::size_in_data_bits()).map(Field::from_bits_le).collect::<Result<Vec<_>>>()?;
         fields.try_into().map_err(|_| anyhow!("Invalid account digest width"))
     }
 

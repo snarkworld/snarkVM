@@ -15,13 +15,53 @@
 
 use super::*;
 
+impl<N: Network> Fee<N> {
+    /// Legacy proof bytes begin with version 1. An account fee prefixes the proof and authorization with version 2.
+    pub fn stored_proof(&self) -> Result<Option<Vec<u8>>> {
+        let Some(proof) = &self.proof else { return Ok(None) };
+        let mut bytes = Vec::new();
+        if self.account.is_some() {
+            bytes.push(2);
+        } else if self.legacy.is_some() {
+            bytes.push(3);
+        }
+        proof.write_le(&mut bytes)?;
+        if let Some(account) = self.account() {
+            account.write_le(&mut bytes)?;
+        }
+        if let Some(binding) = self.legacy_signer() {
+            binding.write_le(&mut bytes)?;
+        }
+        Ok(Some(bytes))
+    }
+
+    pub fn from_stored(transition: Transition<N>, root: N::StateRoot, proof: Option<Vec<u8>>) -> Result<Self> {
+        let Some(bytes) = proof else { return Self::from(transition, root, None) };
+        let mut input = bytes.as_slice();
+        let account = input.first() == Some(&2);
+        let legacy = input.first() == Some(&3);
+        if account || legacy {
+            input = &input[1..];
+        }
+        let mut fee = Self::from(transition, root, Some(Proof::read_le_unchecked(&mut input)?))?;
+        if account {
+            fee = fee.with_account(AccountExecution::read_le(&mut input)?)?;
+        }
+        if legacy {
+            fee.attach_legacy_signer(LegacySigner::read_le(&mut input)?)?;
+        }
+        ensure!(input.is_empty(), "Trailing stored fee data");
+        Ok(fee)
+    }
+}
+
 impl<N: Network> FromBytes for Fee<N> {
     /// Reads the fee from a buffer, either with or without checking the data.
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 1 && !(matches!(version, 2 | 3) && N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()) {
             return Err(error("Invalid fee version"));
         }
         // Read the transition.
@@ -37,7 +77,15 @@ impl<N: Network> FromBytes for Fee<N> {
             _ => return Err(error(format!("Invalid proof variant '{proof_variant}'"))),
         };
         // Return the new `Fee` instance.
-        Self::from(transition, global_state_root, proof).map_err(|e| error(e.to_string()))
+        let mut fee = Self::from(transition, global_state_root, proof).map_err(|e| error(e.to_string()))?;
+        if version == 2 {
+            fee.with_account(AccountExecution::read_le(reader)?).map_err(|e| error(e.to_string()))
+        } else {
+            if version == 3 {
+                fee.attach_legacy_signer(LegacySigner::read_le(reader)?).map_err(|e| error(e.to_string()))?;
+            }
+            Ok(fee)
+        }
     }
 
     /// Reads the fee from a buffer.
@@ -55,7 +103,14 @@ impl<N: Network> ToBytes for Fee<N> {
     /// Writes the fee to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        (if self.account.is_some() {
+            2u8
+        } else if self.legacy.is_some() {
+            3u8
+        } else {
+            1u8
+        })
+        .write_le(&mut writer)?;
         // Write the transition.
         self.transition.write_le(&mut writer)?;
         // Write the global state root.
@@ -68,6 +123,12 @@ impl<N: Network> ToBytes for Fee<N> {
                 proof.write_le(&mut writer)?;
             }
         }
+        if let Some(account) = self.account() {
+            account.write_le(&mut writer)?;
+        }
+        if let Some(binding) = self.legacy_signer() {
+            binding.write_le(&mut writer)?;
+        }
         Ok(())
     }
 }
@@ -75,6 +136,20 @@ impl<N: Network> ToBytes for Fee<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_fee_storage_is_unchanged() -> Result<()> {
+        let rng = &mut TestRng::fixed(1024);
+        for fee in [
+            crate::transaction::fee::test_helpers::sample_fee_private_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng),
+        ] {
+            let bytes = fee.stored_proof()?;
+            assert_eq!(bincode::serialize(&fee.proof())?, bincode::serialize(&bytes)?);
+            assert_eq!(fee, Fee::from_stored(fee.transition().clone(), fee.global_state_root(), bytes)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_bytes() -> Result<()> {

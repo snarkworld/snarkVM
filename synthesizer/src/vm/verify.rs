@@ -218,7 +218,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Verify the transaction ID");
 
-        self.ensure_records_unlocked(transaction, false)?;
+        self.ensure_records_unlocked(transaction, false, current_block_height.saturating_add(1))?;
         self.check_transition_uniqueness(transaction)?;
         timing_event!("Check for duplicate elements");
 
@@ -275,7 +275,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // Next, verify the deployment or execution.
         match transaction {
-            Transaction::Deploy(id, deployment_id, owner, deployment, _) => {
+            Transaction::Deploy(id, deployment_id, owner, deployment, fee) => {
+                fee.check_program_owner(owner)?;
                 // Sanity check that the program is not `credits.aleo`.
                 ensure!(deployment.program_id() != &ProgramID::credits(), "Cannot deploy 'credits.aleo'");
                 // The built-in freeze program, like `credits.aleo`, cannot be deployed, upgraded or amended.
@@ -1069,6 +1070,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             true => InclusionVersion::V0,
             false => InclusionVersion::V1,
         };
+
+        if let Some(account) = fee.account() {
+            ensure!(
+                N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|freeze| block_height >= freeze)
+                    && self.block_store().get_block_hash(0)? == Some(account.genesis)
+                    && self.account_root()? == account.root,
+                "Incorrect account fee chain or migration root"
+            );
+            ensure!(fee.deployment_or_execution_id()? == deployment_or_execution_id, "Incorrect account fee target");
+            let name = *fee.function_name();
+            macro_rules! prepare_fee {
+                ($process:expr, $network:path, $aleo:path) => {{
+                    let stack = $process.get_stack(ProgramID::<$network>::credits())?;
+                    stack.synthesize_account::<$aleo, _>(cast_ref!(name as Identifier<$network>), &mut rand::rng())
+                }};
+            }
+            process!(self, prepare_fee)?;
+        }
 
         // Verify the fee, if it has not been partially-verified before.
         let verification = match is_partially_verified {

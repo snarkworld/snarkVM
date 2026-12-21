@@ -23,7 +23,7 @@ use console::{
 use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, SignedBuiltin};
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
-use snarkvm_synthesizer_snark::RecordOpening;
+use snarkvm_synthesizer_snark::{LegacySigner, RecordOpening};
 
 /// The protocol-owned program ID for native transparent credits.
 pub const CREDITS_T_PROGRAM_ID: &str = "credits_t.aleo";
@@ -98,6 +98,10 @@ mapping sharing_keys:
 mapping sharing_owners:
     key as [u8; 64u32].public;
     value as address.public;
+
+mapping retired_signers:
+    key as field.public;
+    value as boolean.public;
 
 mapping account_notes:
     key as field.public;
@@ -177,7 +181,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             strong.verify::<N>(genesis, owner, &destination, &self.account_root_fields()?)?;
             Some((root, path, strong))
         } else {
-            ensure!(destination.account_address::<N>(genesis)? == owner, "Incorrect derived account");
+            ensure!(destination.derived_address::<N>()? == owner, "Incorrect derived account");
             None
         };
         Ok(Some((destination, proof)))
@@ -291,11 +295,57 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    /// A legacy execution and a private fee each bind their own signer to the retirement registry.
+    fn check_retirement(&self, tx: &Transaction<N>, speculative: bool, height: u32) -> Result<()> {
+        let Some(freeze) = N::CREDITS_ALIAS_FREEZE_HEIGHT else { return Ok(()) };
+        let frozen = height > freeze;
+        let check = |id: Field<N>| -> Result<()> {
+            let program = CREDITS_T_PROGRAM_ID.parse()?;
+            let mapping = "retired_signers".parse()?;
+            let key = Plaintext::from(Literal::Field(id));
+            let store = self.finalize_store();
+            let retired = if speculative {
+                store.get_value_speculative(program, mapping, &key)?
+            } else {
+                store.get_value_confirmed(program, mapping, &key)?
+            };
+            ensure!(retired.is_none(), "Retired legacy signer");
+            Ok(())
+        };
+        let check_proof = |binding: Option<&LegacySigner<N>>, tcm, scm| -> Result<()> {
+            if !frozen {
+                ensure!(binding.is_none(), "Premature legacy signer proof");
+                return Ok(());
+            }
+            let binding = binding.context("Missing legacy signer proof")?;
+            check(binding.identity)?;
+            binding.verify(tcm, scm)
+        };
+        if let Some(execution) = tx.execution() {
+            if let Some(account) = execution.account() {
+                ensure!(frozen, "Account executions inactive");
+                account.verify_historical_inputs()?;
+            } else {
+                let root = execution.peek()?;
+                check_proof(execution.legacy_signer(), *root.tcm(), *root.scm())?;
+            }
+        }
+        if let Some(fee) = tx.fee_transition() {
+            if fee.is_fee_private() {
+                check_proof(fee.legacy_signer(), *fee.tcm(), *fee.scm())?;
+            } else if frozen && fee.account().is_none() {
+                check(LegacySigner::identity(fee.payer().context("Missing public payer")?)?)?;
+            }
+        }
+        Ok(())
+    }
+
     /// All ordinary record inputs, including fees, must respect an earlier protection.
-    pub(super) fn ensure_records_unlocked(&self, tx: &Transaction<N>, speculative: bool) -> Result<()> {
+    pub(super) fn ensure_records_unlocked(&self, tx: &Transaction<N>, speculative: bool, height: u32) -> Result<()> {
         if N::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() || tx.is_builtin() {
             return Ok(());
         }
+        self.check_retirement(tx, speculative, height)?;
         let store = self.finalize_store();
         for serial in tx.serial_numbers() {
             let key = Plaintext::from(Literal::Field(RecordOpening::<N>::lock(*serial)?));
@@ -318,7 +368,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         for transaction in transactions.iter() {
             let transaction = transaction.transaction();
             Self::ensure_credits_t_namespace(transaction)?;
-            self.ensure_records_unlocked(transaction, false)?;
+            self.ensure_records_unlocked(transaction, false, height)?;
             if !locks.is_empty() {
                 for serial in transaction.serial_numbers() {
                     ensure!(!locks.contains(&RecordOpening::<N>::lock(*serial)?), "Record protected earlier in block");
@@ -439,7 +489,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     if signer != Value::from(t_key(&replacement)) || published()?.is_none() {
                         return Ok(false);
                     }
-                } else if ZAddress::derive_account::<N>(signed.body.genesis, replacement, sharing)? != owner {
+                } else if ZAddress::derive_account::<N>(replacement, sharing)? != owner {
                     return Ok(false);
                 }
                 if matches!(signed.body.action, BuiltinAction::ExecuteAccount { .. }) {
@@ -717,11 +767,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             )?);
             ops
         } else {
-            Vec::with_capacity(1)
+            vec![self.retire_signer(&owner)?]
         };
         let value = Value::from(byte_array(&destination.to_bytes_le()?));
         operations.push(store.insert_key_value(program, "sharing_keys".parse()?, owner, value)?);
         Ok(operations)
+    }
+
+    fn retire_signer(&self, owner: &Plaintext<N>) -> Result<FinalizeOperation<N>> {
+        let Plaintext::Literal(Literal::Address(address), _) = owner else { bail!("Expected account owner") };
+        self.finalize_store().insert_key_value(
+            CREDITS_T_PROGRAM_ID.parse()?,
+            "retired_signers".parse()?,
+            Plaintext::from(Literal::Field(LegacySigner::identity(*address)?)),
+            Value::from(Literal::Boolean(Boolean::new(true))),
+        )
     }
 
     fn finalize_registration(&self, owner: Plaintext<N>, replacement: &TAddress) -> Result<Vec<FinalizeOperation<N>>> {
@@ -729,6 +789,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let store = self.finalize_store();
         let key = t_key(replacement);
         Ok(vec![
+            self.retire_signer(&owner)?,
             store.insert_key_value(program, "aliases".parse()?, owner.clone(), Value::from(key.clone()))?,
             store.insert_key_value(program, "alias_signers".parse()?, key, Value::from(owner))?,
         ])
@@ -1791,6 +1852,7 @@ mod tests {
             "protected_records",
             "sharing_keys",
             "sharing_owners",
+            "retired_signers",
             "account_notes",
         ]);
         let address_type: console::program::PlaintextType<CurrentNetwork> =

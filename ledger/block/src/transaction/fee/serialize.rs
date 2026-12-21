@@ -20,11 +20,20 @@ impl<N: Network> Serialize for Fee<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut fee = serializer.serialize_struct("Fee", 2 + self.proof.is_some() as usize)?;
+                let mut fee = serializer.serialize_struct(
+                    "Fee",
+                    2 + self.proof.is_some() as usize + (self.account.is_some() || self.legacy.is_some()) as usize,
+                )?;
                 fee.serialize_field("transition", &self.transition)?;
                 fee.serialize_field("global_state_root", &self.global_state_root)?;
                 if let Some(proof) = &self.proof {
                     fee.serialize_field("proof", proof)?;
+                }
+                if let Some(account) = self.account() {
+                    fee.serialize_field("account", &account.to_bytes_le().map_err(ser::Error::custom)?)?;
+                }
+                if let Some(binding) = self.legacy_signer() {
+                    fee.serialize_field("legacy_signer", &binding.to_bytes_le().map_err(ser::Error::custom)?)?;
                 }
                 fee.end()
             }
@@ -48,7 +57,26 @@ impl<'de, N: Network> Deserialize<'de> for Fee<N> {
                 let proof = serde_json::from_value(fee.get_mut("proof").unwrap_or(&mut serde_json::Value::Null).take())
                     .map_err(de::Error::custom)?;
                 // Recover the fee.
-                Self::from(transition, global_state_root, proof).map_err(de::Error::custom)
+                let mut result = Self::from(transition, global_state_root, proof).map_err(de::Error::custom)?;
+                if let Some(binding) = fee.get_mut("legacy_signer") {
+                    let bytes: Vec<u8> = serde_json::from_value(binding.take()).map_err(de::Error::custom)?;
+                    let mut slice = bytes.as_slice();
+                    let binding = LegacySigner::read_le(&mut slice).map_err(de::Error::custom)?;
+                    if !slice.is_empty() || fee.get("account").is_some() {
+                        return Err(de::Error::custom("Invalid legacy signer envelope"));
+                    }
+                    result.attach_legacy_signer(binding).map_err(de::Error::custom)?;
+                }
+                if let Some(account) = fee.get_mut("account") {
+                    let bytes: Vec<u8> = serde_json::from_value(account.take()).map_err(de::Error::custom)?;
+                    let mut slice = bytes.as_slice();
+                    let auth = AccountExecution::read_le(&mut slice).map_err(de::Error::custom)?;
+                    if !slice.is_empty() {
+                        return Err(de::Error::custom("Trailing account fee data"));
+                    }
+                    return result.with_account(auth).map_err(de::Error::custom);
+                }
+                Ok(result)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "fee"),
         }

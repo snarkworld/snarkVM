@@ -24,6 +24,16 @@ impl<N: Network> AccountExecution<N> {
         self.checksum.write_le(&mut w)?;
         self.public_key.write_le(&mut w)?;
         self.sharing.write_le(&mut w)?;
+        u8::try_from(self.historical.len()).map_err(|_| error("Too many record inputs"))?.write_le(&mut w)?;
+        for slot in &self.historical {
+            match slot {
+                Some((seal, proof)) => {
+                    seal.write_le(&mut w)?;
+                    proof.write_le(&mut w)?;
+                }
+                None => Field::<N>::zero().write_le(&mut w)?,
+            }
+        }
         u8::try_from(self.deliveries.len()).map_err(|_| error("Too many encapsulations"))?.write_le(&mut w)?;
         for kem in &self.deliveries {
             kem.write_le(&mut w)?;
@@ -51,6 +61,15 @@ impl<N: Network> FromBytes for AccountExecution<N> {
         let checksum = Field::read_le(&mut r)?;
         let public_key = Box::new(<[u8; 1952]>::read_le(&mut r)?);
         let sharing = <[u8; 64]>::read_le(&mut r)?;
+        let inputs = usize::from(u8::read_le(&mut r)?);
+        if inputs > N::MAX_INPUTS {
+            return Err(error("Too many record inputs"));
+        }
+        let mut historical = Vec::with_capacity(inputs);
+        for _ in 0..inputs {
+            let seal = Field::<N>::read_le(&mut r)?;
+            historical.push(if seal.is_zero() { None } else { Some((seal, Proof::read_authorization(&mut r)?)) });
+        }
         let count = usize::from(u8::read_le(&mut r)?);
         if count > N::MAX_OUTPUTS {
             return Err(error("Too many record deliveries"));
@@ -58,7 +77,7 @@ impl<N: Network> FromBytes for AccountExecution<N> {
         let deliveries =
             (0..count).map(|_| <[u8; 1088]>::read_le(&mut r).map(Box::new)).collect::<IoResult<Vec<_>>>()?;
         let signature = Box::new(<[u8; 3309]>::read_le(r)?);
-        Ok(Self { genesis, root, owner, edition, checksum, public_key, sharing, deliveries, signature })
+        Ok(Self { genesis, root, owner, edition, checksum, public_key, sharing, historical, deliveries, signature })
     }
 }
 
@@ -69,10 +88,15 @@ impl<N: Network> Execution<N> {
         let mut bytes = Vec::new();
         if self.account.is_some() {
             bytes.push(2);
+        } else if self.legacy.is_some() {
+            bytes.push(3);
         }
         proof.write_le(&mut bytes)?;
         if let Some(auth) = self.account() {
             auth.write_le(&mut bytes)?;
+        }
+        if let Some(binding) = self.legacy_signer() {
+            binding.write_le(&mut bytes)?;
         }
         Ok(Some(bytes))
     }
@@ -85,12 +109,16 @@ impl<N: Network> Execution<N> {
         let Some(bytes) = proof else { return Self::from(transitions, root, None) };
         let mut input = bytes.as_slice();
         let account = input.first() == Some(&2);
-        if account {
+        let legacy = input.first() == Some(&3);
+        if account || legacy {
             input = &input[1..];
         }
         let mut execution = Self::from(transitions, root, Some(Proof::read_le_unchecked(&mut input)?))?;
         if account {
             execution.attach_account(AccountExecution::read_le(&mut input)?)?;
+        }
+        if legacy {
+            execution.attach_legacy_signer(LegacySigner::read_le(&mut input)?)?;
         }
         ensure!(input.is_empty(), "Trailing stored execution data");
         Ok(execution)
@@ -103,7 +131,7 @@ impl<N: Network> FromBytes for Execution<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 && !(version == 2 && N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()) {
+        if version != 1 && !(matches!(version, 2 | 3) && N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()) {
             return Err(error("Invalid execution version"));
         }
         // Read the number of transitions.
@@ -141,7 +169,10 @@ impl<N: Network> FromBytes for Execution<N> {
         let mut execution =
             Self::from(transitions.into_iter(), global_state_root, proof).map_err(|e| error(e.to_string()))?;
         if version == 2 {
-            execution.attach_account(AccountExecution::read_le(reader)?).map_err(|e| error(e.to_string()))?;
+            execution.attach_account(AccountExecution::read_le(&mut reader)?).map_err(|e| error(e.to_string()))?;
+        }
+        if version == 3 {
+            execution.attach_legacy_signer(LegacySigner::read_le(reader)?).map_err(|e| error(e.to_string()))?;
         }
         Ok(execution)
     }
@@ -161,7 +192,14 @@ impl<N: Network> ToBytes for Execution<N> {
     /// Writes the execution to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        (if self.account.is_some() { 2u8 } else { 1u8 }).write_le(&mut writer)?;
+        (if self.account.is_some() {
+            2u8
+        } else if self.legacy.is_some() {
+            3u8
+        } else {
+            1u8
+        })
+        .write_le(&mut writer)?;
         // Write the number of transitions.
         (u8::try_from(self.transitions.len()).map_err(|e| error(e.to_string()))?).write_le(&mut writer)?;
         // Write the transitions.
@@ -180,6 +218,9 @@ impl<N: Network> ToBytes for Execution<N> {
         }
         if let Some(auth) = self.account() {
             auth.write_le(&mut writer)?;
+        }
+        if let Some(binding) = self.legacy_signer() {
+            binding.write_le(&mut writer)?;
         }
         Ok(())
     }

@@ -441,8 +441,7 @@ impl<N: Network> BuiltinBody<N> {
         | BuiltinAction::TransferAccount { replacement, sharing, root: None, .. } = self.action
         {
             ensure!(
-                self.signer
-                    == BuiltinAddress::Legacy(ZAddress::derive_account::<N>(self.genesis, replacement, sharing)?),
+                self.signer == BuiltinAddress::Legacy(ZAddress::derive_account::<N>(replacement, sharing)?),
                 "Incorrect derived account"
             );
         }

@@ -233,6 +233,14 @@ impl TAddress {
 
     fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
         let digest = Blake2b512::new().chain_update([scheme]).chain_update(public_key).finalize();
+        Self::from_tagged_digest(scheme, digest.into())
+    }
+
+    pub(super) fn from_ml_dsa_65_digest(digest: [u8; 64]) -> Self {
+        Self::from_tagged_digest(ML_DSA_65, digest)
+    }
+
+    fn from_tagged_digest(scheme: u8, digest: [u8; 64]) -> Self {
         let mut bytes = [0; T_ADDRESS_BYTES];
         bytes[0] = scheme;
         bytes[1..].copy_from_slice(&digest);

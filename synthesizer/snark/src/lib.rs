@@ -37,6 +37,8 @@ mod alias_record;
 pub use alias_record::{
     AccountStatement,
     DeliveryStatement,
+    HistoricalRecord,
+    LegacySigner,
     MigrationStatement,
     NoteStatement,
     RecordOpening,

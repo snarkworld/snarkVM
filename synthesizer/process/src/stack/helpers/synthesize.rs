@@ -67,17 +67,15 @@ impl<N: Network> Stack<N> {
     pub fn check_account_function(&self, name: &Identifier<N>) -> Result<usize> {
         ensure!(
             N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()
-                && !crate::aleo_protocol_controls::is_built_in_program(self.program_id())
-                && (self.program().contains_constructor() || *self.program_edition() > 0),
+                && ((*self.program_id() == ProgramID::credits() && *name == "fee_public".parse::<Identifier<N>>()?)
+                    || (!crate::aleo_protocol_controls::is_built_in_program(self.program_id())
+                        && (self.program().contains_constructor() || *self.program_edition() > 0))),
             "Unsupported account program"
         );
         let function = self.get_function_ref(name)?;
         ensure!(
-            !function
-                .instructions()
-                .iter()
-                .any(|op| matches!(op, Instruction::Call(..) | Instruction::CallDynamic(..))),
-            "Nested account calls are disabled"
+            !self.contains_dynamic_call(name)? && self.get_minimum_number_of_calls(name)? == 1,
+            "Account calls must use a single transition"
         );
         ensure!(
             function
@@ -156,8 +154,9 @@ impl<N: Network> Stack<N> {
                 }
             }
             let count = self.check_account_function(function_name)?;
-            let witness = snarkvm_ledger_block::AccountWitness::<N>::sample(count)?;
+            let mut witness = snarkvm_ledger_block::AccountWitness::<N>::sample(count)?;
             let views = vec![Field::zero(); input_types.iter().filter(|v| matches!(v, ValueType::Record(_))).count()];
+            witness.seals.clone_from(&views);
             let request = Request::prepare_account(
                 burner_address,
                 *program_id,

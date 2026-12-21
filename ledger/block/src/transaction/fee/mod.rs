@@ -17,13 +17,13 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{Input, Output, Transition};
+use crate::{AccountExecution, Input, Output, Transition};
 use console::{
     network::prelude::*,
     program::{Argument, Literal, Plaintext},
     types::{Address, Field, U64},
 };
-use snarkvm_synthesizer_snark::Proof;
+use snarkvm_synthesizer_snark::{LegacySigner, Proof};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fee<N: Network> {
@@ -33,6 +33,8 @@ pub struct Fee<N: Network> {
     global_state_root: N::StateRoot,
     /// The proof.
     proof: Option<Proof<N>>,
+    account: Option<Box<AccountExecution<N>>>,
+    legacy: Option<Box<LegacySigner<N>>>,
 }
 
 impl<N: Network> Fee<N> {
@@ -51,7 +53,56 @@ impl<N: Network> Fee<N> {
         global_state_root: N::StateRoot,
         proof: Option<Proof<N>>,
     ) -> Self {
-        Self { transition, global_state_root, proof }
+        Self { transition, global_state_root, proof, account: None, legacy: None }
+    }
+
+    pub fn legacy_signer(&self) -> Option<&LegacySigner<N>> {
+        self.legacy.as_deref()
+    }
+
+    pub fn attach_legacy_signer(&mut self, binding: LegacySigner<N>) -> Result<()> {
+        ensure!(
+            N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() && self.proof.is_some() && self.is_fee_private(),
+            "Expected a private development fee"
+        );
+        ensure!(self.account.is_none() && self.legacy.is_none(), "Duplicate fee authorization");
+        self.legacy = Some(Box::new(binding));
+        Ok(())
+    }
+
+    /// The signed account authorization for a development public fee.
+    pub fn account(&self) -> Option<&AccountExecution<N>> {
+        self.account.as_deref()
+    }
+
+    /// The account ownership signature and fee circuit must identify the same account on the same chain.
+    pub fn check_program_owner(&self, owner: &console::program::ProgramOwner<N>) -> Result<()> {
+        if owner.is_account() {
+            let account = self.account().ok_or_else(|| anyhow!("Missing program owner fee proof"))?;
+            ensure!(
+                owner.address() == account.owner
+                    && owner.alias_signer()? == Some(account.signing_identity()?)
+                    && owner.alias_scope().is_some_and(|(genesis, _)| genesis == account.genesis),
+                "Incorrect program owner fee"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn sign_account(
+        self,
+        mut account: AccountExecution<N>,
+        key: &console::account::MlDsa65SigningKey,
+    ) -> Result<Self> {
+        ensure!(self.account.is_none(), "Fee already signed");
+        account.sign_fee(&self, key)?;
+        self.with_account(account)
+    }
+
+    fn with_account(mut self, account: AccountExecution<N>) -> Result<Self> {
+        account.verify_fee(&self)?;
+        self.account = Some(Box::new(account));
+        Ok(self)
     }
 }
 

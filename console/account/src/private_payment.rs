@@ -158,7 +158,7 @@ impl PrivatePayment {
 /// Private witness for an encrypted credits output. The owner and both account keys are committed together.
 pub struct NoteOpening<N: Network> {
     pub owner: Address<N>,
-    pub keys: [Field<N>; 3],
+    pub keys: [Field<N>; 5],
     pub amount: u64,
     pub blind: Field<N>,
 }
@@ -168,13 +168,15 @@ impl<N: Network> NoteOpening<N> {
     pub const NOTE_DOMAIN: &'static str = "aleo/pq/note/v1";
 
     pub fn commitment(&self) -> Result<Field<N>> {
-        let [a, b, c] = self.keys;
+        let [a, b, c, d, e] = self.keys;
         N::hash_psd8(&[
             Field::new_domain_separator(Self::NOTE_DOMAIN),
             self.owner.to_field()?,
             a,
             b,
             c,
+            d,
+            e,
             Field::from_u64(self.amount),
             self.blind,
         ])
@@ -217,8 +219,7 @@ impl<N: Network> AccountNote<N> {
         secret.as_mut_slice().zeroize();
         let blind = Field::new(N::Field::from_bytes_le_mod_order(&material));
         material.as_mut_slice().zeroize();
-        let keys =
-            ZAddress::account_fields::<N>(genesis, destination.signing_identity(), destination.sharing_digest())?;
+        let keys = ZAddress::account_fields::<N>(destination.signing_identity(), destination.sharing_digest())?;
         Ok(NoteOpening { owner, keys, amount: 0, blind })
     }
 
@@ -322,6 +323,13 @@ pub struct AccountKeys {
 }
 
 impl AccountKeys {
+    /// Samples a wallet and its recoverable backup. Wallets must supply an OS-backed cryptographic RNG.
+    pub fn generate<R: CryptoRng + Rng>(rng: &mut R) -> (Self, Zeroizing<[u8; 64]>) {
+        let mut seed = Zeroizing::new([0; 64]);
+        rng.fill_bytes(seed.as_mut());
+        (Self::from_seed(&seed), seed)
+    }
+
     /// The input must be a uniformly random wallet secret. It is never a password or public key.
     pub fn from_seed(seed: &[u8; 64]) -> Self {
         let derive = |domain: &[u8]| -> Zeroizing<[u8; 64]> {
@@ -354,7 +362,7 @@ impl AccountKeys {
         if let Some((root, path)) = migration {
             destination.verify_migration::<N>(genesis, owner, root, path)?;
         } else {
-            ensure!(destination.account_address::<N>(genesis)? == owner, "Backup does not match account");
+            ensure!(destination.derived_address::<N>()? == owner, "Backup does not match account");
         }
         Ok(wallet)
     }

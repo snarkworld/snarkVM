@@ -37,6 +37,56 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.deploy_inner(private_key, program, (fee_record, priority_fee_in_microcredits), query, None, rng)
     }
 
+    /// Deploys or upgrades a program with the same account authorizing ownership and paying the fee.
+    pub fn deploy_with_account<R: Rng + CryptoRng>(
+        &self,
+        owner: snarkvm_ledger_block::NoteAccount<'_, N>,
+        key: &MlDsa65SigningKey,
+        program: &Program<N>,
+        priority: u64,
+        rng: &mut R,
+    ) -> Result<Transaction<N>> {
+        let genesis = self.block_store().get_block_hash(0)?.context("Missing account genesis")?;
+        let query = Query::VM(self.block_store().clone());
+        let tx = self.deploy_account_with_query(
+            owner,
+            key,
+            program,
+            priority,
+            (genesis, self.account_root()?, &query),
+            rng,
+        )?;
+        if let Transaction::Deploy(_, _, owner, deployment, _) = &tx {
+            self.check_program_alias(deployment, owner)?;
+        }
+        Ok(tx)
+    }
+
+    /// Constructs a wallet deployment against the caller's trusted chain and local program stack.
+    pub fn deploy_account_with_query<R: Rng + CryptoRng>(
+        &self,
+        account: snarkvm_ledger_block::NoteAccount<'_, N>,
+        key: &MlDsa65SigningKey,
+        program: &Program<N>,
+        priority: u64,
+        (genesis, root, query): (N::BlockHash, Field<N>, &dyn QueryTrait<N>),
+        rng: &mut R,
+    ) -> Result<Transaction<N>> {
+        let height = query.current_block_height()?;
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|freeze| height >= freeze), "Account deployments inactive");
+        let identity = TAddress::from_ml_dsa_65_public_key(&key.public_key())?;
+        ensure!(identity == account.destination.signing_identity(), "Incorrect deployment key");
+        let mut deployment = self.deploy_raw(program, rng)?;
+        deployment.set_program_checksum_raw(Some(program.to_checksum()));
+        deployment.set_program_owner_raw(Some(account.owner));
+        let deployment = deployment.with_alias_signer(Some(identity))?;
+        let id = deployment.to_deployment_id()?;
+        let owner = ProgramOwner::from_account(account.owner, key, genesis, *program.id(), id)?;
+        let (base, _) = deployment_cost(&self.process, &deployment, N::CONSENSUS_VERSION(height)?)?;
+        let fee = self.pay_account_fee(account, key, base, priority, id, genesis, root, query, rng)?;
+        Transaction::from_deployment(owner, deployment, fee)
+    }
+
     /// Upgrades a single-admin program using a separately funded public fee.
     /// Supply the original admin key only for the first paired edition.
     pub fn deploy_with_program_alias<R: Rng + CryptoRng>(
@@ -153,10 +203,30 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         {
             ensure!(deployment.alias_signer() == Some(registered), "Registered program signer required");
         }
+        if previous.as_ref().is_some_and(ProgramOwner::is_account) {
+            ensure!(owner.is_account(), "Account program authorization required");
+        }
+        if !owner.is_account()
+            && N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| self.block_store().current_block_height() >= h)
+        {
+            let address = Plaintext::from(Literal::Address(owner.address()));
+            let directory = "credits_t.aleo".parse()?;
+            for mapping in ["aliases", "sharing_keys"] {
+                ensure!(
+                    self.finalize_store().get_value_confirmed(directory, mapping.parse()?, &address)?.is_none(),
+                    "Registered accounts require account program authorization"
+                );
+            }
+        }
         let Some((genesis, _)) = owner.alias_scope() else { return Ok(()) };
         let height = self.block_store().current_block_height().checked_add(1).context("Candidate height overflow")?;
         ensure!(height >= activation, "Program aliases are inactive");
         ensure!(self.block_store().get_block_hash(0)? == Some(genesis), "Incorrect program alias genesis");
+        if owner.is_account() {
+            ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| height > h), "Account deployments inactive");
+            ensure!(previous.as_ref().is_none_or(|p| p.address() == owner.address()), "Incorrect program account");
+            return Ok(());
+        }
         let previous = previous.context("Program must already be deployed")?;
         ensure!(previous.address() == owner.address(), "Program admin mismatch");
         // Only the canonical single-admin constructor can opt into permanent key assignment.

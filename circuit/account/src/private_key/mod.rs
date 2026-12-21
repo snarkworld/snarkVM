@@ -21,7 +21,7 @@ use snarkvm_circuit_types::environment::assert_scope;
 
 use crate::{ComputeKey, ViewKey};
 use snarkvm_circuit_network::Aleo;
-use snarkvm_circuit_types::{Scalar, environment::prelude::*};
+use snarkvm_circuit_types::{Field, Scalar, environment::prelude::*};
 
 pub struct PrivateKey<A: Aleo> {
     /// The signature secret key.
@@ -40,6 +40,17 @@ impl<A: Aleo> Inject for PrivateKey<A> {
 }
 
 impl<A: Aleo> PrivateKey<A> {
+    /// Derives both legacy scalars from a single private account seed.
+    pub fn from_seed(seed: &Field<A>) -> Self {
+        let derive = |domain| {
+            A::hash_to_scalar_psd2(&[Field::constant(console::Field::new_domain_separator(domain)), seed.clone()])
+        };
+        Self {
+            sk_sig: derive(console::PrivateKey::<A::Network>::SK_SIG_DOMAIN),
+            r_sig: derive(console::PrivateKey::<A::Network>::R_SIG_DOMAIN),
+        }
+    }
+
     /// Returns the signature secret key.
     pub const fn sk_sig(&self) -> &Scalar<A> {
         &self.sk_sig

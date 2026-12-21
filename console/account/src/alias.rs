@@ -53,7 +53,7 @@ impl MigrationProof {
     }
 
     fn leaf<N: Network>(entry: &[Field<N>]) -> Result<[u8; 64]> {
-        ensure!(entry.len() == 5, "Incorrect migration leaf width");
+        ensure!(entry.len() == 7, "Incorrect migration leaf width");
         let mut bytes = N::ID.to_bytes_le()?;
         for field in entry {
             field.write_le(&mut bytes)?;
@@ -180,7 +180,7 @@ pub struct AliasRegistry<N: Network> {
 }
 
 impl<N: Network> AliasRegistry<N> {
-    pub const MIGRATION_DOMAIN: &'static str = "aleo/pq/migrate/leaf/v1";
+    pub const MIGRATION_DOMAIN: &'static str = "aleo/pq/migrate/leaf/v2";
 
     pub fn new(genesis: N::BlockHash) -> Result<Self> {
         Ok(Self { genesis, tree: N::merkle_tree_psd(&[])?, entries: HashMap::new(), closed: false })
@@ -211,18 +211,29 @@ impl<N: Network> AliasRegistry<N> {
         genesis.write_le(&mut bytes)?;
         owner.write_le(&mut bytes)?;
         signer.write_le(&mut bytes)?;
-        bytes.to_bits_le().chunks(Field::<N>::size_in_data_bits()).map(Field::from_bits_le).collect()
+        // Signing-only entries reserve the domain and owner slots in the shared registry.
+        let mut fields = Vec::with_capacity(7);
+        fields.extend([Field::zero(); 2]);
+        for chunk in bytes.to_bits_le().chunks(Field::<N>::size_in_data_bits()) {
+            fields.push(Field::from_bits_le(chunk)?);
+        }
+        Ok(fields)
     }
 
-    /// Five fields, as in the original membership circuit, with a distinct domain for three-key bindings.
+    /// Only the frozen registration binds the key pair to this chain.
+    /// The remaining fields are the owner followed by both complete key digests.
     pub fn migration_leaf(
         genesis: N::BlockHash,
         owner: Address<N>,
         signer: TAddress,
         sharing: [u8; 64],
     ) -> Result<Vec<Field<N>>> {
-        let [a, b, c] = ZAddress::account_fields::<N>(genesis, signer, sharing)?;
-        Ok(vec![Field::new_domain_separator(Self::MIGRATION_DOMAIN), owner.to_field()?, a, b, c])
+        let domain =
+            N::hash_psd4(&[Field::new_domain_separator(Self::MIGRATION_DOMAIN), Field::from_u16(N::ID), *genesis])?;
+        let mut leaf = Vec::with_capacity(7);
+        leaf.extend([domain, owner.to_field()?]);
+        leaf.extend(ZAddress::account_fields::<N>(signer, sharing)?);
+        Ok(leaf)
     }
 
     /// Registers a single, immutable replacement for the signer of the legacy signature.

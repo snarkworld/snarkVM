@@ -22,10 +22,20 @@ impl<N: Network> Serialize for ProgramOwner<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut owner =
-                    serializer.serialize_struct("ProgramOwner", if self.alias.is_some() { 6 } else { 2 })?;
+                let mut owner = serializer.serialize_struct(
+                    "ProgramOwner",
+                    if self.is_account() {
+                        5
+                    } else if self.alias.is_some() {
+                        6
+                    } else {
+                        2
+                    },
+                )?;
                 owner.serialize_field("address", &self.address)?;
-                owner.serialize_field("signature", &self.signature)?;
+                if let Some(signature) = &self.signature {
+                    owner.serialize_field("signature", signature)?;
+                }
                 if let Some(alias) = &self.alias {
                     owner.serialize_field("genesis", &alias.genesis)?;
                     owner.serialize_field("program", &alias.program)?;
@@ -48,9 +58,15 @@ impl<'de, N: Network> Deserialize<'de> for ProgramOwner<N> {
                 let mut owner = serde_json::Value::deserialize(deserializer)?;
 
                 // Recover the program owner.
+                let account = owner.get("signature").is_none();
+                if account && N::CREDITS_ALIAS_FREEZE_HEIGHT.is_none() {
+                    return Err(de::Error::custom("Account owners disabled"));
+                }
                 let alias =
                     if ["genesis", "program", "public_key", "authorization"].iter().any(|k| owner.get(k).is_some()) {
-                        if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() || owner.as_object().map(|v| v.len()) != Some(6) {
+                        if N::CREDITS_T_ACTIVATION_HEIGHT.is_none()
+                            || owner.as_object().map(|v| v.len()) != Some(if account { 5 } else { 6 })
+                        {
                             return Err(de::Error::custom("Invalid program alias"));
                         }
                         let public_key: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut owner, "public_key")?;
@@ -68,15 +84,13 @@ impl<'de, N: Network> Deserialize<'de> for ProgramOwner<N> {
                     } else {
                         None
                     };
-                let mut owner = Self::from(
-                    // Retrieve the address.
-                    DeserializeExt::take_from_value::<D>(&mut owner, "address")?,
-                    // Retrieve the signature.
-                    DeserializeExt::take_from_value::<D>(&mut owner, "signature")?,
-                );
-
-                owner.alias = alias;
-                Ok(owner)
+                if account && alias.is_none() {
+                    return Err(de::Error::custom("Missing account owner authorization"));
+                }
+                let address = DeserializeExt::take_from_value::<D>(&mut owner, "address")?;
+                let signature =
+                    if account { None } else { Some(DeserializeExt::take_from_value::<D>(&mut owner, "signature")?) };
+                Ok(Self { address, signature, alias })
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "program owner"),
         }

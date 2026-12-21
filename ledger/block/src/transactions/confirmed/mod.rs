@@ -167,9 +167,9 @@ impl<N: Network> ConfirmedTransaction<N> {
                 let n = 1 + usize::from(count) + usize::from(!notes.input.is_zero()) + usize::from(flow);
                 n..=n
             }
-            BuiltinAction::MigrateAccount { .. } => 5..=5,
-            BuiltinAction::PublishAccount { .. } => 2..=2,
-            BuiltinAction::RegisterAlias { .. } => 3..=3,
+            BuiltinAction::MigrateAccount { .. } => 6..=6,
+            BuiltinAction::PublishAccount { .. } => 3..=3,
+            BuiltinAction::RegisterAlias { .. } => 4..=4,
             BuiltinAction::BondValidator { .. } => 5..=7,
             BuiltinAction::BondPublic { .. } => 4..=6,
             BuiltinAction::UnbondPublic { .. } => 4..=10,

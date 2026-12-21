@@ -1,12 +1,12 @@
 # snarkvm-pq-address
 
-This development branch compares the two migration routes from the 18 December 2026 working draft. It builds on the [published T-address prototype](https://github.com/snarkworld/snarkVM/commit/d0075c8ef9776b5bab46dfbcd30b863d37ede847). The tests use disposable keys and local ledgers. No mainnet activation or migration deadline is set.
+This development branch implements the account derivation in the 21 December 2026 v0.2 draft and retains the earlier address experiments for comparison. It builds on the [published T-address prototype](https://github.com/snarkworld/snarkVM/commit/d0075c8ef9776b5bab46dfbcd30b863d37ede847). The tests use disposable keys and local ledgers. No mainnet activation or migration deadline is set.
 
 ## Account migration with 63-character addresses
 
 On a fresh `dev-network` chain, existing accounts can keep their Aleo address and new accounts can generate an address of the same shape. Use the 63-character address for both public payments and recipient lookup. Balances and public fees use the ordinary `credits.aleo/account` entry. A wallet needs both a signing key and a private viewing key. [`AccountKeys::from_seed`](console/account/src/private_payment.rs) derives both from one uniformly random 64-byte wallet secret. It uses separate BLAKE2b-512 domains for the ML-DSA-65 and ML-KEM-768 seeds. Anyone who learns the backup can sign and read payments. The public verification key alone reveals neither secret.
 
-Use `AccountKeys::restore` to check a backup before relying on it. For a migrated account supply the original address, the frozen root from a trusted node and the membership path. For a derived account supply the address and no path. Wallets that generated the two keys independently must keep both seeds. This backup does not recover a lost secret or authorize a late migration with an old Aleo seed.
+Use `AccountKeys::generate` with an OS-backed cryptographic RNG to create a wallet and a 64-byte backup. Use `AccountKeys::restore` to check a backup before relying on it. For a migrated account supply the original address, the frozen root from a trusted node and the membership path. For a derived account supply the address and no path. Wallets that generated the two keys independently must keep both seeds. This backup does not recover a lost secret or authorize a late migration with an old Aleo seed.
 
 | When | Existing account | New account |
 | --- | --- | --- |
@@ -14,12 +14,26 @@ Use `AccountKeys::restore` to check a backup before relying on it. For a migrate
 | Block 160 | Validators freeze the address-sorted registry. The wallet can save its membership path. | Derive an address locally. |
 | From block 161 | Sign with ML-DSA and supply the frozen path. | Sign with ML-DSA. Publish the viewing **public** key only if senders need to look it up. |
 
+### How a new address is derived
+
+The wallet hashes each public key separately. The order and encoding are part of the address format.
+
+```text
+key_digest     = BLAKE2b-512(0x01 || ML-DSA-65 verifying key)
+sharing_digest = BLAKE2b-512("aleo/pq/sharing/v1" || ML-KEM-768 encapsulation key)
+address        = HashToGroupPSD8(pack_le(key_digest || sharing_digest))
+```
+
+The wallet packs the 128 bytes into five Aleo fields in little-endian order using the field data-bit width. Both digests retain all 512 bits. The same keys give the same address across networks. Transactions, migration proofs and record openings still bind to the chain.
+
+**Use a fresh development ledger for v0.2.** The derived addresses, frozen roots and account circuit keys differ from earlier test runs. Migrated accounts keep their original Aleo address. Earlier ledgers lack the signer retirement index and the record input slots.
+
 ### Registration and public payments
 
-1. Create the signing identity with `TAddress::from_ml_dsa_65_public_key`. Pass it to `RecordDecryptionKey::destination` to get the two public keys in wallet form. The identity commits to the verification key. The directory entry contains that identity and the full ML-KEM encapsulation key.
+1. Create the signing identity with `TAddress::from_ml_dsa_65_public_key`. Pass it to `RecordDecryptionKey::destination` to build the wallet destination. The identity commits to the verification key. The directory entry contains that identity and the full ML-KEM encapsulation key.
 2. For an existing owner, use `SignedBuiltin::migrate_account`. The old account approves the signing and sharing keys with two differently tagged signatures over the full intent. A [Varuna proof](synthesizer/snark/src/alias_record.rs) checks both signatures against the owner without publishing the signatures or legacy compute key. The new ML-DSA key signs the same transaction. Validators check that signature natively and reject a repeated owner, signing identity or sharing key in the migration window.
-3. The [VM](synthesizer/src/vm/builtin.rs) stores the signing association in `aliases` and `alias_signers`, the destination in `sharing_keys` and the sharing digest in `sharing_owners`. The frozen depth-32 Poseidon tree includes each original owner and a chain-specific BLAKE2b-512 commitment to both public keys. Earlier signing-only registrations use distinct leaves and grant no receiving key.
-4. For a new account use [`ZAddress::account_address`](console/account/src/payment_address.rs). It maps the same key commitment to a curve point. There is no corresponding legacy wallet secret. Anyone can fund the public balance. Use `SignedBuiltin::publish_account` to add a directory entry after funding the fee. Publication leaves the frozen root unchanged.
+3. The [VM](synthesizer/src/vm/builtin.rs) stores the signing association in `aliases` and `alias_signers`, the destination in `sharing_keys` and the sharing digest in `sharing_owners`. Each migration leaf includes a network and genesis domain, the original owner and the five fields containing both key digests. Earlier signing-only registrations use distinct leaves and grant no receiving key.
+4. For a new account use [`ZAddress::derived_address`](console/account/src/payment_address.rs). There is no corresponding legacy wallet secret. Anyone can fund the public balance. Use `SignedBuiltin::publish_account` to add a directory entry after funding the fee. Publication requires a signature, costs a fee and leaves the frozen root unchanged.
 5. Use `SignedBuiltin::transfer_account` with the recipient's ordinary address. Migrated senders supply the root and path from `VM::alias_witness`. A new sender omits both and the VM recomputes its address. The transfer works before publication.
 
 ### Looking up a receiving key
@@ -28,23 +42,74 @@ A sender who knows only the 63-character address can query the development node.
 
 At the freeze, validators sort owners by their binary address and build two depth-32 trees from the same leaves. Poseidon supplies the membership proof for the request circuit. A second tree uses BLAKE2b-512 for every leaf, empty node and branch, with separate domains and the level included in each branch. The [wallet verifier](console/account/src/alias.rs) checks the full 64-byte digest. The ledger stores it as three little-endian chunks of 22, 22 and 20 bytes in `credits_t.aleo/alias_root` at keys `1u8`, `2u8` and `3u8`. Key `0u8` holds the Poseidon root. Start a fresh development chain to include these writes at block 160.
 
-A wallet must obtain the genesis and all four root fields from an independently trusted chain. For a migrated owner, check both paths against those values with `ZAddress::verify_migration` and `MigrationProof::verify`. A wallet can save these paths permanently. For a new owner, recompute the address directly from the destination and genesis. Treat a missing or inconsistent key as a failed lookup. The signing key and the viewing key come from separate domains of the secret wallet seed. Publishing the ML-DSA public key does not give a third party the ability to read the wallet’s records.
+A wallet must obtain the genesis and all four root fields from an independently trusted chain. For a migrated owner, check both paths against those values with `ZAddress::verify_migration` and `MigrationProof::verify`. A wallet can save these paths permanently. For a new owner, use `ZAddress::from_account_parts(owner, key_digest, sharing_key)` with the expected public address, 64-byte signing digest and 1,184-byte sharing key. Obtain the pair from the returned destination via `key_digest()` and `encryption_key()`, or directly from the recipient. The sender can check the address and mint a record without learning the full ML-DSA verifying key. Treat a missing or inconsistent key as a failed lookup. The signing key and the viewing key come from separate domains of the secret wallet seed. Publishing the ML-DSA public key does not give a third party the ability to read the wallet’s records.
+
+### Deploying a program and paying fees
+
+After the registry freezes, a migrated or derived account can deploy a program and pay the public fee from its own balance. Use [`VM::deploy_with_account`](synthesizer/src/vm/deploy.rs) on a local ledger or `deploy_account_with_query` with a trusted genesis, frozen root and ledger query. The constructor sees the same 63-character `program_owner` as before. For example, a vault can restrict upgrades with `assert.eq program_owner <issuer>;`.
+
+The deployment commits to the signing identity. A version 3 owner certificate carries the ML-DSA public key and authorization for that program, genesis, address and deployment ID. The matching [public fee](ledger/block/src/transaction/fee/mod.rs) proves the link between the address and the signing identity. Validators require the same owner and signing identity for later upgrades. A registered owner cannot switch back to a legacy signature after the freeze. This account path is separate from the earlier program-specific pairing experiment.
+
+A version 2 fee carries the ordinary `credits.aleo/fee_public` transition, its proof and an account authorization. The signature covers the chain, frozen root, payer, state root, proof and transition, including the fee amounts and target ID. Validators check the proof against the account circuit and debit the base and priority fees from `credits.aleo/account`. When a valid execution fails in finalize, the program writes roll back and the fee is charged once. Legacy public fees retain version 1. Legacy private fees use version 3 from block 161.
 
 ### Ordinary execution and program records
 
 Consider a program that mints a private receipt for a customer. The customer later redeems it. The [ledger test](ledger/src/tests.rs) uses a migrated account as the issuer and a newly derived account as the customer. The program sees standard Aleo addresses for both.
 
-1. Call [`VM::execute_with_account`](synthesizer/src/vm/execute.rs) with the issuer, its ML-DSA signing key, a public fee sponsor, the deployed function and its inputs. Supply a verified recipient for each record output, in order. A remote wallet can use `execute_account_with_query` with a trusted genesis, root and ledger query.
-2. The VM prepares a fresh transition and runs the deployed function in the ordinary proof system. The [request circuit](circuit/program/src/request/verify.rs) checks the input IDs, transition commitments and authenticated signer. It checks both the frozen membership path and the derived-address rule, accepting either. Each supported function has a separate locally synthesized proving and verifying key for this layout. The legacy circuit keys remain available for legacy executions.
+1. Call [`VM::execute_with_account`](synthesizer/src/vm/execute.rs) with the issuer, its ML-DSA signing key, `None` to pay its own public fee, the deployed function and its inputs. Supply a verified recipient for each record output, in order. A remote wallet can use `execute_account_with_query` with a trusted genesis, root and ledger query.
+2. The VM prepares a fresh transition and runs the deployed function in the ordinary proof system. The [request circuit](circuit/program/src/request/verify.rs) checks the input IDs, transition commitments and authenticated signer. A private selector chooses between frozen membership and direct derivation. The circuit evaluates both rules for the signer and each recipient. A public commitment binds the private signer fields to the account authenticated by the node. Each supported function has a separate locally synthesized proving and verifying key for this layout. The legacy circuit keys remain available for legacy executions.
 3. The wallet encapsulates a fresh ML-KEM-768 secret per record. The [output circuit](circuit/program/src/response/from_outputs.rs) checks the recipient relationship and record owner, derives a record view key from the secret opening, recipient fields and encapsulation digest, and proves the record commitment, symmetric encryption and ciphertext checksum. A separate commitment domain keeps the two spending rules disjoint.
-4. The issuer signs the completed transition, program revision, state root, proof, network context and ordered encapsulations. The node verifies ML-DSA-65 natively. The [version 2 execution](ledger/block/src/transaction/execution/mod.rs) carries the authorization inside a standard `Transaction::Execute`. Existing executions keep version 1. The fee sponsor signs a normal public fee. The issuer’s address and signing key are visible.
-5. The customer calls `Execution::open_account_record` with the record’s ordinal, type name, address, destination and viewing key. It checks both ownership and the commitment. To redeem the receipt, pass the plaintext record and its view key to the next call. The circuit recomputes the commitment, owner, serial number and tag. Ordinary ledger inclusion and spent-serial checks apply. The program’s existing finalize logic writes the result.
+4. The issuer signs the completed transition, program revision, state root, proof, network context and ordered encapsulations. The node verifies ML-DSA-65 natively. The [version 2 execution](ledger/block/src/transaction/execution/mod.rs) carries the authorization inside a standard `Transaction::Execute`. Legacy executions through the freeze retain version 1. An eligible legacy account can still sponsor the fee by supplying its private key to the wallet API. The issuer’s address and public verification key are visible.
+5. The customer calls `Execution::scan_account_records` on a confirmed execution with its address, destination, viewing key and the record names in output order. The wallet returns the commitment, plaintext and record view key for each output it can open and verify. Use `open_account_record` for one known output. To redeem the receipt, pass the plaintext record and its view key to the next call. The circuit recomputes the commitment, owner, serial number and tag. Ordinary ledger inclusion and spent-serial checks apply. The program’s existing finalize logic writes the result.
 
-This path supports one deployed user function with public and private plaintexts, static local records and a future. It excludes protocol programs, nested calls, dynamic records and external record inputs. The sponsor needs an eligible legacy public balance. Historical ciphertexts retain their original spending rules. A migrated account cannot use this path to read an old record with its new viewing key.
+The account path proves one user function with local closures, public and private plaintexts, local records and a future. The VM rejects calls to other functions, dynamic dispatch and external or dynamic records. The system fee function has its own account proof.
 
-The proof checks account relationships and symmetric record encryption. ML-DSA verification, ML-KEM encapsulation and the full-width BLAKE2b tree check remain outside Varuna. A sender can still supply an unusable encapsulation. A recipient should verify the decrypted record before treating the payment as received. There is no global retirement of legacy hidden-signer proofs.
+### Spending a record created before migration
 
-### Four-validator test of ordinary execution
+The record stays at its original commitment. The wallet needs the plaintext and a private certificate for each historical input. A backup of the new account seed alone cannot recover old ciphertexts.
+
+1. Scan with the original viewing key. For each unspent version 1 record from a supported user program, call [`HistoricalRecord::prepare`](synthesizer/snark/src/alias_record.rs) offline with the old private key, program ID, record name and plaintext. Back up the certificate and plaintext securely. The certificate contains the record view key. It does not contain the old seed.
+2. The certificate proves that the original seed yields the owner, serial number and tag for the commitment. It neither spends the record nor locks it. Check that the record is still unspent. Test recovery with `HistoricalRecord::open` before retiring a backup.
+3. After the freeze, call [`VM::execute_with_account_inputs`](synthesizer/src/vm/execute.rs) with the migrated sender, ML-DSA key and one opening per local record input. Use `AccountInput::Historical(&certificate)` for an old record or `AccountInput::Current(view)` for an account output. Remote wallets use `execute_account_inputs_with_query`.
+4. Each historical input carries a public digest and proof. The execution circuit requires frozen membership and checks the original program commitment, owner, serial number and tag. Validators verify the certificate and ledger inclusion. The original serial becomes spent. New outputs use account encryption.
+
+The certificate does not change the original ciphertext. Existing private credits use the separate [protection flow](#protect-and-spend-an-existing-private-credits-record). Version 0 records are outside both flows.
+
+### Legacy signers and sponsors
+
+From block 161 every legacy execution and private legacy fee on a fresh development chain carries a version 3 proof. It binds the root transition commitments to a stable hash of the signer’s address. The VM checks that hash against `credits_t.aleo/retired_signers`. A public fee exposes the payer address and allows a direct lookup. The VM checks the execution and fee separately. A sponsor cannot restore a retired signer’s authority.
+
+Registration and publication populate the retirement index. Unregistered owners retain legacy spending with the additional proof. **Privacy cost** – observers can link the same signer across legacy executions and private fees and test known addresses against the hash. The transition view key stays private. Programs checking a separate signature as application data still apply their own policies.
+
+### Proof and consensus boundaries
+
+Active proofs check the account relationship through Poseidon, bind supplied key digests and constrain symmetric encryption. The [BLAKE2b circuit](circuit/program/src/request/migration.rs) computes both key digests and checks a 32-level path against all three root fields. It is separate from the active execution proof. Wallets verify the full BLAKE2b path. Validators verify ML-DSA natively. The signed execution binds each encapsulation, but the circuit does not prove ML-KEM encapsulation. Recipients should verify the decrypted record before crediting a payment.
+
+[`Ledger::preview_validator_migration`](ledger/src/get.rs) builds a candidate roster for selected legacy validators at a future even round. It checks each replacement against the frozen directory and preserves stake, commission, open status and committee order. The preview leaves live consensus unchanged. Operators still need a coordinated signing-key handoff, historical lookback, staking and reward handling. Registration alone does not transfer control of a validator’s bond or withdrawal authority.
+
+The circuit tests compare BLAKE2b against known messages at the 128-byte block boundary, both wallet key digests and every level of a three-entry migration tree. Hashing the keys took 1,669,798 constraints. Each branch took 126,825 constraints. The full 32-level membership check took 4,170,349 constraints for both a valid path and a path with a changed high bit. These counts exclude signature and key agreement checks.
+
+### Five-validator test with v0.2 accounts
+
+On 21 December 2026 five loopback TestnetV0 validators ran a fresh development ledger through height 565. They retained their original consensus keys. The migrated issuer and derived customer paid from their own balances.
+
+| Block | Confirmed operation | Fee in microcredits |
+| --- | --- | ---: |
+| 124 | Migrate the issuer and register its receiving key | 13,118 |
+| 193 | Send 2,000,000 microcredits to a derived customer | 9,733 |
+| 195 | Spend 50 microcredits before publishing the customer's key | 7,314 |
+| 197 | Publish the customer’s receiving key | 10,321 |
+| 242 | Deploy `pq_vault.aleo` with an owner check | 102,889,147 |
+| 371 | Validate the amount in a closure and mint a private 47-unit receipt | 13,008 |
+| 490 | Redeem the receipt and write 47 under the customer’s address | 11,200 |
+
+All five nodes rejected an old-key built-in debit. For a sponsored old-key execution and a separate execution missing its signer proof, the REST endpoint acknowledged custody. All five validators logged the corresponding rejection and neither transaction confirmed.
+
+One validator was killed while checking the mint during a concurrent build. Four ledgers reached height 371 and one reached 370. On resuming the same ledgers, all five reported the original mint at 371. The customer opened the receipt. The issuer’s viewing key failed. After redemption, the driver reconciled both balances and compared the seven receipts and their state roots. The validators rejected a conflicting spend before and after a further restart. All five shut down cleanly.
+
+The [ledger test](ledger/src/tests.rs) also covers an account-authorized program upgrade, refusal of the old upgrade signature, a failed call that pays its fee once, tampered fees, and replay from serialized blocks. These tests cover a newly minted vault record. Existing token programs and historical records have their own authorization and delivery requirements.
+
+### Earlier four-validator test with a legacy sponsor
 
 On 21 December 2026, four loopback TestnetV0 validators ran a fresh development chain with the account directory enabled. A disposable snarkOS build linked to this VM and a Rust test wallet ran the following scenario.
 
@@ -61,6 +126,20 @@ For these executions the REST endpoint checks the fee before handing the transac
 
 The first mint took 234 seconds from REST admission to confirmation on all four validators. Redemption took 125 seconds. Each validator synthesized circuit keys on first use and shared the host with other builds. This run establishes functional behavior. Production use would require measuring and bounding that work.
 
+### What happens to existing USDCx
+
+The opt-in ledger test in `ledger/tests/usdcx_migration.rs` uses [USDCx edition 1](https://api.explorer.provable.com/v2/mainnet/program/usdcx_stablecoin.aleo?metadata=true) and its three edition 0 imports. It loads the programs locally, initializes 20 test USDCx, and uses the deployed freeze-list initializer’s empty root. The wallet moves 10 USDCx into a private `Token` record at height 116, migrates at 121 and checks both holdings at 161. The test uses a development ledger and local state. It does not deploy the issuer’s programs or transact on mainnet.
+
+The original-program test sends 1 public USDCx from the same balance with the new key, checks refusal of sponsored and self-funded old-key transfers, and spends the original private token through `split` and `join`. The wallet checks the original serial and tag, decrypts 3 and 7 and recombines them into 10. This is a same-owner operation. A private payment to another user also needs an authenticated destination for the fixed compliance address. The original-program fixture has no such entry.
+
+A separate test, `usdcx_private_payment_with_test_auditor`, substitutes a disposable compliance address in a local copy of the program. It checks a payment of 3, change of 7 and the encrypted audit record. That result applies only to the modified program. It does not establish that the issuer has published a key.
+
+To rerun, set `USDCX_SOURCE` to a directory with unmodified Aleo instructions for `usdcx_stablecoin.aleo`, `usdcx_freezelist.aleo`, `usdcx_multisig_core.aleo` and `merkle_tree.aleo` at the editions above.
+
+```sh
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network,test-helpers,snarkvm-console/filesystem --test usdcx_migration -- --ignored --nocapture
+```
+
 ### Public calls through a built-in transaction
 
 Suppose an application stores a counter under `self.signer`. The user can call it after migration and update the same entry. For a new account, the program sees the derived 63-character address. In both cases the program receives an ordinary Aleo `address`.
@@ -69,7 +148,7 @@ Suppose an application stores a counter under `self.signer`. The user can call i
 2. Validators check the ML-DSA signature over the entire request. A [Varuna proof](synthesizer/snark/src/alias_record/notes.rs) binds its intent to the account and proves either frozen membership or address derivation. The proof hides the path. The account, key commitments, program and arguments are public. The public registry can reveal which route a signer used.
 3. The VM checks the program version and restrictions. It [evaluates the instructions](synthesizer/process/src/stack/evaluate.rs) with the authenticated account as both signer and caller. It runs the resulting future in the program's finalize scope. A failed finalize rolls back program writes and keeps the fee. A stale edition or checksum fails admission.
 
-This development entry point is `execute_account` (tag 20). It allows a single function with up to 16 fixed-width public literals, 1,024 encoded request bytes, 32 instructions, one future and 16 finalize commands. The fixed compute charge is 100,000 microcredits plus storage. The VM rejects a higher estimated finalize cost. Imports, nested calls, awaits, private inputs, record inputs and protocol programs are outside this path. Migration disables legacy public debits, but it cannot revoke every legacy proof with a hidden signer.
+This development entry point is `execute_account` (tag 20). It allows a single function with up to 16 fixed-width public literals, 1,024 encoded request bytes, 32 instructions, one future and 16 finalize commands. The fixed compute charge is 100,000 microcredits plus storage. The VM rejects a higher estimated finalize cost. Imports, nested calls, awaits, private inputs, record inputs and protocol programs are outside this path. The VM checks legacy execution authority independently of the fee payer after the freeze.
 
 ### Encrypted credits on chain
 
@@ -130,7 +209,7 @@ Registering an alias leaves existing records untouched. Ordinary spend proofs hi
 
 1. **Protect the record.** After registration confirms, fetch the original commitment's state path and call [`AliasRecord::protect`](ledger/block/src/transaction/builtin/record.rs) with that path, its matching state root, the plaintext record and both keys. The [protection circuit](synthesizer/snark/src/alias_record.rs) proves ownership and ledger inclusion and derives the same serial number and tag as a legacy spend. The replacement key signs `protect_record`. The VM stores a hash of the serial and a commitment to the private spending data in `credits_t.aleo/protected_records`. Once confirmed, the VM blocks ordinary spends and private fees using that serial. Inclusion alone does not establish that the record is unspent. Check its spend status before and after protection.
 2. **Back up the opening.** Keep the returned `AliasRecord` private. Save its `recovery_serial()` securely with the wallet. To restore it without the original signing key, use `AliasRecord::restore` with the confirmed protection body, original view key, plaintext record and saved serial. The wallet checks the backup against the on-chain protection. If the original signing key is available, `AliasRecord::recover` can derive the opening again.
-3. **Pay after the freeze.** For a three-key migration, call `AliasRecord::with_destination` on the saved or restored opening first. Call `AliasRecord::transfer` with the saved opening, ML-DSA key, frozen alias witness, recipient's legacy address and amount. The transaction proves alias membership and proves that the encrypted payment and change conserve the input amount. The VM verifies the signature, removes the protection, records the original serial and tag as spent, and indexes both outputs. The original public account pays the fee. The recipient can use standard Aleo record functions.
+3. **Pay after the freeze.** For a three-key migration, call `AliasRecord::with_destination` on the saved or restored opening first. Call `AliasRecord::transfer` with the saved opening, ML-DSA key, frozen alias witness, recipient's legacy address and amount. The transaction proves alias membership and proves that the encrypted payment and change conserve the input amount. The VM verifies the signature, removes the protection, records the original serial and tag as spent, and indexes both outputs. The original public account pays the fee. An unregistered recipient can use standard Aleo record functions. A migrated owner needs to protect legacy change before spending it with the replacement key.
 
 The sender's identity, fees and link between protection and spending are public. The recipient and amounts stay encrypted. Each output, including change, is a standard Aleo record with legacy encryption and spending rules. Send these outputs only to recipients with a legacy view key. A derived account cannot decrypt them. Protecting another record requires the original signing key again. This path does not cover arbitrary program records or version 0 records. The prototype uses Aleo's existing proof system and does not establish post-quantum security for the whole chain.
 
@@ -178,7 +257,7 @@ Run the comparison from the repository root. Only the cross-language test needs 
 ```sh
 cargo test --locked -p snarkvm-console-account --test t_address --test alias --test private_payment --test validator --features snarkvm-console-network/dev-network
 cargo test --locked -p snarkvm-console-account --lib private_output_authenticates
-cargo test --locked -p snarkvm-ledger-block -p snarkvm-console-account --lib --test private_payment -- legacy_execution_storage_is_unchanged migration_digest_covers_non_power_of_two_registries
+cargo test --locked -p snarkvm-ledger-block -p snarkvm-console-account --lib --test private_payment -- legacy_fee_storage_is_unchanged legacy_execution_storage_is_unchanged migration_digest_covers_non_power_of_two_registries
 cargo test --locked -p snarkvm-console-account --test private_payment -- --ignored private_payment_interop
 cargo test --locked -p snarkvm-circuit-program --features snarkvm-console/dev-network --lib -- test_account_address_constraints test_native_address_constraints
 cargo test --locked -p snarkvm-ledger-block --test builtin_transfer private_alias_bodies_require_activation_and_legacy_owner

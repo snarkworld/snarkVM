@@ -131,7 +131,9 @@ fn private_payment_interop() -> Result<()> {
 }
 
 #[test]
-fn account_address_binds_both_keys_and_chain() -> Result<()> {
+fn account_address_uses_ordered_key_digests() -> Result<()> {
+    use blake2::{Blake2b512, Digest};
+    use snarkvm_console_account::{Address, Field, FromBits, SizeInDataBits, ToBits};
     use snarkvm_console_network::{Network, TestnetV0, prelude::FromBytes};
     let signer = |n| TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[n; 32]).public_key());
     let key = RecordDecryptionKey::from_seed(&[8; 64]);
@@ -145,9 +147,31 @@ fn account_address_binds_both_keys_and_chain() -> Result<()> {
         address,
         RecordDecryptionKey::from_seed(&[9; 64]).destination(signer(1)?)?.account_address::<MainnetV0>(genesis)?
     );
-    assert_ne!(address.to_string(), destination.account_address::<TestnetV0>(Default::default())?.to_string());
+    assert_eq!(address.to_string(), destination.account_address::<TestnetV0>(Default::default())?.to_string());
     let other = <MainnetV0 as Network>::BlockHash::from_bytes_le(&[1; 32])?;
-    assert_ne!(address, destination.account_address::<MainnetV0>(other)?);
+    assert_eq!(address, destination.account_address::<MainnetV0>(other)?);
+
+    let verifying = MlDsa65SigningKey::from_seed(&[1; 32]).public_key();
+    let signing = Blake2b512::new().chain_update([1]).chain_update(verifying).finalize();
+    let sharing =
+        Blake2b512::new().chain_update(b"aleo/pq/sharing/v1").chain_update(destination.encryption_key()).finalize();
+    let fields = [signing.as_slice(), sharing.as_slice()]
+        .concat()
+        .to_bits_le()
+        .chunks(Field::<MainnetV0>::size_in_data_bits())
+        .map(Field::from_bits_le)
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(address, Address::new(MainnetV0::hash_to_group_psd8(&fields)?));
+    let digest: [u8; 64] = signing.into();
+    assert_eq!(destination.key_digest()?, digest);
+    let public_key = *destination.encryption_key();
+    assert_eq!(ZAddress::from_account_parts(address, digest, public_key)?, destination);
+    let mut wrong = digest;
+    wrong[63] ^= 1;
+    assert!(ZAddress::from_account_parts(address, wrong, public_key).is_err());
+    let other_key = *RecordDecryptionKey::from_seed(&[9; 64]).destination(signer(1)?)?.encryption_key();
+    assert!(ZAddress::from_account_parts(address, digest, other_key).is_err());
+    assert!(ZAddress::from_account_parts(address, digest, [255; 1184]).is_err());
     Ok(())
 }
 
@@ -185,18 +209,27 @@ fn account_note_rejects_mismatched_keys_and_ciphertext() -> Result<()> {
 
 #[test]
 fn account_seed_recovers_both_keys_and_checks_owner() -> Result<()> {
-    use snarkvm_console_account::{AccountKeys, Address, AliasRegistry, PrivateKey};
+    use blake2::{Blake2b512, Digest};
+    use snarkvm_console_account::{AccountKeys, Address, AliasRegistry, FromBytes, PrivateKey};
     use snarkvm_console_network::Network;
     type N = MainnetV0;
     let genesis = Default::default();
     let seed = [32; 64];
     let keys = AccountKeys::from_seed(&seed);
     let destination = keys.destination()?;
+    let signing = Blake2b512::new().chain_update(b"aleo/pq/wallet/ml-dsa-65/v1").chain_update(seed).finalize();
+    let viewing = Blake2b512::new().chain_update(b"aleo/pq/wallet/ml-kem-768/v1").chain_update(seed).finalize();
+    let signer = MlDsa65SigningKey::from_seed(signing[..32].try_into()?);
+    let viewer = RecordDecryptionKey::from_seed(&viewing.into());
+    assert_eq!(viewer.destination(TAddress::from_ml_dsa_65_public_key(&signer.public_key())?)?, destination);
     let address = destination.account_address::<N>(genesis)?;
     let restored = AccountKeys::restore(genesis, address, &seed, None)?;
     assert_eq!(restored.destination()?, destination);
     assert!(AccountKeys::restore(genesis, address, &[33; 64], None).is_err());
     let mut rng = TestRng::fixed(770);
+    let (wallet, backup) = AccountKeys::generate(&mut rng);
+    let generated = wallet.destination()?.derived_address::<N>()?;
+    assert_eq!(AccountKeys::restore(genesis, generated, &backup, None)?.destination()?, wallet.destination()?);
     let owner = Address::<N>::try_from(&PrivateKey::new(&mut rng)?)?;
     let leaf =
         AliasRegistry::migration_leaf(genesis, owner, destination.signing_identity(), destination.sharing_digest())?;
@@ -206,6 +239,8 @@ fn account_seed_recovers_both_keys_and_checks_owner() -> Result<()> {
     assert!(AccountKeys::restore(genesis, owner, &seed, None).is_err());
     assert!(AccountKeys::restore(genesis, owner, &[33; 64], proof).is_err());
     assert_eq!(AccountKeys::restore(genesis, owner, &seed, proof)?.destination()?, destination);
+    let other = <N as Network>::BlockHash::from_bytes_le(&[1; 32])?;
+    assert!(AccountKeys::restore(other, owner, &seed, proof).is_err());
     Ok(())
 }
 

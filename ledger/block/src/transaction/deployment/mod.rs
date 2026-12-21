@@ -95,6 +95,10 @@ impl<N: Network> Deployment<N> {
     /// Checks that the owner certificate describes this program and signing identity.
     pub fn check_alias(&self, owner: &console::program::ProgramOwner<N>) -> Result<()> {
         ensure!(self.alias_signer == owner.alias_signer()?, "Mismatched program alias");
+        ensure!(
+            self.edition != 0 || self.alias_signer.is_none() || owner.is_account(),
+            "Initial paired deployment requires an account"
+        );
         if let Some((_, program)) = owner.alias_scope() {
             ensure!(
                 &program == self.program_id() && self.program_owner == Some(owner.address()),
@@ -410,7 +414,7 @@ impl<N: Network> Deployment<N> {
             ensure!(
                 N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
                     && signer.is_ml_dsa_65()
-                    && self.edition > 0
+                    && (self.edition > 0 || N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some())
                     && self.program_checksum.is_some()
                     && self.program_owner.is_some(),
                 "Invalid paired program upgrade"

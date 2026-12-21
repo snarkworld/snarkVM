@@ -22,7 +22,7 @@ impl<N: Network> Serialize for Execution<N> {
             true => {
                 let mut execution = serializer.serialize_struct(
                     "Execution",
-                    2 + self.proof.is_some() as usize + self.account.is_some() as usize,
+                    2 + self.proof.is_some() as usize + (self.account.is_some() || self.legacy.is_some()) as usize,
                 )?;
                 execution
                     .serialize_field("transitions", &self.transitions.values().collect::<Vec<&Transition<N>>>())?;
@@ -32,6 +32,9 @@ impl<N: Network> Serialize for Execution<N> {
                 }
                 if let Some(auth) = self.account() {
                     execution.serialize_field("account", &auth.to_bytes_le().map_err(ser::Error::custom)?)?;
+                }
+                if let Some(binding) = self.legacy_signer() {
+                    execution.serialize_field("legacy_signer", &binding.to_bytes_le().map_err(ser::Error::custom)?)?;
                 }
                 execution.end()
             }
@@ -59,6 +62,15 @@ impl<'de, N: Network> Deserialize<'de> for Execution<N> {
                 let count = transitions.len();
                 let mut result =
                     Self::from(transitions.into_iter(), global_state_root, proof).map_err(de::Error::custom)?;
+                if let Some(binding) = execution.get_mut("legacy_signer") {
+                    let bytes: Vec<u8> = serde_json::from_value(binding.take()).map_err(de::Error::custom)?;
+                    let mut slice = bytes.as_slice();
+                    let binding = LegacySigner::read_le(&mut slice).map_err(de::Error::custom)?;
+                    if !slice.is_empty() || execution.get("account").is_some() {
+                        return Err(de::Error::custom("Invalid legacy signer envelope"));
+                    }
+                    result.attach_legacy_signer(binding).map_err(de::Error::custom)?;
+                }
                 if let Some(account) = execution.get_mut("account") {
                     if count != 1 {
                         return Err(de::Error::custom("Expected one account transition"));

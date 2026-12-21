@@ -17,6 +17,32 @@ use super::*;
 
 // Getters for `Ledger`.
 impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
+    /// Projects a future roster for an explicit set of migrated operators without changing consensus or staking state.
+    /// The source roster supplies all weights, commission rates and admission flags.
+    #[cfg(feature = "dev-network")]
+    pub fn preview_validator_migration(&self, round: u64, operators: &[Address<N>]) -> Result<Committee<N>> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some_and(|h| self.latest_height() >= h), "Registry not sealed");
+        let current = self.latest_committee()?;
+        ensure!(round > self.latest_round() && round.is_multiple_of(2), "Expected a future even round");
+        ensure!(!operators.is_empty() && operators.len() <= current.num_members(), "Invalid validator count");
+        let mut changes = IndexMap::with_capacity(operators.len());
+        let mut origins = current.t_members().clone();
+        for &owner in operators {
+            ensure!(current.is_legacy_signer(owner) && !changes.contains_key(&owner), "Invalid legacy validator");
+            let (destination, Some(_)) = self.vm.account_entry(owner)?.context("Missing validator destination")? else {
+                bail!("Validator must have a frozen migration entry");
+            };
+            let key = destination.signing_identity();
+            ensure!(key.is_ml_dsa_65(), "Expected an ML-DSA-65 validator");
+            let alias = Committee::<N>::t_member_alias(&key)?;
+            ensure!(!current.is_committee_member(alias) && origins.insert(alias, key).is_none(), "Duplicate validator");
+            changes.insert(owner, alias);
+        }
+        let members =
+            current.members().iter().map(|(owner, stake)| (*changes.get(owner).unwrap_or(owner), *stake)).collect();
+        Committee::new_with_t_members(round, members, origins)
+    }
+
     /// Returns the committee for the given `block height`.
     pub fn get_committee(&self, block_height: u32) -> Result<Option<Committee<N>>> {
         self.vm.finalize_store().committee_store().get_committee(block_height)

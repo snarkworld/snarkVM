@@ -37,7 +37,7 @@ pub struct ProgramOwner<N: Network> {
     /// The address of the program owner.
     address: Address<N>,
     /// The legacy signature covers either the deployment ID or a program-specific key assignment.
-    signature: Signature<N>,
+    signature: Option<Signature<N>>,
     alias: Option<Box<ProgramAlias<N>>>,
 }
 
@@ -49,12 +49,12 @@ impl<N: Network> ProgramOwner<N> {
         // Sign the transaction ID.
         let signature = private_key.sign(&[deployment_id], rng)?;
         // Return the program owner.
-        Ok(Self { address, signature, alias: None })
+        Ok(Self { address, signature: Some(signature), alias: None })
     }
 
     /// Initializes a new program owner from an address and signature.
     pub fn from(address: Address<N>, signature: Signature<N>) -> Self {
-        Self { address, signature, alias: None }
+        Self { address, signature: Some(signature), alias: None }
     }
 
     /// Returns the address of the program owner.
@@ -62,9 +62,35 @@ impl<N: Network> ProgramOwner<N> {
         self.address
     }
 
-    /// Returns the signature of the program owner.
-    pub const fn signature(&self) -> &Signature<N> {
-        &self.signature
+    /// The original Aleo signature is present for legacy owners and paired upgrades.
+    pub const fn signature(&self) -> Option<&Signature<N>> {
+        self.signature.as_ref()
+    }
+
+    /// An account owner authenticates its public identifier through the deployment's public fee proof.
+    pub const fn is_account(&self) -> bool {
+        self.signature.is_none()
+    }
+
+    pub fn from_account(
+        address: Address<N>,
+        key: &MlDsa65SigningKey,
+        genesis: N::BlockHash,
+        program: ProgramID<N>,
+        deployment_id: Field<N>,
+    ) -> Result<Self> {
+        ensure!(N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(), "Account owners are disabled");
+        let public_key = key.public_key();
+        let signer = TAddress::from_ml_dsa_65_public_key(&public_key)?;
+        let mut intent = Self::assignment(genesis, program, address, signer)?;
+        intent.extend_from_slice(b"/account/v1");
+        deployment_id.write_le(&mut intent)?;
+        let authorization = key.sign_owner_action::<N>(genesis, &intent)?;
+        Ok(Self {
+            address,
+            signature: None,
+            alias: Some(Box::new(ProgramAlias { genesis, program, public_key, authorization })),
+        })
     }
 
     /// Registers the replacement key for one program. Both keys authorize the first paired edition.
@@ -86,7 +112,7 @@ impl<N: Network> ProgramOwner<N> {
         let authorization = key.sign_owner_action::<N>(genesis, &intent)?;
         Ok(Self {
             address,
-            signature,
+            signature: Some(signature),
             alias: Some(Box::new(ProgramAlias { genesis, program, public_key, authorization })),
         })
     }
@@ -108,6 +134,7 @@ impl<N: Network> ProgramOwner<N> {
 
     /// Signs a later edition with the registered key and the original public assignment.
     pub fn authorize_upgrade(&self, key: &MlDsa65SigningKey, deployment_id: Field<N>) -> Result<Self> {
+        ensure!(!self.is_account(), "Account owners require an account fee");
         let mut owner = self.clone();
         let alias = owner.alias.as_mut().ok_or_else(|| anyhow!("Missing program alias"))?;
         ensure!(key.public_key() == alias.public_key, "Wrong program signing key");
@@ -128,13 +155,20 @@ impl<N: Network> ProgramOwner<N> {
         self.alias.as_ref().map(|alias| (alias.genesis, alias.program))
     }
 
-    /// Checks both signatures. The VM separately checks the registered key against the last accepted edition.
+    /// Checks the owner signatures. Account ownership also requires the matching public fee proof.
     pub fn verify(&self, deployment_id: Field<N>) -> bool {
-        let Some(alias) = &self.alias else { return self.signature.verify(&self.address, &[deployment_id]) };
+        let Some(alias) = &self.alias else {
+            return self.signature.as_ref().is_some_and(|s| s.verify(&self.address, &[deployment_id]));
+        };
         let Ok(Some(signer)) = self.alias_signer() else { return false };
         let Ok(mut intent) = Self::assignment(alias.genesis, alias.program, self.address, signer) else { return false };
-        N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-            && self.signature.verify_bytes(&self.address, &intent)
+        let authorized = if let Some(signature) = &self.signature {
+            N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && signature.verify_bytes(&self.address, &intent)
+        } else {
+            intent.extend_from_slice(b"/account/v1");
+            N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some()
+        };
+        authorized
             && deployment_id.write_le(&mut intent).is_ok()
             && signer.verify_owner_action::<N>(alias.genesis, &alias.public_key, &intent, &alias.authorization).is_ok()
     }

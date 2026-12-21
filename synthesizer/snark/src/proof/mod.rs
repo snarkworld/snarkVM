@@ -28,6 +28,19 @@ pub struct Proof<N: Network> {
 }
 
 impl<N: Network> Proof<N> {
+    /// Reads one hiding Varuna V3 proof for a single circuit instance in a fixed-size authorization slot.
+    pub fn read_authorization<R: Read>(mut reader: R) -> IoResult<Self> {
+        let size = proof_size::<N>(&[1], VarunaVersion::V3, true).map_err(|e| error(e.to_string()))?;
+        let mut bytes = vec![0; size];
+        reader.read_exact(&mut bytes)?;
+        let mut input = bytes.as_slice();
+        let proof = Self::read_le(&mut input)?;
+        if !input.is_empty() {
+            return Err(error("Trailing authorization proof data"));
+        }
+        Ok(proof)
+    }
+
     /// Initializes a new proof.
     pub const fn new(proof: varuna::Proof<N::PairingCurve>) -> Self {
         Self { proof }

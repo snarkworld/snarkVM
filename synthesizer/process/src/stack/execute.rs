@@ -381,22 +381,35 @@ impl<N: Network> Stack<N> {
 
         // Ensure the request has a valid signature, inputs, and transition view key.
         let deliveries = if let Some(witness) = account {
-            use circuit::{Boolean, Field as F, Mode};
+            use circuit::{Boolean, Field as F, Mode, traits::Zero as _};
             use snarkvm_ledger_block::{AccountPath, AccountWitness};
             let root = F::<A>::new(Mode::Public, witness.root);
-            let bind = |who: &AccountPath<N>, mode: Mode| -> Result<_> {
-                let fields = who.leaf.map(|f| F::<A>::new(mode, f));
+            let bind = |who: &AccountPath<N>| -> Result<_> {
+                let fields = who.leaf.map(|f| F::<A>::new(Mode::Private, f));
                 let path = circuit::merkle_tree::MerklePath::<A, 32>::new(Mode::Private, who.path.clone());
-                let member: Boolean<A> = A::verify_merkle_path_psd(&path, &root, &fields.to_vec());
-                let derived = A::hash_to_group_psd4(&fields[2..]).to_x_coordinate();
-                A::assert(member | derived.is_equal(&fields[1]))?;
-                Ok(fields)
+                let migrated = Boolean::new(Mode::Private, who.migrated);
+                A::assert(circuit::Request::verify_account_address(&root, &fields, &path, &migrated))?;
+                Ok((fields, migrated))
             };
-            let sender = bind(&witness.sender, Mode::Public)?;
-            A::assert(request.verify_account(&input_types, &tpk, root_tvk, is_root, &sender[1], program_checksum))?;
+            let (sender, migrated) = bind(&witness.sender)?;
+            let commitment = F::<A>::new(Mode::Public, N::hash_psd8(&witness.sender.leaf)?);
+            A::assert_eq(A::hash_psd8(&sender), commitment)?;
+            let seals = witness.seals.iter().map(|seal| F::<A>::new(Mode::Public, *seal)).collect_vec();
+            for seal in &seals {
+                A::assert(&migrated | seal.is_zero())?;
+            }
+            A::assert(request.verify_account(
+                &input_types,
+                &tpk,
+                root_tvk,
+                is_root,
+                &sender[1],
+                &seals,
+                program_checksum,
+            ))?;
             let mut views = Vec::with_capacity(witness.outputs.len());
             for delivery in &witness.outputs {
-                let recipient = bind(&delivery.recipient, Mode::Private)?;
+                let (recipient, _) = bind(&delivery.recipient)?;
                 A::assert_eq(&recipient[0], &sender[0])?;
                 let mut material = vec![
                     F::<A>::constant(Field::new_domain_separator(AccountWitness::<N>::VIEW_DOMAIN)),

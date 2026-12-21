@@ -33,7 +33,7 @@ impl<N: Network> NoteAccount<'_, N> {
         match self.path {
             Some(path) => self.destination.verify_migration::<N>(genesis, self.owner, root, path),
             None => {
-                ensure!(self.destination.account_address::<N>(genesis)? == self.owner, "Incorrect derived note owner");
+                ensure!(self.destination.derived_address::<N>()? == self.owner, "Incorrect derived note owner");
                 Ok(())
             }
         }
@@ -82,7 +82,7 @@ impl<N: Network> NoteRequest<'_, N> {
         self.sender.check(call.genesis, self.root)?;
         let replacement = self.sender.destination.signing_identity();
         let sharing = self.sender.destination.sharing_digest();
-        let keys = ZAddress::account_fields::<N>(call.genesis, replacement, sharing)?;
+        let keys = ZAddress::account_fields::<N>(replacement, sharing)?;
         let mut available = self.deposit;
         let input = match self.input {
             Some(note) => {
@@ -221,8 +221,10 @@ impl<N: Network> NoteBatch<N> {
         ensure!(self.deposit == 0 || self.withdrawal == 0, "Invalid simultaneous deposit and withdrawal");
         ensure!(self.outputs.is_empty() == (self.withdrawal > 0), "Expected encrypted outputs or full withdrawal");
         ensure!(count != 2 || self.outputs[0].commitment != self.outputs[1].commitment, "Repeated note commitment");
-        let keys = ZAddress::account_fields::<N>(body.genesis, replacement, sharing)?;
-        NoteStatement::new(root, owner, keys, self.input, self.deposit, self.withdrawal, &self.outputs)
+        let leaf = AliasRegistry::<N>::migration_leaf(body.genesis, owner, replacement, sharing)?
+            .try_into()
+            .map_err(|_| anyhow!("Invalid note account leaf"))?;
+        NoteStatement::new(root, leaf, self.input, self.deposit, self.withdrawal, &self.outputs)
     }
 }
 

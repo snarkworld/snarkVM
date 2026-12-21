@@ -134,6 +134,217 @@ impl<N: Network> MigrationStatement<N> {
     }
 }
 
+const HISTORICAL: &str = "credits_t.aleo/historical_record";
+const LEGACY_SIGNER: &str = "credits_t.aleo/legacy_signer";
+
+/// Wallet-only proof material for one original program record. The opening includes the record view key.
+pub struct HistoricalRecord<N: Network> {
+    input: console::program::InputID<N>,
+    proof: Proof<N>,
+}
+
+impl<N: Network> HistoricalRecord<N> {
+    fn seal(old: &PrivateKey<N>, cm: Field<N>) -> Result<Field<N>> {
+        let owner = Address::try_from(old)?;
+        let serial = Record::<N, Plaintext<N>>::serial_number(*old, cm)?;
+        let tag = Record::<N, Plaintext<N>>::tag(GraphKey::try_from(ViewKey::try_from(old)?)?.sk_tag(), cm)?;
+        Self::digest(owner, cm, serial, tag)
+    }
+
+    fn digest(owner: Address<N>, cm: Field<N>, serial: Field<N>, tag: Field<N>) -> Result<Field<N>> {
+        N::hash_psd8(&[Field::new_domain_separator("aleo/pq/historical/v1"), owner.to_field()?, cm, serial, tag])
+    }
+
+    fn synthesize<A: Aleo<Network = N>>(
+        old: &PrivateKey<N>,
+        cm: Field<N>,
+        seal: Field<N>,
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| {
+            let seal = circuit::Field::<A>::new(Mode::Public, seal);
+            let cm = circuit::Field::new(Mode::Private, cm);
+            let seed = circuit::Field::new(Mode::Private, old.seed());
+            let key = circuit::PrivateKey::<A>::from_seed(&seed);
+            let view = key.to_view_key();
+            let gamma = A::hash_to_group_psd2(&[A::serial_number_domain(), cm.clone()]) * key.sk_sig();
+            let serial = circuit::Record::<A, circuit::Plaintext<A>>::serial_number_from_gamma(&gamma, cm.clone());
+            let sk_tag = A::hash_psd4(&[A::graph_key_domain(), view.to_field(), circuit::Field::zero()]);
+            let tag = A::hash_psd2(&[sk_tag, cm.clone()]);
+            let domain = circuit::Field::constant(Field::new_domain_separator("aleo/pq/historical/v1"));
+            A::assert_eq(A::hash_psd8(&[domain, view.to_address().to_field(), cm, serial, tag]), seal)?;
+            ensure!(A::is_satisfied(), "Historical record proof mismatch");
+            Ok(A::eject_assignment_and_reset())
+        })
+    }
+
+    fn assignment(old: &PrivateKey<N>, cm: Field<N>, seal: Field<N>) -> Result<circuit::Assignment<N::Field>> {
+        macro_rules! assign {
+            ($network:ty,$aleo:ty) => {{ HistoricalRecord::<$network>::synthesize::<$aleo>(cast(old)?, *cast(&cm)?, *cast(&seal)?)? }};
+        }
+        dispatch!(N, assign)
+    }
+
+    fn keys() -> Result<&'static Keys<N>> {
+        cached_keys!(N, HISTORICAL, {
+            let key = PrivateKey::<N>::try_from(Field::one())?;
+            Self::assignment(&key, Field::one(), Self::seal(&key, Field::one())?)?
+        })
+    }
+
+    /// Creates an offline certificate. Ledger inclusion and the new owner's authorization are checked at spend time.
+    pub fn prepare<R: Rng + CryptoRng>(
+        old: &PrivateKey<N>,
+        program: ProgramID<N>,
+        name: Identifier<N>,
+        record: &Record<N, Plaintext<N>>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        ensure!(
+            N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() && record.version().is_one(),
+            "Expected a development v1 record"
+        );
+        let view = ViewKey::try_from(old)?;
+        let input = console::program::InputID::record(
+            &program,
+            &name,
+            &console::program::Value::Record(record.clone()),
+            &view.to_address(),
+            &view,
+            &old.sk_sig(),
+            GraphKey::try_from(view)?.sk_tag(),
+        )?;
+        let console::program::InputID::Record(cm, ..) = input else { bail!("Expected record input") };
+        let assignment = Self::assignment(old, cm, Self::seal(old, cm)?)?;
+        let proof = Self::keys()?.0.prove(HISTORICAL, VERSION, &assignment, rng)?;
+        Ok(Self { input, proof })
+    }
+
+    /// Checks that a wallet backup matches the plaintext, program, record name and owner.
+    pub fn open(
+        &self,
+        owner: Address<N>,
+        program: &ProgramID<N>,
+        name: &Identifier<N>,
+        record: &Record<N, Plaintext<N>>,
+    ) -> Result<(console::program::InputID<N>, Field<N>, Proof<N>)> {
+        let console::program::InputID::Record(cm, _, view, serial, tag) = self.input else {
+            bail!("Expected record input")
+        };
+        ensure!(
+            **record.owner() == owner && record.version().is_one() && record.to_commitment(program, name, &view)? == cm,
+            "Incorrect historical record"
+        );
+        let seal = Self::digest(owner, cm, serial, tag)?;
+        Self::verify(seal, &self.proof)?;
+        Ok((self.input, seal, self.proof.clone()))
+    }
+
+    pub fn verify(seal: Field<N>, proof: &Proof<N>) -> Result<()> {
+        ensure!(
+            !seal.is_zero() && Self::keys()?.1.verify(HISTORICAL, VERSION, &[N::Field::one(), *seal], proof),
+            "Invalid historical record certificate"
+        );
+        Ok(())
+    }
+}
+
+impl<N: Network> ToBytes for HistoricalRecord<N> {
+    fn write_le<W: Write>(&self, mut w: W) -> IoResult<()> {
+        self.input.write_le(&mut w)?;
+        self.proof.write_le(w)
+    }
+}
+
+impl<N: Network> FromBytes for HistoricalRecord<N> {
+    fn read_le<R: Read>(mut r: R) -> IoResult<Self> {
+        let input = console::program::InputID::read_le(&mut r)?;
+        if !matches!(input, console::program::InputID::Record(..)) {
+            return Err(error("Expected historical record input"));
+        }
+        Ok(Self { input, proof: Proof::read_authorization(r)? })
+    }
+}
+
+/// Proves which registry key corresponds to a legacy root request without revealing its transition view key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LegacySigner<N: Network> {
+    pub identity: Field<N>,
+    pub proof: Proof<N>,
+}
+
+impl<N: Network> ToBytes for LegacySigner<N> {
+    fn write_le<W: Write>(&self, mut w: W) -> IoResult<()> {
+        self.identity.write_le(&mut w)?;
+        self.proof.write_le(w)
+    }
+}
+
+impl<N: Network> FromBytes for LegacySigner<N> {
+    fn read_le<R: Read>(mut r: R) -> IoResult<Self> {
+        let identity = Field::read_le(&mut r)?;
+        let proof = Proof::read_authorization(r)?;
+        Ok(Self { identity, proof })
+    }
+}
+
+impl<N: Network> LegacySigner<N> {
+    const DOMAIN: &'static str = "aleo/pq/retired/v1";
+
+    pub fn identity(owner: Address<N>) -> Result<Field<N>> {
+        N::hash_psd2(&[Field::new_domain_separator(Self::DOMAIN), owner.to_field()?])
+    }
+
+    fn synthesize<A: Aleo<Network = N>>(
+        owner: Address<N>,
+        tvk: Field<N>,
+        fields: [Field<N>; 3],
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| {
+            let [id, tcm, scm] = fields.map(|f| circuit::Field::<A>::new(Mode::Public, f));
+            let owner = circuit::Field::new(Mode::Private, owner.to_field()?);
+            let tvk = circuit::Field::new(Mode::Private, tvk);
+            let domain = circuit::Field::constant(Field::new_domain_separator(Self::DOMAIN));
+            A::assert_eq(A::hash_psd2(&[domain, owner.clone()]), id)?;
+            A::assert_eq(A::hash_psd2(std::slice::from_ref(&tvk)), tcm)?;
+            A::assert_eq(A::hash_psd2(&[owner, tvk]), scm)?;
+            ensure!(A::is_satisfied(), "Legacy signer commitment mismatch");
+            Ok(A::eject_assignment_and_reset())
+        })
+    }
+
+    fn assignment(owner: Address<N>, tvk: Field<N>, fields: [Field<N>; 3]) -> Result<circuit::Assignment<N::Field>> {
+        macro_rules! assign {
+            ($network:ty,$aleo:ty) => {{ LegacySigner::<$network>::synthesize::<$aleo>(*cast(&owner)?, *cast(&tvk)?, *cast(&fields)?)? }};
+        }
+        dispatch!(N, assign)
+    }
+
+    fn keys() -> Result<&'static Keys<N>> {
+        cached_keys!(N, LEGACY_SIGNER, {
+            let owner = Address::try_from(&PrivateKey::<N>::try_from(Field::one())?)?;
+            let tvk = Field::one();
+            Self::assignment(owner, tvk, [
+                Self::identity(owner)?,
+                N::hash_psd2(&[tvk])?,
+                N::hash_psd2(&[owner.to_field()?, tvk])?,
+            ])?
+        })
+    }
+
+    pub fn prove<R: Rng + CryptoRng>(request: &console::program::Request<N>, rng: &mut R) -> Result<Self> {
+        let identity = Self::identity(*request.signer())?;
+        let assignment =
+            Self::assignment(*request.signer(), *request.tvk(), [identity, *request.tcm(), *request.scm()])?;
+        Ok(Self { identity, proof: Self::keys()?.0.prove(LEGACY_SIGNER, VERSION, &assignment, rng)? })
+    }
+
+    pub fn verify(&self, tcm: Field<N>, scm: Field<N>) -> Result<()> {
+        let inputs = [N::Field::one(), *self.identity, *tcm, *scm];
+        ensure!(Self::keys()?.1.verify(LEGACY_SIGNER, VERSION, &inputs, &self.proof), "Invalid legacy signer binding");
+        Ok(())
+    }
+}
+
 mod notes;
 pub use notes::{AccountStatement, DeliveryStatement, NoteStatement};
 
@@ -399,6 +610,41 @@ impl<N: Network> RecordPayment<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_record_binds_original_serial_and_owner() -> Result<()> {
+        fn check<N: Network>() -> Result<u64> {
+            let old = PrivateKey::<N>::try_from(Field::one())?;
+            let cm = Field::from_u64(27);
+            let seal = HistoricalRecord::<N>::seal(&old, cm)?;
+            let assignment = HistoricalRecord::assignment(&old, cm, seal)?;
+            assert_eq!(assignment.num_public(), 2);
+            assert!(HistoricalRecord::assignment(&old, cm + Field::one(), seal).is_err());
+            assert!(HistoricalRecord::assignment(&PrivateKey::try_from(Field::from_u64(4))?, cm, seal).is_err());
+            Ok(assignment.num_constraints())
+        }
+        assert_eq!(check::<MainnetV0>()?, check::<TestnetV0>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_signer_binding_is_specific_to_the_root_request() -> Result<()> {
+        type N = MainnetV0;
+        let owner = Address::<N>::try_from(&PrivateKey::try_from(Field::one())?)?;
+        let tvk = Field::from_u64(42);
+        let tcm = N::hash_psd2(&[tvk])?;
+        let scm = N::hash_psd2(&[owner.to_field()?, tvk])?;
+        let id = LegacySigner::identity(owner)?;
+        let fields = [id, tcm, scm];
+        let assignment = LegacySigner::<N>::assignment(owner, tvk, fields)?;
+        assert_eq!(assignment.num_public(), 4);
+        for i in 0..3 {
+            let mut incorrect = fields;
+            incorrect[i] += Field::one();
+            assert!(LegacySigner::assignment(owner, tvk, incorrect).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn migration_requires_both_distinct_legacy_signatures() -> Result<()> {

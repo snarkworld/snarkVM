@@ -21,7 +21,6 @@ use crate::{
 };
 use console::network::prelude::*;
 use snarkvm_ledger_block::Fee;
-use snarkvm_synthesizer_snark::Proof;
 use snarkvm_utilities::StorageMode;
 
 use anyhow::Result;
@@ -32,7 +31,7 @@ use core::marker::PhantomData;
 /// This trait is sealed. Only snarkVM implements it.
 pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `(fee transition ID, global state root, proof)`.
-    type FeeMap: for<'a> Map<'a, N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap: for<'a> Map<'a, N::TransactionID, (N::TransitionID, N::StateRoot, Option<Vec<u8>>)>;
     /// The mapping of `fee transition ID` to `transaction ID`.
     type ReverseFeeMap: for<'a> Map<'a, N::TransitionID, N::TransactionID>;
 
@@ -108,7 +107,7 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         atomic_batch_scope!(self, {
             // Store the fee.
             self.fee_map()
-                .insert(transaction_id, (*fee.transition_id(), fee.global_state_root(), fee.proof().cloned()))?;
+                .insert(transaction_id, (*fee.transition_id(), fee.global_state_root(), fee.stored_proof()?))?;
             self.reverse_fee_map().insert(*fee.transition_id(), transaction_id)?;
 
             // Store the fee transition.
@@ -155,7 +154,7 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         };
         // Retrieve the fee transition.
         match self.transition_store().get_transition(&fee_transition_id)? {
-            Some(transition) => Ok(Some(Fee::from_unchecked(transition, global_state_root, proof))),
+            Some(transition) => Ok(Some(Fee::from_stored(transition, global_state_root, proof)?)),
             None => bail!("Failed to locate the fee transition for transaction '{transaction_id}'"),
         }
     }

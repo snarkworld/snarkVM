@@ -42,7 +42,7 @@ use console::{
 };
 use snarkvm_ledger_block::Transaction;
 use snarkvm_synthesizer_program::Program;
-use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
+use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
 
 /// A database transaction storage.
 #[derive(Clone)]
@@ -339,7 +339,7 @@ impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
 #[allow(clippy::type_complexity)]
 pub struct FeeDB<N: Network> {
     /// The fee map.
-    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>,
+    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Vec<u8>>)>,
     /// The reverse fee map.
     reverse_fee_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -350,7 +350,7 @@ impl<N: Network> crate::sealed::Sealed for FeeDB<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeDB<N> {
-    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Vec<u8>>)>;
     type ReverseFeeMap = DataMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionDB<N>;
 

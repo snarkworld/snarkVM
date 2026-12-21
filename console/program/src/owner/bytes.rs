@@ -21,18 +21,24 @@ impl<N: Network> FromBytes for ProgramOwner<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 && !(version == 2 && N::CREDITS_T_ACTIVATION_HEIGHT.is_some()) {
+        let valid = match version {
+            1 => true,
+            2 => N::CREDITS_T_ACTIVATION_HEIGHT.is_some(),
+            3 => N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some(),
+            _ => false,
+        };
+        if !valid {
             return Err(error("Invalid program owner version"));
         }
 
         // Read the address.
         let address = Address::read_le(&mut reader)?;
         // Read the signature.
-        let signature = Signature::read_le(&mut reader)?;
+        let signature = (version != 3).then(|| Signature::read_le(&mut reader)).transpose()?;
 
         // Return the program owner.
-        let mut owner = Self::from(address, signature);
-        if version == 2 {
+        let mut owner = Self { address, signature, alias: None };
+        if version >= 2 {
             let genesis = N::BlockHash::read_le(&mut reader)?;
             let program = ProgramID::read_le(&mut reader)?;
             let mut public_key = [0; 1952];
@@ -49,11 +55,20 @@ impl<N: Network> ToBytes for ProgramOwner<N> {
     /// Writes the program owner to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        (if self.alias.is_some() { 2u8 } else { 1u8 }).write_le(&mut writer)?;
+        (if self.is_account() {
+            3u8
+        } else if self.alias.is_some() {
+            2u8
+        } else {
+            1u8
+        })
+        .write_le(&mut writer)?;
         // Write the address.
         self.address.write_le(&mut writer)?;
         // Write the signature.
-        self.signature.write_le(&mut writer)?;
+        if let Some(signature) = &self.signature {
+            signature.write_le(&mut writer)?;
+        }
         if let Some(alias) = &self.alias {
             alias.genesis.write_le(&mut writer)?;
             alias.program.write_le(&mut writer)?;

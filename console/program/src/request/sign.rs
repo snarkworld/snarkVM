@@ -16,6 +16,17 @@
 use super::*;
 
 impl<N: Network> Request<N> {
+    /// Installs the original input ID before the account circuit checks its historical certificate.
+    pub fn set_historical_input(&mut self, index: usize, input: InputID<N>) -> Result<()> {
+        ensure!(
+            N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() && matches!(input, InputID::Record(..)),
+            "Invalid historical input"
+        );
+        ensure!(matches!(self.input_ids.get(index), Some(InputID::Record(..))), "Expected a record input");
+        self.input_ids[index] = input;
+        Ok(())
+    }
+
     /// Prepares a local request. Account authorization signs the complete proved execution.
     pub fn prepare_account<R: Rng + CryptoRng>(
         owner: Address<N>,
