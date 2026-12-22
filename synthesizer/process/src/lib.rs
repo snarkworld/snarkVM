@@ -41,7 +41,6 @@ mod deploy;
 mod evaluate;
 mod execute;
 mod finalize;
-mod public_call;
 mod view;
 
 mod verify_deployment;

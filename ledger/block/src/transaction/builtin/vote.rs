@@ -84,7 +84,7 @@ impl Display for ProofSystem {
 /// the system's current `aleo_protocol_controls.aleo/nonce[k]`, valid in blocks with
 /// `height < expires`. `k` is the system's control key.
 ///
-/// Validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
+/// Legacy validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
 /// which signs the fields of the literal parsed as a value. Those fields include the member names
 /// and their order, so a signature counts only over exactly this form, which
 /// [`ProofSwitchVote::parse`] enforces. The first member is a tag that is always `true`; it differs
@@ -172,6 +172,18 @@ impl ProofSwitchVote {
         Value::<N>::from_str(&self.literal())?.to_fields()
     }
 
+    /// The identity signing message is the five ARC-53 fields, each in 32 little-endian bytes.
+    /// The compact argument with a numeric system key belongs only to the transaction body.
+    pub fn signing_bytes<N: Network>(&self) -> Result<Vec<u8>> {
+        let fields = self.to_fields::<N>()?;
+        Self::encode_fields(&fields)
+    }
+
+    fn encode_fields<N: Network>(fields: &[Field<N>]) -> Result<Vec<u8>> {
+        ensure!(fields.len() == Self::NUM_FIELDS, "Invalid protocol vote field count");
+        fields.to_bytes_le()
+    }
+
     /// Checks the action: a disable or an enable. Other values are reserved.
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -226,7 +238,7 @@ impl<N: Network> ProtocolVote<N> {
     /// The vote struct member names separate the signed fields from other messages.
     pub fn verify_signatures(&self) -> Result<bool> {
         let fields = self.vote.to_fields::<N>()?;
-        let bytes = fields.to_bytes_le()?;
+        let bytes = ProofSwitchVote::encode_fields(&fields)?;
         Ok(self.entries.iter().all(|(address, sig)| match (address, sig) {
             (ValidatorIdentity::Legacy(a), ValidatorSignature::Legacy(s)) => s.verify(a, &fields),
             (ValidatorIdentity::Transparent(a), ValidatorSignature::Transparent(s)) => s.verify_vote(*a, &bytes),

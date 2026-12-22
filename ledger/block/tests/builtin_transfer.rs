@@ -53,11 +53,11 @@ fn hex(bytes: &[u8]) -> String {
 fn expected_base_fee(function: &str, wire_len: usize) -> Result<u64> {
     let finalize_cost = match function {
         "transfer_public" => 1_305,
-        "bond_validator" => 5_943,
-        "bond_public" => 5_211,
-        "unbond_public" => 11_245,
-        "claim_unbond_public" => 1_920,
-        "set_validator_state" => 859,
+        "bond_validator" => 4_702,
+        "bond_public" => 4_102,
+        "unbond_public" => 9_397,
+        "claim_unbond_public" => 1_735,
+        "set_validator_state" => 714,
         _ => bail!("Unknown built-in function '{function}'"),
     };
     let size = u64::try_from(wire_len)?;
@@ -971,8 +971,27 @@ fn protocol_vote_mixed_signatures_and_limits() -> Result<()> {
     assert_eq!(wire[69], 12);
     assert_eq!(wire[86], 64);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, tx);
-    let entry_cost = 67_490 + (65 - 32) * (75 + 2 * 10);
-    assert_eq!(body.finalize_cost()?, (24_820 + 64 * entry_cost) / CurrentNetwork::ARC_0005_COMPUTE_DISCOUNT);
+    assert_eq!(body.finalize_cost()?, 173_767);
+    assert_eq!(body.base_fee, 197_532);
+    let signing_bytes = vote.signing_bytes::<CurrentNetwork>()?;
+    assert_eq!(
+        hex(&signing_bytes),
+        concat!(
+            "1a2086b195bd7dc1c9bdbd997dcddda5d18da16d0010100010caad8ceeee4d0e",
+            "d6bed2c8540050800008008099cb9ba32b6b930820021fc02e4caece2d0c0000",
+            "000000000000000000000000000000000000000000000060c2c6e8d2dedc4400",
+            "800404800014b737b7b1322d00188000000000000000000070caf0e0d2e4ca06",
+            "4e0780051000d200008000000000000000000000000000000000000000000000",
+        )
+    );
+    for (chunk, field) in signing_bytes.chunks_exact(32).zip(&fields) {
+        assert_eq!(chunk, field.to_bytes_le()?);
+    }
+    assert_eq!(&wire[70..86], &[1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 164, 1, 0, 0]);
+    assert_ne!(&wire[70..86], &signing_bytes[..16]);
+    let mut unknown = wire.clone();
+    unknown[69] = 242;
+    assert!(CurrentTransaction::from_bytes_le_unchecked(&unknown).is_err());
     for (index, byte) in [(72, 0), (86, 65), (87, 2)] {
         let mut bad = wire.clone();
         bad[index] = byte;
@@ -980,7 +999,7 @@ fn protocol_vote_mixed_signatures_and_limits() -> Result<()> {
     }
     entries.truncate(1);
     let key = MlDsa65SigningKey::from_seed(&[19; 32]);
-    let sig = IdentitySignature::sign_vote(ZSigningKey::MlDsa65(&key), KemBinding::NONE, &fields.to_bytes_le()?)?;
+    let sig = IdentitySignature::sign_vote(ZSigningKey::MlDsa65(&key), KemBinding::NONE, &signing_bytes)?;
     assert!(sig.verify_builtin(sig.identity(), &fields.to_bytes_le()?).is_err());
     entries.push((ValidatorIdentity::Transparent(sig.identity()), ValidatorSignature::Transparent(sig.clone())));
     let mut payload = ProtocolVote::new(vote, entries)?;
@@ -988,6 +1007,7 @@ fn protocol_vote_mixed_signatures_and_limits() -> Result<()> {
     let mut full_committee = body.clone();
     let entry = (payload.entries[1].0, ValidatorSignature::Transparent(sig.clone()));
     full_committee.action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![entry; 40])?));
+    assert_eq!(full_committee.finalize_cost()?, 108_976);
     let bytes = full_committee.to_bytes_le()?;
     assert_eq!(bytes.len(), body.to_bytes_le()?.len() - 64 * 161 + 40 * (1 + 65 + IdentitySignature::ML_DSA_SIZE));
     let encoded = sig.to_bytes_le()?;

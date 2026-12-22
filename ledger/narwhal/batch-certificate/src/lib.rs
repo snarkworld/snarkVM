@@ -604,6 +604,19 @@ mod validator_tests {
             let header = header?;
             assert_eq!(header.author_identity(), author.identity()?);
             assert_eq!(header.to_bytes_le()?[0], if author_index == 0 { 1 } else { 2 });
+            if let ValidatorIdentity::Transparent(id) = author.identity()? {
+                let mut expected = vec![2];
+                genesis.write_le(&mut expected)?;
+                header.batch_id().write_le(&mut expected)?;
+                expected.push(1);
+                expected.extend_from_slice(id.as_bytes());
+                expected.extend_from_slice(&1u64.to_le_bytes());
+                expected.extend_from_slice(&193i64.to_le_bytes());
+                committee_id.write_le(&mut expected)?;
+                expected.extend_from_slice(&[0; 6]);
+                header.validator_signature().write_le(&mut expected)?;
+                assert_eq!(header.to_bytes_le()?, expected);
+            }
             let same_scheme = &keys[author_index + 3..=author_index + 3];
             let all_schemes = &keys[3..];
             for voters in [same_scheme, all_schemes] {
@@ -624,6 +637,20 @@ mod validator_tests {
                         .ok_or_else(|| anyhow!("Expected Schnorr endorsement"))?
                         .write_le(&mut legacy)?;
                     assert_eq!(bytes, legacy);
+                } else {
+                    let mut expected = vec![2];
+                    genesis.write_le(&mut expected)?;
+                    header.write_le(&mut expected)?;
+                    u16::try_from(voters.len())?.write_le(&mut expected)?;
+                    for sig in &endorsements {
+                        if let Some(schnorr) = sig.as_legacy() {
+                            expected.push(0);
+                            schnorr.write_le(&mut expected)?;
+                        } else {
+                            sig.write_le(&mut expected)?;
+                        }
+                    }
+                    assert_eq!(bytes, expected);
                 }
                 let bincode = bincode::serialize(&certificate)?;
                 let json = serde_json::to_string(&certificate)?;

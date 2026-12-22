@@ -16,9 +16,6 @@
 mod vote;
 pub use vote::*;
 
-mod public_call;
-pub use public_call::PublicCall;
-
 mod bytes;
 pub(crate) mod serialize;
 
@@ -39,15 +36,13 @@ use console::{
 
 const CALL_VERSION: u8 = 1;
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
-// The finalize costs, after the ARC-5 discount, of the `credits.aleo` functions that make the same state changes.
-// `snarkvm-synthesizer-process` checks them against `credits.aleo`.
-// ARC-53 fixes the transfer charge for both address kinds. Storage accounts for the actual wire size.
+// ARC-53 built-ins use fixed compute charges. Storage accounts for the signed wire size.
 const TRANSFER_PUBLIC_FINALIZE_COST: u64 = 1_305;
-const BOND_VALIDATOR_FINALIZE_COST: u64 = 5_943;
-const BOND_PUBLIC_FINALIZE_COST: u64 = 5_211;
-const UNBOND_PUBLIC_FINALIZE_COST: u64 = 11_245;
-const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_920;
-const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 859;
+const BOND_VALIDATOR_FINALIZE_COST: u64 = 4_702;
+const BOND_PUBLIC_FINALIZE_COST: u64 = 4_102;
+const UNBOND_PUBLIC_FINALIZE_COST: u64 = 9_397;
+const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_735;
+const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 714;
 const OPERATION_COST: u64 = 1_000;
 const LEGACY_AUTH: u8 = 0;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
@@ -87,7 +82,6 @@ pub enum BuiltinAction<N: Network> {
     UnbondPublic { staker: BuiltinAddress<N>, amount: u64 },
     ClaimUnbondPublic { staker: BuiltinAddress<N> },
     SetValidatorState { is_open: bool },
-    PublicCall { digest: Field<N>, length: u16, compute: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +94,6 @@ enum BuiltinFunction {
     UnbondPublic = 5,
     ClaimUnbondPublic = 6,
     SetValidatorState = 7,
-    PublicCall = 242,
 }
 
 impl BuiltinFunction {
@@ -113,11 +106,10 @@ impl BuiltinFunction {
             Self::UnbondPublic => "unbond_public",
             Self::ClaimUnbondPublic => "claim_unbond_public",
             Self::SetValidatorState => "set_validator_state",
-            Self::PublicCall => "public_call",
         }
     }
 
-    const fn finalize_cost(self, public_compute: u64) -> u64 {
+    const fn finalize_cost(self, vote_compute: u64) -> u64 {
         match self {
             Self::Transfer => TRANSFER_PUBLIC_FINALIZE_COST,
             Self::BondValidator => BOND_VALIDATOR_FINALIZE_COST,
@@ -125,7 +117,7 @@ impl BuiltinFunction {
             Self::UnbondPublic => UNBOND_PUBLIC_FINALIZE_COST,
             Self::ClaimUnbondPublic => CLAIM_UNBOND_PUBLIC_FINALIZE_COST,
             Self::SetValidatorState => SET_VALIDATOR_STATE_FINALIZE_COST,
-            Self::PublicCall | Self::ProtocolVote => public_compute,
+            Self::ProtocolVote => vote_compute,
         }
     }
 }
@@ -171,11 +163,7 @@ impl<N: Network> BuiltinBody<N> {
     /// Applies the execution storage penalty to the entire signed transaction.
     pub fn storage_cost(&self, scheme: BuiltinScheme) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
-        let extra = match self.action {
-            BuiltinAction::PublicCall { length, .. } => usize::from(length),
-            _ => 0,
-        };
-        let size = u64::try_from(34 + self.to_bytes_le()?.len() + scheme.authorization_size() + extra)?;
+        let size = u64::try_from(34 + self.to_bytes_le()?.len() + scheme.authorization_size())?;
         Ok(if size <= N::EXECUTION_STORAGE_PENALTY_THRESHOLD {
             size
         } else {
@@ -187,9 +175,8 @@ impl<N: Network> BuiltinBody<N> {
     /// Returns the finalize cost of the action, which counts toward the transaction and block spend limits.
     pub fn finalize_cost(&self) -> Result<u64> {
         let compute = match &self.action {
-            BuiltinAction::PublicCall { compute, .. } => *compute,
             BuiltinAction::ProtocolVote(vote) => {
-                let entry = 70_625;
+                let entry = 67_490;
                 (24_820 + entry * vote.entries.len() as u64) / N::ARC_0005_COMPUTE_DISCOUNT
             }
             _ => 0,
@@ -223,15 +210,6 @@ impl<N: Network> BuiltinBody<N> {
                 Ok(BuiltinFunction::ProtocolVote)
             }
             Transfer { .. } => Ok(BuiltinFunction::Transfer),
-            PublicCall { length, compute, .. } => {
-                ensure!(
-                    N::PUBLIC_CALL_HEIGHT.is_some()
-                        && (1..=self::PublicCall::<N>::MAX_BYTES).contains(length)
-                        && (1..=N::TRANSACTION_SPEND_LIMIT[1].1).contains(compute),
-                    "Invalid or disabled public call"
-                );
-                Ok(BuiltinFunction::PublicCall)
-            }
             BondValidator { .. } => Ok(BuiltinFunction::BondValidator),
             BondPublic { .. } => Ok(BuiltinFunction::BondPublic),
             UnbondPublic { .. } => Ok(BuiltinFunction::UnbondPublic),
@@ -260,7 +238,6 @@ enum BuiltinAuthorization<N: Network> {
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
     authorization: BuiltinAuthorization<N>,
-    public_call: Option<Box<PublicCall<N>>>,
 }
 
 impl<N: Network> SignedBuiltin<N> {
@@ -269,7 +246,7 @@ impl<N: Network> SignedBuiltin<N> {
         body.validate()?;
         ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
         let signature = Signature::sign_builtin(key, &body.to_bytes_le()?, rng)?;
-        Ok(Self { body, public_call: None, authorization: BuiltinAuthorization::Legacy(signature) })
+        Ok(Self { body, authorization: BuiltinAuthorization::Legacy(signature) })
     }
 
     /// Signs a public call from a P-521 transparent account.
@@ -289,7 +266,7 @@ impl<N: Network> SignedBuiltin<N> {
             "Key does not match signer"
         );
         let signature = IdentitySignature::sign_builtin(key, kem, &body.to_bytes_le()?)?;
-        Ok(Self { body, public_call: None, authorization: BuiltinAuthorization::Transparent(signature) })
+        Ok(Self { body, authorization: BuiltinAuthorization::Transparent(signature) })
     }
 
     pub fn scheme(&self) -> BuiltinScheme {
@@ -303,7 +280,6 @@ impl<N: Network> SignedBuiltin<N> {
     /// Verifies the intent and its authorization. Inclusion checks use the candidate ledger state.
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
-        self.check_public_call()?;
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {
                 ensure!(

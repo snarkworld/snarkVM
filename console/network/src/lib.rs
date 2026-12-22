@@ -180,15 +180,11 @@ pub trait Network:
     };
     const CREDITS_T_STAKING_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
     const CREDITS_T_LEGACY_DELEGATION_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
-    const ONE_WAY_TRANSFER_HEIGHT: Option<u32> = None;
 
     /// Returns whether this block uses V25 identities and built-in transactions.
     fn identities_active(height: u32) -> bool {
         Self::CONSENSUS_HEIGHT(ConsensusVersion::V25).is_ok_and(|start| start != u32::MAX && height >= start)
     }
-
-    /// Proofless application calls have no activation in the credits release.
-    const PUBLIC_CALL_HEIGHT: Option<u32> = None;
 
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits

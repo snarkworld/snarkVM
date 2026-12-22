@@ -160,7 +160,6 @@ impl<N: Network> ConfirmedTransaction<N> {
             BuiltinAction::UnbondPublic { .. } => 4..=10,
             BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
             BuiltinAction::SetValidatorState { .. } => 2..=2,
-            BuiltinAction::PublicCall { .. } => 1..=1 + usize::from(N::LATEST_MAX_WRITES()),
         })
     }
 

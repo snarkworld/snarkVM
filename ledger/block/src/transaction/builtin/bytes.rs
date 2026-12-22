@@ -72,7 +72,6 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
             5 => BuiltinFunction::UnbondPublic,
             6 => BuiltinFunction::ClaimUnbondPublic,
             7 => BuiltinFunction::SetValidatorState,
-            242 => BuiltinFunction::PublicCall,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -133,11 +132,6 @@ impl<N: Network> BuiltinAction<N> {
                 staker.kind().write_le(&mut writer)?;
                 staker.write_identity(writer)
             }
-            Self::PublicCall { digest, length, compute } => {
-                digest.write_le(&mut writer)?;
-                length.write_le(&mut writer)?;
-                compute.write_le(writer)
-            }
         }
     }
 
@@ -162,11 +156,6 @@ impl<N: Network> BuiltinAction<N> {
             BuiltinFunction::UnbondPublic => Self::UnbondPublic {
                 staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::PublicCall => Self::PublicCall {
-                digest: Field::read_le(&mut reader)?,
-                length: u16::read_le(&mut reader)?,
-                compute: u64::read_le(reader)?,
             },
             BuiltinFunction::ClaimUnbondPublic => {
                 Self::ClaimUnbondPublic { staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, reader)? }
@@ -216,14 +205,7 @@ impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
         let body = BuiltinBody::read_le(&mut reader)?;
         let authorization = BuiltinAuthorization::read_le(body.signer, &mut reader)?;
-        let public_call = if let BuiltinAction::PublicCall { length, .. } = body.action {
-            let mut bytes = vec![0; usize::from(length)];
-            reader.read_exact(&mut bytes)?;
-            Some(Box::new(PublicCall::decode(&bytes).map_err(error)?))
-        } else {
-            None
-        };
-        Ok(Self { body, authorization, public_call })
+        Ok(Self { body, authorization })
     }
 }
 
@@ -248,11 +230,6 @@ impl<N: Network> FromBytes for SignedBuiltin<N> {
 impl<N: Network> ToBytes for SignedBuiltin<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
-        self.authorization.write_le(self.body.signer, &mut writer)?;
-        self.check_public_call().map_err(error)?;
-        if let Some(call) = self.public_call() {
-            writer.write_all(&call.encode().map_err(error)?)?;
-        }
-        Ok(())
+        self.authorization.write_le(self.body.signer, writer)
     }
 }

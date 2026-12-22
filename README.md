@@ -10,6 +10,8 @@ Both kinds of address can send and receive public credits through `transfer_publ
 
 `bond_validator` (3), `bond_public` (4), `unbond_public` (5), `claim_unbond_public` (6) and `set_validator_state` (7) run the existing credits finalize scopes. Delegators can choose a validator and a withdrawal address of either kind. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
 
+The ARC-53 compute charges in microcredits are 4,702 for `bond_validator`, 4,102 for `bond_public`, 9,397 for `unbond_public`, 1,735 for `claim_unbond_public` and 714 for `set_validator_state`. For a vote with n entries the charge is floor((24,820 + 67,490 × n) / 25). This gives 108,976 at 40 entries and 173,767 at 64. These charges are fixed independently of ordinary program pricing. A 422-byte legacy delegation costs 5,524 microcredits including storage and the signature check.
+
 Changing validator keys creates a new validator. Unbond the old stake, wait for maturity and claim the funds. Transfer the credits to the new identity and submit a fresh `bond_validator`. Each delegator must also unbond, wait, claim and delegate again. Commission and voting weight do not carry over. Operators should stagger exits so the remaining validators can still reach quorum.
 
 ## Identity and signing
@@ -31,7 +33,19 @@ Every identity signature carries the scheme, the signing public key, the receive
 
 Use a different validator key on each network. A proposal signs the batch ID under `Aleo_Sig_Propose` and an endorsement signs the same bytes under `Aleo_Sig_Endorse`. These digests do not include a network identifier. A validator signs the handshake transcript under `Aleo_Sig_BftPeer` and the two peer nonces under `Aleo_Sig_P2pPeer`. The transport signs the metadata and the validator proof.
 
-A `protocol_vote` entry for a short identity contains its tagged address and the full signature. Forty ML-DSA-65 entries use 215,680 bytes before the transaction framing. The development implementation uses `Aleo_Sig_VoteMsg` with the little-endian bytes of the ARC-53 vote fields. Issue 4055 leaves the final encoding of that message open. Built-in transactions include the network in the signed body. Their authorization repeats the signer and includes the full signature.
+### Vote and validator encodings
+
+These are the prototype's choices for the open layout questions in the draft. All integer fields use little-endian byte order. Legacy-only objects retain version 1.
+
+| Object | Version 2 fields in wire order |
+|---|---|
+| Committee | Version byte 2, committee ID, starting round (u64), member count (u16), ordered members, total stake (u64). Each member has a tagged address, stake (u64), open flag (one byte) and commission (u8). |
+| Batch header | Version byte 2, genesis hash, batch ID, kind 1 and short identity, round (u64), timestamp (i64), committee ID, transmission count (u32) and IDs, previous certificate count (u16) and IDs, full identity signature. |
+| Batch certificate | Version byte 2, genesis hash, complete header, endorsement count (u16), endorsements. A legacy author retains a version 1 header even in a mixed certificate. A legacy endorsement uses byte 0 and 128 signature bytes. A new endorsement starts with the signature's scheme byte. |
+
+Validators sign the fields of the typed ARC-53 vote literal. The exact order is `aleo_proof_switch: true`, `network_id: u16`, `system: 'varuna'`, `action: u8`, `nonce: u64`, `expires: u32`. Legacy signers sign the five fields directly. Identity signers serialize the five fields as five consecutive 32-byte little-endian values without a length prefix. The message digest is BLAKE2b-512 personalized with `Aleo_Sig_VoteMsg` over the short identity followed by these 160 bytes.
+
+The built-in transaction encodes a compact 16-byte argument consisting of network (u16), system key (1 for Varuna), action (1 disables, 2 enables), nonce (u64) and exclusive expiry (u32). Then come the number of voters (u8, at most 64) and each tagged address followed by its signature. Forty ML-DSA-65 entries occupy 215,680 bytes. The fee payer signs the entire body separately under the built-in context. The [vote vector](ledger/block/tests/builtin_transfer.rs) fixes both encodings for network 1, disable, nonce 0 and expiry 420.
 
 ## Programs and private value
 

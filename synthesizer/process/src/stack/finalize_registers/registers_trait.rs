@@ -84,12 +84,7 @@ impl<N: Network> FinalizeRegisters<N> {
                     program_id.to_address()?,
                 )))));
             }
-            Operand::Signer | Operand::Caller => {
-                let caller = if matches!(operand, Operand::Signer) { &self.public_signer } else { &self.public_caller }
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Caller and signer are unavailable in finalize"))?;
-                return Ok(Loaded::Owned(Value::Plaintext(caller.clone())));
-            }
+            Operand::Signer | Operand::Caller => bail!("Caller and signer are unavailable in finalize"),
             // If the operand is the block height, load the block height.
             Operand::BlockHeight => {
                 return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::U32(U32::new(

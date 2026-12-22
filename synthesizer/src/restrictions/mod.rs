@@ -233,17 +233,8 @@ impl<N: Network> Restrictions<N> {
         self.functions.get(&Locator::new(*program_id, *function_name)).is_some_and(|range| range.contains(block_height))
     }
 
-    /// Nested arguments are unavailable at quote time. Any active restriction excludes the callee.
-    pub(crate) fn restricts_nested_call(&self, program: ProgramID<N>, function: Identifier<N>, height: u32) -> bool {
-        self.is_program_restricted(&program, height)
-            || self.is_function_restricted(&program, &function, height)
-            || self.arguments.get(&Locator::new(program, function)).is_some_and(|entries| {
-                entries.values().any(|arguments| arguments.values().any(|range| range.contains(height)))
-            })
-    }
-
-    /// Public calls have no transition outputs to inspect. An active output restriction disables the entry point.
-    pub(crate) fn restricts_public_call(
+    /// Built-ins have no transition outputs to inspect. An active output restriction disables the entry point.
+    pub(crate) fn restricts_builtin(
         &self,
         program: ProgramID<N>,
         function: Identifier<N>,
@@ -456,9 +447,9 @@ mod tests {
         );
 
         let inputs = [Plaintext::from(literal.clone())];
-        assert!(restrictions.restricts_public_call(program_id, function_id, &inputs, 10));
-        assert!(!restrictions.restricts_public_call(program_id, function_id, &inputs, 20));
-        assert!(!restrictions.restricts_public_call(program_id, function_id, &["41i8".parse().expect("valid i8")], 10));
+        assert!(restrictions.restricts_builtin(program_id, function_id, &inputs, 10));
+        assert!(!restrictions.restricts_builtin(program_id, function_id, &inputs, 20));
+        assert!(!restrictions.restricts_builtin(program_id, function_id, &["41i8".parse().expect("valid i8")], 10));
         let input = Input::Public(rng.random(), Some(literal.into()));
         let transition =
             Transition::new(program_id, function_id, vec![input], vec![], rng.random(), rng.random(), rng.random())

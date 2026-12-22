@@ -173,7 +173,26 @@ mod tests {
         assert!(typed.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
         assert!(!legacy.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
         let bytes = typed.to_bytes_le()?;
-        assert_eq!(bytes[0], 2);
+        let mut expected = vec![2];
+        typed.id().write_le(&mut expected)?;
+        2u64.write_le(&mut expected)?;
+        6u16.write_le(&mut expected)?;
+        for (member, (stake, open, commission)) in typed.members() {
+            match member {
+                ValidatorIdentity::Legacy(a) => {
+                    expected.push(0);
+                    a.write_le(&mut expected)?;
+                }
+                ValidatorIdentity::Transparent(a) => {
+                    expected.push(1);
+                    expected.extend_from_slice(a.as_bytes());
+                }
+            }
+            expected.extend_from_slice(&stake.to_le_bytes());
+            expected.extend_from_slice(&[u8::from(*open), *commission]);
+        }
+        expected.extend_from_slice(&(6 * MIN_VALIDATOR_STAKE).to_le_bytes());
+        assert_eq!(bytes, expected);
         assert_eq!(typed, Committee::read_le(&bytes[..])?);
         let mut invalid_tag = bytes.clone();
         let first_member = 1 + typed.id().to_bytes_le()?.len() + 8 + 2;

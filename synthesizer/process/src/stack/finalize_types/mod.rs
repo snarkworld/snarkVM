@@ -73,43 +73,9 @@ pub struct FinalizeTypes<N: Network> {
     /// The mapping of all destination registers to their defined types.
     /// Note that in a finalize context, all registers are finalize types.
     destinations: IndexMap<u64, FinalizeType<N>>,
-    public_body: bool,
 }
 
 impl<N: Network> FinalizeTypes<N> {
-    /// A public body uses plaintext registers and returns its async operands to the validator.
-    pub(crate) fn public_body(stack: &Stack<N>, name: &Identifier<N>, body: &[Instruction<N>]) -> Result<Self> {
-        let types = stack.get_register_types(name)?;
-        let mut result = Self { public_body: true, inputs: IndexMap::new(), destinations: IndexMap::new() };
-        let mut add = |register: &Register<N>| -> Result<()> {
-            let RegisterType::Plaintext(ty) = types.get_type(stack, register)? else {
-                bail!("Expected plaintext input")
-            };
-            result.inputs.insert(register.locator(), FinalizeType::Plaintext(ty));
-            Ok(())
-        };
-        if stack.program().contains_closure(name) {
-            for input in stack.program().get_closure_ref(name)?.inputs() {
-                add(input.register())?;
-            }
-        } else {
-            for input in stack.get_function_ref(name)?.inputs() {
-                add(input.register())?;
-            }
-        }
-        for instruction in body {
-            for register in instruction.destinations() {
-                let ty = match types.get_type(stack, &register)? {
-                    RegisterType::Plaintext(ty) => FinalizeType::Plaintext(ty),
-                    RegisterType::Future(locator) => FinalizeType::Future(locator),
-                    _ => bail!("Expected public plaintext or a static future"),
-                };
-                result.destinations.insert(register.locator(), ty);
-            }
-        }
-        Ok(result)
-    }
-
     /// Initializes a new instance of `FinalizeTypes` for the given constructor.
     /// Checks that the given constructor is well-formed for the given stack.
     #[inline]
@@ -156,9 +122,6 @@ impl<N: Network> FinalizeTypes<N> {
             Operand::Literal(literal) => FinalizeType::Plaintext(PlaintextType::from(literal.to_type())),
             Operand::Register(register) => self.get_type(stack, register)?,
             Operand::ProgramID(_) => FinalizeType::Plaintext(PlaintextType::Literal(LiteralType::Address)),
-            Operand::Signer | Operand::Caller if self.public_body => {
-                FinalizeType::Plaintext(PlaintextType::Literal(LiteralType::Address))
-            }
             Operand::Signer => bail!("'self.signer' is not a valid operand in a finalize context."),
             Operand::Caller => bail!("'self.caller' is not a valid operand in a finalize context."),
             Operand::BlockHeight => FinalizeType::Plaintext(PlaintextType::Literal(LiteralType::U32)),

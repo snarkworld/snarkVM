@@ -18,7 +18,7 @@ use super::*;
 use console::types::Boolean;
 #[cfg(test)]
 use console::{account::TAddress, types::U32};
-use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, ProtocolVote, PublicCall, SignedBuiltin};
+use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, ProtocolVote, SignedBuiltin};
 #[cfg(test)]
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
@@ -262,7 +262,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         if matches!(body.action, BuiltinAction::ProtocolVote(_)) {
             ensure!(
-                !self.restrictions.restricts_public_call(
+                !self.restrictions.restricts_builtin(
                     protocol_controls_program_id(),
                     "protocol_vote".parse()?,
                     &[],
@@ -273,43 +273,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
         if let Some(arguments) = credits_inputs(&body.action)? {
             ensure!(
-                !self.restrictions.restricts_public_call(program, body.function_name()?.parse()?, &arguments, height),
+                !self.restrictions.restricts_builtin(program, body.function_name()?.parse()?, &arguments, height),
                 "Restricted built-in credits call"
             );
         }
-        signed.verify()?;
-        self.check_public_call(signed, height)
-    }
-
-    /// Quotes the deployed edition and binds the exact entry point, arguments and compute charge.
-    pub fn public_call_action(
-        &self,
-        call: &PublicCall<N>,
-        signer: BuiltinAddress<N>,
-        height: u32,
-    ) -> Result<BuiltinAction<N>> {
-        ensure!(N::PUBLIC_CALL_HEIGHT.is_some_and(|h| height >= h), "Public calls are inactive");
-        ensure!(
-            !self.restrictions.restricts_public_call(call.program, call.function, &call.inputs, height),
-            "Restricted public entry point"
-        );
-        let stack = self.process().get_stack(call.program)?;
-        call.action(
-            stack.public_call_cost(call, signer, height, &|p, f| {
-                self.restrictions.restricts_nested_call(p, f, height)
-            })?,
-        )
-    }
-
-    fn check_public_call(&self, signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
-        if matches!(signed.body.action, BuiltinAction::PublicCall { .. }) {
-            let call = signed.public_call().context("Missing public call")?;
-            ensure!(
-                self.public_call_action(call, signed.body.signer, height)? == signed.body.action,
-                "Public call cost or payload mismatch"
-            );
-        }
-        Ok(())
+        signed.verify()
     }
 
     /// Returns the checked native fee for a signed intent.
@@ -338,26 +306,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn ensure_builtin_active(signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
         ensure!(N::identities_active(height), "Native transparent credits are inactive at height {height}");
         check_credits_inputs(signed.body.signer, &signed.body.action)?;
-        match signed.body.action {
-            BuiltinAction::ProtocolVote(_) => {
-                ensure!(is_proof_switch_enforced::<N>(height), "Protocol votes are inactive")
-            }
-            BuiltinAction::PublicCall { .. } => {
-                ensure!(
-                    N::CONSENSUS_VERSION(height)?.prices_identities()
-                        && N::PUBLIC_CALL_HEIGHT.is_some_and(|h| height >= h),
-                    "Public calls are inactive"
-                );
-            }
-            _ => {}
+        if matches!(signed.body.action, BuiltinAction::ProtocolVote(_)) {
+            ensure!(is_proof_switch_enforced::<N>(height), "Protocol votes are inactive");
         }
         Ok(())
     }
 
     pub(super) fn builtin_rejection_reason(signed: &SignedBuiltin<N>) -> Result<RejectedReason<N>> {
-        if let Some(call) = signed.public_call() {
-            return Ok(RejectedReason::VM(Some((call.program, call.edition)), Some(call.function)));
-        }
         let program = if matches!(signed.body.action, BuiltinAction::ProtocolVote(_)) {
             protocol_controls_program_id()
         } else {
@@ -384,7 +339,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<BuiltinOutcome<N>> {
         let height = state.block_height();
         Self::ensure_builtin_active(signed, height)?;
-        self.check_public_call(signed, height)?;
 
         let body = &signed.body;
         let account = Identifier::from_str("account")?;
@@ -406,14 +360,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         store.atomic_checkpoint();
         let action = match &body.action {
             BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, vote_committee),
-            BuiltinAction::PublicCall { .. } => signed.public_call().context("Missing public call").and_then(|call| {
-                let stack = self.process().get_stack(call.program)?;
-                Ok(stack
-                    .run_public_call(state, store, call, body.signer, &|p, f| {
-                        self.restrictions.restricts_nested_call(p, f, height)
-                    })
-                    .ok())
-            }),
             _ => self.finalize_credits_action(state, signed, payer_key),
         };
         match action {
@@ -499,7 +445,7 @@ fn credits_inputs<N: Network>(action: &BuiltinAction<N>) -> Result<Option<Vec<Pl
         UnbondPublic { staker, amount } => vec![address(staker)?, amount_value(amount)],
         ClaimUnbondPublic { staker } => vec![address(staker)?],
         SetValidatorState { is_open } => vec![Plaintext::from(Literal::Boolean(Boolean::new(is_open)))],
-        ProtocolVote(_) | PublicCall { .. } => return Ok(None),
+        ProtocolVote(_) => return Ok(None),
     }))
 }
 
@@ -787,264 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn test_public_call_nested() -> Result<()> {
-        use crate::vm::test_helpers::sample_finalize_state;
-        let (vm, _) = staking_vm()?;
-        let asset: Program<CurrentNetwork> = r"
-program nested_asset.aleo;
-
-mapping balances:
-    key as address.public;
-    value as u64.public;
-
-function increment:
-    input r0 as u64.public;
-    add r0 1u64 into r1;
-    output r1 as u64.public;
-
-function record_call:
-    input r0 as u64.public;
-    async record_call self.caller self.signer r0 into r1;
-    output r1 as nested_asset.aleo/record_call.future;
-
-finalize record_call:
-    input r0 as address.public;
-    input r1 as address.public;
-    input r2 as u64.public;
-    assert.eq r0 public_router.aleo;
-    set r2 into balances[r1];
-"
-        .parse()?;
-        let router: Program<CurrentNetwork> = r"
-import nested_asset.aleo;
-program public_router.aleo;
-
-mapping calls:
-    key as address.public;
-    value as u64.public;
-
-function forward:
-    input r0 as u64.public;
-    call nested_asset.aleo/increment r0 into r1;
-    call nested_asset.aleo/record_call r1 into r2;
-    async forward r2 self.signer r1 into r3;
-    output r3 as public_router.aleo/forward.future;
-
-finalize forward:
-    input r0 as nested_asset.aleo/record_call.future;
-    input r1 as address.public;
-    input r2 as u64.public;
-    await r0;
-    set r2 into calls[r1];
-    assert.eq r2 5u64;
-"
-        .parse()?;
-        let store = vm.finalize_store();
-        for (program, name) in [(&asset, "balances"), (&router, "calls")] {
-            vm.process().lock().add_program(program)?;
-            store.initialize_mapping(*program.id(), name.parse()?)?;
-        }
-        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
-        let signer = TestSigner::ml_dsa(15);
-        fund(&vm, &signer)?;
-        let payer = signer.builtin_address()?;
-        let key = builtin_account(&payer)?.1;
-        for (input, success) in [("4u64", true), ("5u64", false)] {
-            let mut call = PublicCall::new(*router.id(), 0, "forward".parse()?, vec![input.parse()?])?;
-            for pins in [vec![], vec![0], vec![1, 0], vec![0, 1], vec![0, 0, 0]] {
-                call.callee_editions = pins;
-                assert!(vm.public_call_action(&call, payer, height).is_err());
-            }
-            call.callee_editions = vec![0, 0];
-            if CurrentNetwork::PUBLIC_CALL_HEIGHT.is_none() {
-                assert!(vm.public_call_action(&call, payer, height).is_err());
-                assert!(vm.public_call_action(&call, payer, u32::MAX).is_err());
-                continue;
-            }
-            let action = vm.public_call_action(&call, payer, height)?;
-            let signed = signer.sign(height, action)?.with_public_call(call.clone())?;
-            assert_eq!(SignedBuiltin::from_bytes_le(&signed.to_bytes_le()?)?, signed);
-            call.callee_editions[1] = 1;
-            assert!(signed.clone().with_public_call(call).is_err());
-            let before = balance(&vm, payer)?;
-            let outcome = atomic_batch_scope!(store, { vm.finalize_builtin(&signed, sample_finalize_state(height)) })?;
-            match outcome {
-                BuiltinOutcome::Accepted(ops) if success => assert_eq!(ops.len(), 3),
-                BuiltinOutcome::Rejected(_) if !success => (),
-                _ => bail!("Unexpected nested result"),
-            }
-            assert_eq!(balance(&vm, payer)?, before - signed.body.total_fee()?);
-            for (program, name) in [(&asset, "balances"), (&router, "calls")] {
-                assert_eq!(store.get_value_speculative(*program.id(), name.parse()?, &key)?, Some("5u64".parse()?));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_public_call() -> Result<()> {
-        let (vm, _) = staking_vm()?;
-        let program: Program<CurrentNetwork> = r"
-program assets.aleo;
-
-mapping balances:
-    key as address.public;
-    value as u128.public;
-
-closure plus_one:
-    input r0 as u128;
-    add r0 1u128 into r1;
-    output r1 as u128;
-
-function check_amount:
-    input r0 as u128.public;
-    call plus_one r0 into r1;
-    assert.eq r1 2u128;
-    output r1 as u128.public;
-
-function transfer_public:
-    input r0 as address.public;
-    input r1 as u128.public;
-    call plus_one r1 into r2;
-    async transfer_public r0 r2 self.signer into r3;
-    output r3 as assets.aleo/transfer_public.future;
-
-finalize transfer_public:
-    input r0 as address.public;
-    input r1 as u128.public;
-    input r2 as address.public;
-    get balances[r2] into r3;
-    sub r3 r1 into r4;
-    set r4 into balances[r2];
-    get.or_use balances[r0] 0u128 into r5;
-    add r5 r1 into r6;
-    set r6 into balances[r0];
-
-function hidden:
-    input r0 as u128.private;
-    add r0 1u128 into r1;
-    output r1 as u128.public;
-"
-        .parse()?;
-        vm.process().lock().add_program(&program)?;
-        vm.finalize_store().initialize_mapping(*program.id(), "balances".parse()?)?;
-        test_public_balances(&vm, *program.id(), false)
-    }
-
-    fn test_public_balances(vm: &TestVm, program: ProgramID<CurrentNetwork>, issuer: bool) -> Result<()> {
-        use crate::vm::test_helpers::sample_finalize_state;
-        let store = vm.finalize_store();
-        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
-        let old = TestSigner::legacy(88)?;
-        let new = TestSigner::ml_dsa(16);
-        let third = TestSigner::p521(17)?;
-        fund(vm, &old)?;
-        fund(vm, &new)?;
-        let balances = "balances".parse()?;
-        let key = |signer: &TestSigner| -> Result<_> { Ok(builtin_account(&signer.builtin_address()?)?.1) };
-        let read = |signer: &TestSigner| store.get_value_speculative(program, balances, &key(signer)?);
-        store.update_key_value(program, balances, key(&old)?, "100u128".parse()?)?;
-        let set_pause = |pause: bool| -> Result<()> {
-            store.update_key_value(program, "pause".parse()?, "true".parse()?, pause.to_string().parse()?)?;
-            Ok(())
-        };
-        if issuer {
-            set_pause(false)?;
-        }
-        if CurrentNetwork::PUBLIC_CALL_HEIGHT.is_none() {
-            for (sender, recipient) in [(&old, &new), (&new, &third), (&new, &old)] {
-                let call =
-                    PublicCall::new(program, 0, "transfer_public".parse()?, vec![key(recipient)?, "10u128".parse()?])?;
-                assert!(vm.public_call_action(&call, sender.builtin_address()?, height).is_err());
-                assert!(call.action(1).is_err());
-            }
-            assert_eq!(read(&old)?, Some("100u128".parse()?));
-            assert_eq!(read(&new)?, None);
-            return Ok(());
-        }
-        let pay = |sender: &TestSigner, recipient: &TestSigner, amount: u128, accepted: bool| -> Result<()> {
-            let call = PublicCall::new(program, 0, "transfer_public".parse()?, vec![
-                key(recipient)?,
-                format!("{amount}u128").parse()?,
-            ])?;
-            let action = vm.public_call_action(&call, sender.builtin_address()?, height)?;
-            let signed = sender.sign(height, action)?.with_public_call(call.clone())?;
-            let mut bytes = signed.to_bytes_le()?;
-            assert_eq!(SignedBuiltin::from_bytes_le(&bytes)?, signed);
-            let transaction = Transaction::from_builtin(signed.clone())?;
-            assert_eq!(transaction.to_string().parse::<Transaction<CurrentNetwork>>()?, transaction);
-            *bytes.last_mut().context("Missing call payload")? ^= 1;
-            assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
-            let before = balance(vm, sender.builtin_address()?)?;
-            let result = atomic_batch_scope!(store, { vm.finalize_builtin(&signed, sample_finalize_state(height)) })?;
-            match result {
-                BuiltinOutcome::Accepted(ops) if accepted => {
-                    assert_eq!(ops.len(), 3);
-                    ConfirmedTransaction::accepted_builtin(0, transaction, ops)?;
-                }
-                BuiltinOutcome::Rejected(fee) if !accepted => {
-                    ConfirmedTransaction::rejected_builtin(0, transaction, vec![fee])?;
-                }
-                _ => bail!("Unexpected public call result"),
-            }
-            assert_eq!(balance(vm, sender.builtin_address()?)?, before - signed.body.total_fee()?);
-            Ok(())
-        };
-        pay(&old, &new, 70, true)?;
-        pay(&new, &third, 20, true)?;
-        pay(&new, &third, 99, false)?;
-        let mut invalid = PublicCall::new(program, 0, "transfer_public".parse()?, vec![key(&old)?, "1u128".parse()?])?;
-        assert!(vm.public_call_action(&invalid, new.builtin_address()?, height).is_err());
-        invalid.inputs[0] = key(&third)?;
-        assert!(vm.public_call_action(&invalid, new.builtin_address()?, height - 1).is_err());
-        invalid.edition = 1;
-        assert!(vm.public_call_action(&invalid, new.builtin_address()?, height).is_err());
-        invalid.edition = 0;
-        invalid.inputs[1] = "1u64".parse()?;
-        assert!(vm.public_call_action(&invalid, new.builtin_address()?, height).is_err());
-        invalid.inputs[1] = "1u128".parse()?;
-        let underpriced = new.sign(height, invalid.action(1)?)?.with_public_call(invalid.clone())?;
-        assert!(vm.check_public_call(&underpriced, height).is_err());
-        invalid.inputs[1] = "2u128".parse()?;
-        assert!(underpriced.with_public_call(invalid).is_err());
-        assert_eq!(read(&new)?, Some("50u128".parse()?));
-        assert_eq!(read(&old)?, Some(if issuer { "30u128" } else { "29u128" }.parse()?));
-        if issuer {
-            set_pause(true)?;
-            pay(&new, &third, 1, false)?;
-            set_pause(false)?;
-            store.update_key_value(
-                "usdcx_freezelist.aleo".parse()?,
-                "freeze_list".parse()?,
-                key(&third)?,
-                "true".parse()?,
-            )?;
-            pay(&new, &third, 2, false)?;
-        } else {
-            for (amount, succeeds) in [("1u128", true), ("2u128", false)] {
-                let call = PublicCall::new(program, 0, "check_amount".parse()?, vec![amount.parse()?])?;
-                let action = vm.public_call_action(&call, new.builtin_address()?, height)?;
-                let signed = new.sign(height, action)?.with_public_call(call)?;
-                let result =
-                    atomic_batch_scope!(store, { vm.finalize_builtin(&signed, sample_finalize_state(height)) })?;
-                match result {
-                    BuiltinOutcome::Accepted(ops) if succeeds => {
-                        assert_eq!(ops.len(), 1);
-                        ConfirmedTransaction::accepted_builtin(0, Transaction::from_builtin(signed)?, ops)?;
-                    }
-                    BuiltinOutcome::Rejected(_) if !succeeds => (),
-                    _ => bail!("Unexpected public assertion result"),
-                }
-            }
-            let hidden = PublicCall::new(program, 0, "hidden".parse()?, vec!["1u128".parse()?])?;
-            assert!(vm.public_call_action(&hidden, new.builtin_address()?, height).is_err());
-        }
-        assert_eq!(read(&new)?, Some("50u128".parse()?));
-        assert_eq!(read(&third)?, Some(if issuer { "20u128" } else { "21u128" }.parse()?));
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires FREEZE_LIST_SOURCE with the issuer programs and the hash-ordered verifier"]
     fn test_issuer_freeze_list_hash_order() -> Result<()> {
         use crate::vm::test_helpers::CurrentAleo;
@@ -1068,7 +756,6 @@ function hidden:
                 vm.finalize_store().initialize_mapping(*program.id(), *mapping)?;
             }
         }
-        test_public_balances(&vm, "usdcx_stablecoin.aleo".parse()?, true)?;
 
         let mut rng = TestRng::fixed(4055);
         let key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;

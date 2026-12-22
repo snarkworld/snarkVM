@@ -2010,10 +2010,8 @@ finalize verify:
             body.base_fee = body.minimum_base_fee_for(scheme)?;
             let name = body.function_name()?;
 
-            let key_pricing = match body.action {
-                Transfer { .. } => ConsensusVersion::V24,
-                _ => version,
-            };
+            // ARC-53 fixes built-in compute charges at the legacy credits schedule.
+            let key_pricing = ConsensusVersion::V24;
             let credits_cost =
                 minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(key_pricing))?;
             if body.finalize_cost()? != credits_cost {

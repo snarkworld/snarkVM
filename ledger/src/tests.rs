@@ -4331,12 +4331,7 @@ fn test_validator_registration_and_replay() -> Result<()> {
     .parse()?;
     let deployment = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
     assert_eq!(advance(vec![deployment], rng)?.transactions().num_accepted(), 1);
-    let sign = |action,
-                public: Option<snarkvm_ledger_block::PublicCall<CurrentNetwork>>,
-                legacy,
-                salt,
-                rng: &mut TestRng|
-     -> Result<_> {
+    let sign = |action, legacy, salt, rng: &mut TestRng| -> Result<_> {
         let mut body = BuiltinBody {
             network: CurrentNetwork::ID,
             genesis: genesis.hash(),
@@ -4354,36 +4349,18 @@ fn test_validator_registration_and_replay() -> Result<()> {
         } else {
             SignedBuiltin::sign_identity(body, ZSigningKey::MlDsa65(&key), receiving.kem_binding())?
         };
-        Transaction::from_builtin(if let Some(call) = public { signed.with_public_call(call)? } else { signed })
+        Transaction::from_builtin(signed)
     };
     let fund = sign(
         BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(validator), amount: 10_000_000 },
-        None,
         true,
         1,
         rng,
     )?;
-    let transfer = |recipient, amount, legacy, salt, rng: &mut TestRng| -> Result<_> {
-        let call = snarkvm_ledger_block::PublicCall::new(*program.id(), 0, "transfer_public".parse()?, vec![
-            Plaintext::from(Literal::Transparent(recipient)),
-            format!("{amount}u128").parse()?,
-        ])?;
-        let sender = if legacy { BuiltinAddress::Legacy(address) } else { BuiltinAddress::Transparent(validator) };
-        let action = ledger.vm.public_call_action(&call, sender, ledger.latest_height() + 1)?;
-        let underpriced = sign(call.action(1)?, Some(call.clone()), legacy, salt, rng)?;
-        assert!(ledger.check_transaction_basic(&underpriced, None, rng).is_err());
-        let tx = sign(action, Some(call), legacy, salt, rng)?;
-        ledger.check_transaction_basic(&tx, None, rng)?;
-        Ok(tx)
-    };
-    if CurrentNetwork::PUBLIC_CALL_HEIGHT.is_none() {
-        for (recipient, legacy) in [(validator, true), (withdrawal, false)] {
-            let err = transfer(recipient, 80, legacy, 2, rng).expect_err("General public calls are inactive");
-            assert!(err.to_string().contains("Public calls are inactive"), "{err}");
-        }
+    {
         assert_eq!(advance(vec![fund], rng)?.transactions().num_accepted(), 1);
         let pay = |recipient, amount, salt, rng: &mut TestRng| {
-            sign(BuiltinAction::Transfer { recipient, amount }, None, false, salt, rng)
+            sign(BuiltinAction::Transfer { recipient, amount }, false, salt, rng)
         };
         let old_destination = pay(BuiltinAddress::Legacy(address), 1, 3, rng)?;
         ledger.check_transaction_basic(&old_destination, None, rng)?;
@@ -4418,7 +4395,6 @@ fn test_validator_registration_and_replay() -> Result<()> {
             recipient: BuiltinAddress::Transparent(validator),
             amount: MIN_VALIDATOR_STAKE + 1_000_000,
         },
-        None,
         true,
         6,
         rng,
@@ -4430,7 +4406,6 @@ fn test_validator_registration_and_replay() -> Result<()> {
             amount: MIN_VALIDATOR_STAKE,
             commission: 5,
         },
-        None,
         false,
         7,
         rng,
