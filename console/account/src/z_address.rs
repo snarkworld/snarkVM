@@ -85,8 +85,8 @@ impl ZViewKey {
     }
 
     /// Selects a distinct identity sharing this encryption key. Back up the separate secret too.
-    pub fn with_serial_key(mut self, key: [u8; 64]) -> Self {
-        self.1 = Some(Zeroizing::new(key));
+    pub fn with_serial_key(mut self, key: &[u8; 64]) -> Self {
+        self.1 = Some(Zeroizing::new(*key));
         self
     }
 
@@ -94,11 +94,15 @@ impl ZViewKey {
         if let Some(key) = &self.1 {
             return Ok(key.clone());
         }
-        let mut material =
-            Blake2b512::new().chain_update(b"aleo/z/serial-key/v1").chain_update(self.to_seed()?.as_slice()).finalize();
+        Ok(Zeroizing::new(crate::t_address::personalized(b"Aleo_Wlt_NkDeriv", &[self.to_seed()?.as_slice()])))
+    }
+
+    /// Restores a backup made with the prefix-based v1 wallet derivation.
+    pub fn from_legacy_seed(seed: &[u8; 64]) -> Self {
+        let mut material = Blake2b512::new().chain_update(b"aleo/z/serial-key/v1").chain_update(seed).finalize();
         let key = Zeroizing::new(material.into());
         material.as_mut_slice().zeroize();
-        Ok(key)
+        Self::from_seed(seed).with_serial_key(&key)
     }
 
     pub fn serial_commitment(&self) -> Result<[u8; 64]> {
@@ -182,6 +186,7 @@ impl FromStr for ZAddress {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
+        ensure!(text.bytes().all(|b| !b.is_ascii_uppercase()), "Expected a lowercase receiving address");
         ensure!(text.len() == Self::TEXT_LENGTH, "Invalid z-address length");
         let checked = bech32::primitives::decode::CheckedHrpstring::new::<LongBech32m>(text)?;
         ensure!(checked.hrp() == HRP, "Invalid z-address prefix");

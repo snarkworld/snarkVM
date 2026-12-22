@@ -24,6 +24,7 @@ impl<N: Network> BatchHeader<N> {
     /// Returns the canonical unsigned batch contents in author signing order.
     pub fn unsigned_batch_bytes(&self) -> Result<Vec<u8>> {
         Self::encode_batch_contents(
+            self.genesis,
             self.author,
             self.round,
             self.timestamp,
@@ -45,6 +46,7 @@ impl<N: Network> BatchHeader<N> {
         previous_certificate_ids: &IndexSet<Field<N>>,
     ) -> Result<Field<N>> {
         let preimage = Self::encode_batch_contents(
+            None,
             author.into(),
             round,
             timestamp,
@@ -57,6 +59,7 @@ impl<N: Network> BatchHeader<N> {
 
     /// Encodes the unsigned batch used for the ID and for transparent consensus signatures.
     pub(super) fn encode_batch_contents(
+        genesis: Option<N::BlockHash>,
         author: ValidatorIdentity<N>,
         round: u64,
         timestamp: i64,
@@ -65,6 +68,9 @@ impl<N: Network> BatchHeader<N> {
         previous_certificate_ids: &IndexSet<Field<N>>,
     ) -> Result<Vec<u8>> {
         let mut preimage = Vec::new();
+        if let Some(genesis) = genesis {
+            genesis.write_le(&mut preimage)?;
+        }
         // Insert the author.
         match author {
             ValidatorIdentity::Legacy(a) => a.write_le(&mut preimage)?,

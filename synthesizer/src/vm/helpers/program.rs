@@ -109,14 +109,20 @@ pub fn check_program_plaintext_sizes<N: Network>(
     program: &Program<N>,
     stack: &Stack<N>,
     max_bits: usize,
+    identities: bool,
 ) -> Result<()> {
     // Track the `(size, height)` of the `(program, struct)` pairs that have already been sized. This is shared by
     // every `check` below, since the declarations walked here overlap heavily; see `plaintext_size_in_bits_raw`.
     let mut memoized = HashMap::new();
 
-    // Check a single plaintext type against the budget.
-    let mut check =
-        |pt: &PlaintextType<N>| -> Result<()> { stack.check_plaintext_type_size(pt, max_bits, &mut memoized) };
+    let mut encoded = HashMap::new();
+    let mut check = |pt: &PlaintextType<N>| -> Result<()> {
+        stack.check_plaintext_type_size(pt, max_bits, &mut memoized)?;
+        if identities {
+            stack.check_public_encoding(pt, false, &mut encoded)?;
+        }
+        Ok(())
+    };
 
     // Check function inputs, outputs, and finalize arguments.
     for (_, function) in program.functions() {
@@ -153,13 +159,6 @@ pub fn check_program_plaintext_sizes<N: Network>(
         }
     }
 
-    // Check each struct member.
-    for (_, struct_) in program.structs() {
-        for (_, pt) in struct_.members() {
-            check(pt)?;
-        }
-    }
-
     // Check each record entry.
     for (_, record) in program.records() {
         for (_, entry) in record.entries() {
@@ -185,6 +184,15 @@ pub fn check_program_plaintext_sizes<N: Network>(
         for output in closure.outputs() {
             if let RegisterType::Plaintext(pt) = output.register_type() {
                 check(pt)?;
+            }
+        }
+    }
+
+    for (_, struct_) in program.structs() {
+        for (_, pt) in struct_.members() {
+            stack.check_plaintext_type_size(pt, max_bits, &mut memoized)?;
+            if identities {
+                stack.check_public_encoding(pt, true, &mut encoded)?;
             }
         }
     }

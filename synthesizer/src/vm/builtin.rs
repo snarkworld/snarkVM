@@ -86,19 +86,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let height = state.block_height();
-        let Some(nonce) = self.tally_protocol_vote(vote, height, state.block_round(), true, committee)? else {
+        let Some((next_nonce, window)) =
+            self.tally_protocol_vote(vote, height, state.block_round(), true, committee)?
+        else {
             return Ok(None);
         };
 
-        // Apply the vote: a disable is in force from the next block until an enable.
         let store = self.finalize_store();
         let program_id = protocol_controls_program_id::<N>();
-        let key = control_key::<N>(vote.vote.system.control_key());
-        let window = match vote.vote.disables() {
-            true => FreezeWindow { start: height.saturating_add(1), end: u32::MAX },
-            false => FreezeWindow { start: 0, end: 0 },
-        };
-        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Proof switch nonce overflow"))?;
+        let key = control_key::<N>(vote.vote.control_key());
         Ok(Some(vec![
             store.update_key_value(
                 program_id,
@@ -115,7 +111,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ]))
     }
 
-    /// Tallies a proof switch vote for the block at `height`, and returns the nonce it passes on.
+    /// Tallies a proof switch vote for the block at `height`, and returns the next nonce and control window.
     /// Returns `None` if the vote fails: the message is for another network, carries a reserved
     /// action, is on a stale nonce, has expired, or does not change the state; the vote has no
     /// entries; an entry is listed twice, is not a committee member, or its signature does not
@@ -138,7 +134,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         round: u64,
         speculative: bool,
         committee: &mut Option<Committee<N>>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, FreezeWindow)>> {
         let message = &vote.vote;
         if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
             return Ok(None);
@@ -149,7 +145,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let program_id = protocol_controls_program_id::<N>();
         let freeze_mapping = Identifier::from_str(FREEZE_MAPPING)?;
         let nonce_mapping = Identifier::from_str(NONCE_MAPPING)?;
-        let key = control_key::<N>(message.system.control_key());
+        let key = control_key::<N>(message.control_key());
         let read = |mapping: Identifier<N>| match speculative {
             true => store.get_value_speculative(program_id, mapping, &key),
             false => store.get_value_confirmed(program_id, mapping, &key),
@@ -166,10 +162,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             None => FreezeWindow::default(),
             Some(value) => FreezeWindow::from_value(&value)?,
         };
-        // A disable is a change while no disable is in force or pending; an enable while one is.
-        if message.disables() == window.is_policy_active_at(height) {
+        let (Some(next_nonce), Ok(next_window)) = (nonce.checked_add(1), window.apply_vote(message, height)) else {
             return Ok(None);
-        }
+        };
 
         // The vote lists at least one signer, and each signer once.
         let mut signers = HashSet::with_capacity(vote.entries.len());
@@ -191,7 +186,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !vote.verify_signatures()? {
             return Ok(None);
         }
-        Ok(Some(nonce))
+        Ok(Some((next_nonce, next_window)))
     }
 
     /// Returns the committee with starting round `round`, built from the committed
@@ -401,19 +396,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 return Ok(None);
             }
         }
-        if let BuiltinAction::ClaimUnbondPublic { staker } = action {
-            // A malformed stored position is a ledger error, distinct from an immature or missing claim.
-            if let Some((amount, height)) =
-                CreditsFinalize::new(store)?
-                    .pair("unbonding", &mixed_staker_key(*staker)?, ["microcredits", "height"])?
-            {
-                ensure!(
-                    matches!(amount, Plaintext::Literal(Literal::U64(_), _))
-                        && matches!(height, Plaintext::Literal(Literal::U32(_), _)),
-                    "Invalid unbonding position"
-                );
-            }
-        }
         let mut inputs = credits_inputs(action)?.context("Missing credits arguments")?;
         if !matches!(action, BuiltinAction::ClaimUnbondPublic { .. }) {
             inputs.insert(0, payer);
@@ -568,6 +550,7 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         }
     }
 
+    #[cfg(test)]
     fn pair(
         &self,
         mapping: &str,
@@ -888,6 +871,11 @@ mod tests {
                 output r2 as boolean.public;
                 output r3 as u64.public;
 
+            view as_address:
+                input r0 as address.public;
+                cast r0 into r1 as address;
+                output r1 as address.public;
+
             view as_field:
                 input r0 as address.public;
                 cast r0 into r1 as field;
@@ -956,6 +944,11 @@ mod tests {
             {
                 let literal = &identity;
                 assert_eq!(&Literal::from_str(&literal.to_string())?, literal);
+                assert!(Literal::<CurrentNetwork>::from_str(&literal.to_string().to_uppercase()).is_err());
+                assert!(
+                    Literal::<CurrentNetwork>::from_str(&literal.to_string().replacen("aleo1", "aleo1_", 1)).is_err()
+                );
+                assert_eq!(&literal.to_bytes_le()?[..2], &[18, 0]);
                 assert_eq!(&Literal::from_bytes_le(&literal.to_bytes_le()?)?, literal);
                 assert_eq!(&Literal::from_bits_le(literal.variant(), &literal.to_bits_le())?, literal);
                 assert_eq!(&Literal::from_bits_be(literal.variant(), &literal.to_bits_be())?, literal);
@@ -999,6 +992,7 @@ mod tests {
             assert!(check(height - 1, "inspect", vec![old.clone(), user.clone()]).is_err());
             assert_eq!(check(height, "inspect", vec![old.clone(), user.clone()])?, vec![no, message.clone()]);
             assert_eq!(check(height, "inspect", vec![user.clone(), user.clone()])?, vec![yes, message.clone()]);
+            assert_eq!(check(height, "as_address", vec![user.clone()])?, vec![user.clone()]);
             assert!(check(height, "as_field", vec![user.clone()]).is_err());
             assert!(check(height, "as_field", vec![old.clone()]).is_ok());
             let hashed = check(height, "hash_owner", vec![user.clone()])?;
@@ -1668,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    fn test_native_staking_storage_error_rolls_back_fee() -> Result<()> {
+    fn test_native_staking_malformed_position_rejects_only_claim() -> Result<()> {
         let (vm, height) = staking_vm()?;
         let payer = TestSigner::p521(6)?;
         let staker = TestSigner::ml_dsa(4).address()?;
@@ -1682,13 +1676,8 @@ mod tests {
             t_key(&staker),
             Value::from(amount_value(1)),
         )?;
-        assert!(
-            execute(&vm, height, &payer, BuiltinAction::ClaimUnbondPublic {
-                staker: BuiltinAddress::Transparent(staker)
-            })
-            .is_err()
-        );
-        assert_eq!(state.amount_at(ProgramID::credits(), "account", &payer_key)?, initial);
+        decline(&vm, height, &payer, BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Transparent(staker) })?;
+        assert!(state.amount_at(ProgramID::credits(), "account", &payer_key)? < initial);
         Ok(())
     }
 
@@ -1719,7 +1708,7 @@ mod tests {
                 expires: height + 10,
             };
             let fields = vote.to_fields::<CurrentNetwork>()?;
-            let bytes = fields.to_bytes_le()?;
+            let bytes = vote.signing_bytes()?;
             let mut entries = Vec::new();
             for voter in &validators[..3] {
                 let sig = match voter {
@@ -1764,7 +1753,19 @@ mod tests {
         let execute_vote = |at, vote: ProtocolVote<CurrentNetwork>| {
             accept(&vm, at, payer, BuiltinAction::ProtocolVote(Box::new(vote)))
         };
+        let freeze = build(3, 0)?;
+        let thaw = build(4, 1)?;
+        assert!(!vm.check_protocol_vote(&thaw, height)?);
+        execute_vote(height, freeze.clone())?;
+        assert!(!vm.check_protocol_vote(&freeze, height)?);
+        assert!(!vm.is_deployment_frozen_at(height + 59)?);
+        assert!(vm.is_deployment_frozen_at(height + 60)?);
+        assert!(!vm.is_deployment_frozen_at(height + 201_600)?);
+        assert!(!vm.are_proofs_disabled_at(height + 60)?);
         execute_vote(height, disable.clone())?;
+        assert!(vm.check_protocol_vote(&thaw, height + 1)?);
+        execute_vote(height + 1, thaw)?;
+        assert!(!vm.is_deployment_frozen_at(height + 60)?);
         assert!(balance(&vm, payer.builtin_address()?)? < before);
         assert!(!vm.are_proofs_disabled_at(height)?);
         assert!(vm.are_proofs_disabled_at(height + 1)?);

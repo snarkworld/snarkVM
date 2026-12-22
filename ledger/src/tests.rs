@@ -3928,6 +3928,103 @@ fn test_store_open_error_advice() {
 
 #[cfg(feature = "dev-network")]
 #[test]
+fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
+    use console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey};
+    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+    let rng = &mut TestRng::fixed(40554);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let genesis = ledger.latest_hash();
+    crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
+    let payer = PrivateKey::new(rng)?;
+    let payer_id = BuiltinAddress::Legacy(Address::try_from(&payer)?);
+    let recipient = BuiltinAddress::Legacy(address);
+    let key = MlDsa65SigningKey::from_seed(&[32; 32]);
+    let account =
+        BuiltinAddress::Transparent(console::account::TAddress::from_ml_dsa_65_public_key(&key.public_key())?);
+    let body = |signer, action, salt| -> Result<BuiltinBody<CurrentNetwork>> {
+        let mut body = BuiltinBody {
+            network: CurrentNetwork::ID,
+            genesis,
+            state_root: ledger.latest_state_root(),
+            expires_at: height + 20,
+            base_fee: 0,
+            priority_fee: 0,
+            salt: [salt; 32],
+            signer,
+            action,
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        Ok(body)
+    };
+    let payment = |recipient, amount, salt, rng: &mut TestRng| {
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(
+            body(BuiltinAddress::Legacy(address), BuiltinAction::Transfer { recipient, amount }, salt)?,
+            &private_key,
+            rng,
+        )?)
+    };
+    let funding = prepare_quorum_block(
+        &ledger,
+        &validators,
+        vec![],
+        vec![payment(payer_id, 10_000_000, 1, rng)?, payment(account, MIN_VALIDATOR_STAKE + 1_000_000, 2, rng)?],
+        rng,
+    )?;
+    ledger.check_next_block(&funding, rng)?;
+    ledger.advance_to_next_block(&funding)?;
+    let mut drain = body(payer_id, BuiltinAction::Transfer { recipient, amount: 1 }, 3)?;
+    drain.action = BuiltinAction::Transfer { recipient, amount: 10_000_000 - drain.total_fee()? };
+    let drain = Transaction::from_builtin(SignedBuiltin::sign_legacy(drain, &payer, rng)?)?;
+    let retry = body(payer_id, BuiltinAction::Transfer { recipient, amount: 1 }, 4)?;
+    let first = Transaction::from_builtin(SignedBuiltin::sign_legacy(retry.clone(), &payer, rng)?)?;
+    let second = Transaction::from_builtin(SignedBuiltin::sign_legacy(retry, &payer, rng)?)?;
+    assert_eq!(first.id(), second.id());
+    assert_ne!(first.to_bytes_le()?, second.to_bytes_le()?);
+    let credit = payment(payer_id, 10_000_000, 5, rng)?;
+    let block = prepare_quorum_block(
+        &ledger,
+        &validators,
+        vec![],
+        vec![drain.clone(), first.clone(), credit.clone(), second],
+        rng,
+    )?;
+    assert_eq!(block.transaction_ids().copied().collect::<Vec<_>>(), [drain.id(), credit.id()]);
+    assert_eq!(block.aborted_transaction_ids(), &[first.id()]);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+
+    let bond = body(
+        account,
+        BuiltinAction::BondValidator { withdrawal: payer_id, amount: MIN_VALIDATOR_STAKE, commission: 0 },
+        6,
+    )?;
+    let bond = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(bond, &key)?)?;
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![bond], rng)?;
+    assert_eq!(block.transactions().num_accepted(), 1);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    let registered = ledger.latest_committee()?;
+    assert!(registered.has_transparent_members());
+    let mut keys = validators.into_iter().map(ValidatorSigningKey::Legacy).collect::<Vec<_>>();
+    keys.push(ValidatorSigningKey::MlDsa65(Box::new(key), KemBinding::NONE));
+    // Round eligibility uses the previous committee and the historical lookback window.
+    let eligible = registered.starting_round() + Committee::<CurrentNetwork>::COMMITTEE_LOOKBACK_RANGE + 2;
+    while ledger.latest_round() < eligible {
+        let block = crate::test_helpers::prepare_typed_quorum_block(&ledger, &keys, vec![], vec![], rng)?;
+        let decoded = Block::from_bytes_le(&block.to_bytes_le()?)?;
+        ledger.check_next_block(&decoded, rng)?;
+        ledger.advance_to_next_block(&decoded)?;
+        if matches!(decoded.authority(), Authority::Quorum(dag) if dag.has_typed_certificate()) {
+            return Ok(());
+        }
+    }
+    bail!("The registered identity never entered the quorum")
+}
+
+#[cfg(feature = "dev-network")]
+#[test]
 fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, p521_builtin_public_key};
     use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
@@ -4053,6 +4150,12 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let activation_block = prepare(vec![p521_in_tx.clone(), duplicate, pq_in_tx.clone()], rng)?;
     assert_eq!(activation_block.transactions().len(), 2);
     assert!(activation_block.aborted_transaction_ids().is_empty());
+    let json = activation_block.to_string();
+    let (prefix, receipts) = json.split_once(r#""transactions":["#).context("Expected a transaction list")?;
+    let receipts = receipts.replacen(r#""amount":"#, r#""amount":1,"amount":"#, 1);
+    let duplicate = format!(r#"{prefix}"transactions":[{receipts}"#);
+    assert_ne!(duplicate, json);
+    assert!(serde_json::from_str::<Block<CurrentNetwork>>(&duplicate).is_err());
     let activation_operations = verify_and_apply(&activation_block, rng)?;
     let initializers = activation_operations
         .into_iter()

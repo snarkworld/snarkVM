@@ -35,7 +35,7 @@ const ML_DSA: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
 
 #[test]
 fn v1_spend_hashes_and_view_rotation() -> Result<()> {
-    let view = ZViewKey::from_seed(&[3; 64]);
+    let view = ZViewKey::from_legacy_seed(&[3; 64]);
     let public = view.public_key();
     let ml = ZAddress::from_ml_dsa_65_public_key(ML_DSA, &public, view.serial_commitment()?)?;
     let mut one = [0; 66];
@@ -100,7 +100,7 @@ fn v1_spend_hashes_and_view_rotation() -> Result<()> {
 
 #[test]
 fn v1_address_wire_and_text() -> Result<()> {
-    let view = ZViewKey::from_seed(&[3; 64]);
+    let view = ZViewKey::from_legacy_seed(&[3; 64]);
     let address = ZAddress::from_ml_dsa_65_public_key(ML_DSA, &view.public_key(), view.serial_commitment()?)?;
     assert_eq!(
         hex::encode(view.serial_commitment()?),
@@ -114,6 +114,13 @@ fn v1_address_wire_and_text() -> Result<()> {
     assert_ne!(address.identity(), TAddress::from_ml_dsa_65_public_key(ML_DSA)?);
     assert_eq!(&raw[65..129], address.spend_public_key());
     assert_eq!(raw[129], 1);
+    let mut public_only = raw.clone();
+    public_only[129] = 0;
+    assert!(ZAddress::from_bytes_le(&public_only).is_err());
+    let mut invalid = view.public_key();
+    invalid[0] = 1;
+    invalid[1] = (invalid[1] & 0xf0) | 0x0d;
+    assert!(ZAddress::from_ml_dsa_65_public_key(ML_DSA, &invalid, view.serial_commitment()?).is_err());
     assert_eq!(&raw[130..194], &view.serial_commitment()?);
     assert_eq!(&raw[194..], view.public_key());
     assert_eq!(ZAddress::from_bytes_le(&raw)?, address);
@@ -128,7 +135,7 @@ fn v1_address_wire_and_text() -> Result<()> {
         "478b1edb31b6e835eb1c99b7ef8daac4807442006a8e37d32229e2106c2c42f3"
     );
     assert_eq!(text.parse::<ZAddress>()?, address);
-    assert_eq!(text.to_ascii_uppercase().parse::<ZAddress>()?, address);
+    assert!(text.to_ascii_uppercase().parse::<ZAddress>().is_err());
     assert_eq!(serde_json::to_value(&address)?, text);
     assert_eq!(serde_json::from_value::<ZAddress>(serde_json::json!(text))?, address);
     assert!(text.parse::<TAddress>().is_err());
@@ -206,7 +213,12 @@ fn independent_serial_keys_and_public_tags() -> Result<()> {
     let ml = MlDsa65SigningKey::from_seed(&[42; 32]);
     let signer = ZSigningKey::MlDsa65(&ml);
     let base = ZViewKey::from_seed(&[3; 64]);
-    let other = ZViewKey::from_seed(&[3; 64]).with_serial_key([4; 64]);
+    assert_eq!(
+        hex::encode(base.serial_commitment()?),
+        "87caf72bacf874903c89beef6435ce7a21eb99fdcb4c727a9e8c8263e912a0548122487fc0f60365ff92b32a4d52c290a229956ebc347f72342c5dcaf2b834bc"
+    );
+    assert_ne!(base.serial_commitment()?, ZViewKey::from_legacy_seed(&[3; 64]).serial_commitment()?);
+    let other = ZViewKey::from_seed(&[3; 64]).with_serial_key(&[4; 64]);
     assert_eq!(base.public_key(), other.public_key());
     assert_ne!(base.serial_commitment()?, other.serial_commitment()?);
     assert_ne!(signer.address(&base)?.identity(), signer.address(&other)?.identity());

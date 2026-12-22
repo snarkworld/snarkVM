@@ -46,7 +46,7 @@ fn nist_keygen_group_2_case_26() -> Result<()> {
         "01582c1e9d155dc5731197d32057bdfe48915ddeb06f62f3a133744a66d4a18fd754448f07a955e46b170a51202aae0fa5c0921f673a8e4aaa32c1e236cf3bcb80"
     );
     assert_eq!(ADDRESS.parse::<TAddress>()?, address);
-    assert_eq!(ADDRESS.to_ascii_uppercase().parse::<TAddress>()?.to_string(), ADDRESS);
+    assert!(ADDRESS.to_ascii_uppercase().parse::<TAddress>().is_err());
     assert!(ADDRESS.parse::<Address<MainnetV0>>().is_err());
     assert!("aleo1wvgwnqvy46qq0zemj0k6sfp3zv0mp77rw97khvwuhac05yuwscxqmfyhwf".parse::<TAddress>().is_err());
     assert!(TAddress::from_ml_dsa_65_public_key(&PUBLIC_KEY[..1951]).is_err());
@@ -235,6 +235,39 @@ fn p521_accepts_both_s_forms_and_rejects_malformed_signatures() -> Result<()> {
     assert!(address.verify_p521_builtin_call(&public_key, b"other", &high_s).is_err());
     for malformed in [&signature[..131], &trailing, &[0; 132], &[0xff; 132], der.as_bytes()] {
         assert!(address.verify_p521_builtin_call(&public_key, CALL_BODY, malformed).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_vote_signature_vectors() -> Result<()> {
+    use snarkvm_console_account::{IdentitySignature, KemBinding, ZSigningKey};
+    // Network 1, Varuna disable, nonce 0, exclusive expiry 420. The first byte is the function tag.
+    let message = hex::decode("0c010001010000000000000000a4010000")?;
+    let ml = MlDsa65SigningKey::from_seed(&[19; 32]);
+    let mut scalar = [0; 66];
+    scalar[65] = 4;
+    let p521 = P521SigningKey::from_slice(&scalar)?;
+    // SHA-256 of the complete signature encoded independently with @noble/post-quantum and @noble/curves.
+    for (signer, binding, expected) in [
+        (
+            ZSigningKey::MlDsa65(&ml),
+            KemBinding::NONE,
+            "50e65ec6843cd3fda8d884ca972aa348adb8c76e3f5a0be9a13fb347cf78673d",
+        ),
+        (
+            ZSigningKey::P521(&p521),
+            KemBinding::public_only([9; 64]),
+            "77fc8c829eddb10ae7e7e812026ef06c644a14a6e4bb3e1f07a4a865049f98a2",
+        ),
+    ] {
+        let signature = IdentitySignature::sign_vote(signer, binding, &message)?;
+        let address = TAddress::from_signer(signer, binding);
+        assert_eq!(hex::encode(Sha256::digest(signature.to_bytes_le()?)), expected);
+        assert!(signature.verify_vote(address, &message));
+        assert!(!signature.verify_vote(address, &message[1..]));
+        assert!(!signature.verify_vote(address, &[&message[..], &[1]].concat()));
+        assert!(signature.verify_builtin(address, &message).is_err());
     }
     Ok(())
 }

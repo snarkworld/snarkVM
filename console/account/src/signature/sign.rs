@@ -46,7 +46,6 @@ impl<N: Network> Signature<N> {
     /// a signature over `Signature::builtin_message(body)`.
     pub fn sign_builtin<R: Rng + CryptoRng>(private_key: &PrivateKey<N>, body: &[u8], rng: &mut R) -> Result<Self> {
         let message = Self::builtin_message(body)?;
-        Self::ensure_message_size(&message)?;
         Self::sign_unchecked(private_key, &message, rng)
     }
 
@@ -57,6 +56,9 @@ impl<N: Network> Signature<N> {
     /// `sign_bits` and `sign_bytes` pack at most `Field::size_in_data_bits()` bits into a field, so
     /// no message they sign starts with the domain field, and `sign` refuses a message that does.
     pub fn builtin_message(body: &[u8]) -> Result<Vec<Field<N>>> {
+        // The largest legacy-paid action is a deployment freeze with 64 ML-DSA-65 endorsements.
+        const MAX_BODY_BYTES: usize = 170 + 64 * (1 + 65 + 5326);
+        ensure!(body.len() <= MAX_BODY_BYTES, "Built-in body exceeds maximum size");
         let bits = body.to_bits_le();
         let chunks = bits.chunks(Field::<N>::size_in_data_bits());
         let mut message = Vec::with_capacity(2 + chunks.len());
@@ -200,6 +202,20 @@ mod tests {
         assert_eq!(domain.to_bytes_le()?, bytes);
         // The domain field is at least 2^252, so a field that packs 252 bits is never equal to it.
         assert!(domain.to_bits_le()[252]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_builtin_message_bound() -> Result<()> {
+        let mut rng = TestRng::default();
+        let key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
+        let address = Address::try_from(&key)?;
+        let body = vec![0; 345_258];
+        let fields = Signature::<CurrentNetwork>::builtin_message(&body)?;
+        let sig = Signature::sign_builtin(&key, &body, &mut rng)?;
+        assert!(sig.verify_builtin(&address, &body)?);
+        assert!(!sig.verify(&address, &fields));
+        assert!(Signature::<CurrentNetwork>::builtin_message(&vec![0; 345_259]).is_err());
         Ok(())
     }
 

@@ -16,8 +16,7 @@
 use super::*;
 
 impl<N: Network> FromBytes for Transaction<N> {
-    /// Reads the transaction from the stream. Built-ins always verify their authorizations and IDs.
-    /// The `unchecked` flag allows other variants to trust their stored transaction IDs.
+    /// Checks transaction IDs unless reading trusted storage. The VM verifies built-in authorization at admission.
     #[inline]
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         // Read the version.
@@ -96,7 +95,13 @@ impl<N: Network> FromBytes for Transaction<N> {
             3 => {
                 let id = N::TransactionID::read_le(&mut reader)?;
                 let signed = SignedBuiltin::read_unverified(&mut reader)?;
-                let transaction = Self::from_builtin(signed).map_err(|e| error(e.to_string()))?;
+                if !unchecked {
+                    let root = *Self::builtin_tree(&signed.body).map_err(error)?.root();
+                    if *id != root {
+                        return Err(error("Built-in transaction ID mismatch"));
+                    }
+                }
+                let transaction = Self::Builtin(id, Box::new(signed));
                 (id, transaction)
             }
             4.. => return Err(error("Invalid transaction variant")),
@@ -116,7 +121,7 @@ impl<N: Network> FromBytes for Transaction<N> {
         Self::read_le_with_unchecked(reader, false)
     }
 
-    /// Reads the transaction from trusted storage. Built-ins still verify their authorizations and IDs.
+    /// Reads the transaction from trusted storage.
     #[inline]
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_with_unchecked(reader, true)

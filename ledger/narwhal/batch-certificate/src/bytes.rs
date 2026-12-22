@@ -19,13 +19,19 @@ impl<N: Network> BatchCertificate<N> {
     /// Reads the batch certificate either with or without checks on the data, decoding each
     /// compute key only if `cache` holds no earlier decode of the same bytes.
     pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
-        Self::read_le_internal(reader, unchecked, Some(cache))
+        Self::read_le_internal(reader, unchecked, false, Some(cache))
+    }
+
+    /// Defers version-2 verification until the enclosing subdag passes membership and stake checks.
+    pub fn read_for_subdag<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
+        Self::read_le_internal(reader, unchecked, true, Some(cache))
     }
 
     /// Reads the batch certificate either with or without checks on the data, through `cache` if there is one.
     fn read_le_internal<R: Read>(
         mut reader: R,
         unchecked: bool,
+        defer: bool,
         mut cache: Option<&mut ComputeKeyCache<N>>,
     ) -> IoResult<Self> {
         // Read the version.
@@ -36,10 +42,10 @@ impl<N: Network> BatchCertificate<N> {
             _ => return Err(error("Invalid batch certificate version")),
         };
 
-        // The checked v2 path also checks a legacy header if it is enclosed.
-        let unchecked = unchecked && genesis.is_none();
         let batch_header = match cache.as_deref_mut() {
-            Some(cache) => BatchHeader::read_le_with_cache_uncounted(&mut reader, unchecked, cache)?,
+            Some(cache) => {
+                BatchHeader::read_for_certificate(&mut reader, unchecked, defer && genesis.is_some(), cache)?
+            }
             None => BatchHeader::read_le_with_unchecked(&mut reader, unchecked)?,
         };
         let certificate = if let Some(genesis) = genesis {
@@ -47,7 +53,7 @@ impl<N: Network> BatchCertificate<N> {
             let mut signatures = IndexSet::with_capacity(num_signatures as usize);
             for _ in 0..num_signatures {
                 let signature = match cache.as_deref_mut() {
-                    Some(cache) => ValidatorSignature::read_le_with_cache(&mut reader, false, cache)?,
+                    Some(cache) => ValidatorSignature::read_le_with_cache(&mut reader, unchecked, cache)?,
                     None => ValidatorSignature::read_le(&mut reader)?,
                 };
                 if !signatures.insert(signature) {
@@ -55,7 +61,10 @@ impl<N: Network> BatchCertificate<N> {
                 }
             }
 
-            Self::from_transparent(batch_header, genesis, signatures, cache.as_deref()).map_err(error)?
+            if unchecked || defer {
+                return Self::from_transparent(batch_header, genesis, signatures, None, false).map_err(error);
+            }
+            Self::from_transparent(batch_header, genesis, signatures, cache.as_deref(), true).map_err(error)?
         } else {
             let signatures = Self::read_signatures(&mut reader, unchecked, cache.as_deref_mut())?;
             if unchecked {
@@ -68,7 +77,7 @@ impl<N: Network> BatchCertificate<N> {
             if let Some(signature) = certificate.batch_header().signature() {
                 cache.count_verification(&signature.compute_key());
             }
-            for signature in certificate.signatures() {
+            for signature in certificate.legacy_signatures() {
                 cache.count_verification(&signature.compute_key());
             }
         }
@@ -132,12 +141,12 @@ impl<N: Network> FromBytes for BatchCertificate<N> {
 
     /// Reads the batch certificate from the buffer.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, false, None)
+        Self::read_le_internal(reader, false, false, None)
     }
 
     /// Reads the batch certificate from the buffer.
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, true, None)
+        Self::read_le_internal(reader, true, false, None)
     }
 }
 
@@ -161,7 +170,7 @@ impl<N: Network> ToBytes for BatchCertificate<N> {
                 signature.write_le(&mut writer)?;
             }
         } else {
-            for signature in self.signatures() {
+            for signature in self.legacy_signatures() {
                 signature.write_le(&mut writer)?;
             }
         }
@@ -198,7 +207,7 @@ mod tests {
             .batch_header()
             .signature()
             .into_iter()
-            .chain(certificate.signatures())
+            .chain(certificate.legacy_signatures())
             .map(|signature| format!("{:?}", signature.compute_key()))
             .collect()
     }
@@ -272,7 +281,7 @@ mod tests {
                 BatchCertificate::<CurrentNetwork>::read_le_with_cache(&bad_response[..], false, &mut cache).is_err()
             );
         }
-        for signature in certificate.signatures() {
+        for signature in certificate.legacy_signatures() {
             assert!(!cache.has_pk_sig_table(&signature.compute_key()));
         }
         // The header passes its own checks on every read.
@@ -340,10 +349,10 @@ mod tests {
         let signatures_at = signatures_offset(&certificate);
         let count_at = signatures_at - 2;
         let count = u16::from_le_bytes([exact[count_at], exact[count_at + 1]]) as usize;
-        assert_eq!(count, certificate.signatures().count(), "offset arithmetic is wrong if this fails");
+        assert_eq!(count, certificate.legacy_signatures().count(), "offset arithmetic is wrong if this fails");
         assert!(count > 0, "a sampled certificate carries signatures");
 
-        let width = certificate.signatures().next().unwrap().to_bytes_le().unwrap().len();
+        let width = certificate.legacy_signatures().next().unwrap().to_bytes_le().unwrap().len();
         let mut padded = exact.clone();
         padded[count_at..count_at + 2].copy_from_slice(&(u16::try_from(count).unwrap() + 1).to_le_bytes());
         let first = exact[signatures_at..signatures_at + width].to_vec();

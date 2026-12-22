@@ -31,12 +31,14 @@ impl<N: Network> Serialize for BatchCertificate<N> {
                 if genesis.is_some() {
                     let signatures = self
                         .validator_signatures()
-                        .map(ToBytes::to_bytes_le)
-                        .collect::<Result<Vec<_>>>()
-                        .map_err(ser::Error::custom)?;
+                        .map(|s| match s {
+                            ValidatorSignature::Legacy(s) => s.to_string(),
+                            ValidatorSignature::Transparent(s) => s.to_string(),
+                        })
+                        .collect::<Vec<_>>();
                     state.serialize_field("signatures", &signatures)?;
                 } else {
-                    let signatures = self.signatures().collect::<Vec<_>>();
+                    let signatures = self.legacy_signatures().collect::<Vec<_>>();
                     state.serialize_field("signatures", &signatures)?;
                 }
                 state.end()
@@ -58,22 +60,22 @@ impl<'de, N: Network> Deserialize<'de> for BatchCertificate<N> {
                 }
                 let header = DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?;
                 let genesis = DeserializeExt::take_from_value::<D>(&mut value, "genesis")?;
-                let signatures: Vec<Vec<u8>> = DeserializeExt::take_from_value::<D>(&mut value, "signatures")?;
+                let signatures: Vec<String> = DeserializeExt::take_from_value::<D>(&mut value, "signatures")?;
                 if signatures.len() > Self::max_signatures() as usize {
                     return Err(de::Error::custom("Invalid number of signatures"));
                 }
                 let mut endorsements = IndexSet::with_capacity(signatures.len());
-                for bytes in &signatures {
-                    let mut bytes = bytes.as_slice();
-                    let signature = ValidatorSignature::read_le(&mut bytes).map_err(de::Error::custom)?;
-                    if !bytes.is_empty() {
-                        return Err(de::Error::custom("Trailing bytes in batch certificate signature"));
-                    }
+                for text in &signatures {
+                    let signature = if text.starts_with("sign1") {
+                        ValidatorSignature::Legacy(text.parse().map_err(de::Error::custom)?)
+                    } else {
+                        ValidatorSignature::Transparent(text.parse().map_err(de::Error::custom)?)
+                    };
                     if !endorsements.insert(signature) {
                         return Err(de::Error::custom("Duplicate signature in batch certificate"));
                     }
                 }
-                Self::from_transparent(header, genesis, endorsements, None)
+                Self::from_transparent(header, genesis, endorsements, None, true)
             } else {
                 Self::from(
                     DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?,

@@ -35,9 +35,8 @@ impl<N: Network> Serialize for BatchHeader<N> {
                 header.serialize_field("previous_certificate_ids", &self.previous_certificate_ids)?;
                 if let Some(signature) = self.signature() {
                     header.serialize_field("signature", signature)?;
-                } else {
-                    let bytes = self.signature.to_bytes_le().map_err(ser::Error::custom)?;
-                    header.serialize_field("signature", &bytes)?;
+                } else if let ValidatorSignature::Transparent(signature) = &self.signature {
+                    header.serialize_field("signature", &signature.to_string())?;
                 }
                 header.end()
             }
@@ -73,12 +72,8 @@ impl<'de, N: Network> Deserialize<'de> for BatchHeader<N> {
                     if transmissions.len() != num_transmissions || parents.len() != num_parents {
                         return Err(de::Error::custom("Duplicate ID in batch header"));
                     }
-                    let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut header, "signature")?;
-                    let mut bytes = bytes.as_slice();
-                    let signature = ValidatorSignature::read_le(&mut bytes).map_err(de::Error::custom)?;
-                    if !bytes.is_empty() {
-                        return Err(de::Error::custom("Trailing bytes in batch author signature"));
-                    }
+                    let text: String = DeserializeExt::take_from_value::<D>(&mut header, "signature")?;
+                    let signature = ValidatorSignature::Transparent(text.parse().map_err(de::Error::custom)?);
                     Self::from_transparent(
                         author,
                         genesis,

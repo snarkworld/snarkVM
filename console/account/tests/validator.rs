@@ -83,7 +83,21 @@ fn transparent_signatures_bind_role_key_and_batch_id() -> Result<()> {
     let rng = &mut TestRng::fixed(40);
     for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 264), (ml_dsa, mismatched_ml_dsa, 1, 5326)] {
         let identity = signer.identity()?;
+        let wire = identity.to_bytes_le()?;
+        let encoded = bincode::serialize(&identity)?;
+        assert_eq!(&encoded[8..], wire);
+        assert_eq!(bincode::deserialize::<ValidatorIdentity<N>>(&encoded)?, identity);
+        for tag in [2, 128, 255] {
+            let mut invalid = wire.clone();
+            invalid[0] = tag;
+            assert!(ValidatorIdentity::<N>::from_bytes_le(&invalid).is_err());
+        }
         let author_sig = signer.sign(&author, rng)?;
+        if tag == 1 {
+            let second = signer.sign(&author, rng)?;
+            assert_ne!(author_sig, second);
+            second.verify_for(&identity, &author)?;
+        }
         let endorsement_sig = signer.sign(&endorsement, rng)?;
         let peer_sig = signer.sign(&peer, rng)?;
         let client_sig = signer.sign(&client, rng)?;

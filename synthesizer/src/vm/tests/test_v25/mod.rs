@@ -37,12 +37,14 @@ fn deploy_across_v25(
 ) -> VM<CurrentNetwork, LedgerType> {
     let caller_private_key = sample_genesis_private_key();
 
-    // Initialize the VM at one less than the V25 height.
+    // Initialize the VM at the parent of the last pre-V25 block.
     let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
-    let vm = sample_vm_at_height(v25_height - 1, rng);
+    let vm = sample_vm_at_height(v25_height - 2, rng);
 
     // The deployment is aborted before V25.
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
+    let frozen = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24, false).unwrap_err();
+    assert!(frozen.to_string().contains(expected_error), "Unexpected frozen deployment error: {frozen}");
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
     assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
@@ -50,10 +52,11 @@ fn deploy_across_v25(
     assert_eq!(block.transactions().num_rejected(), 0);
     assert_eq!(block.aborted_transaction_ids().len(), 1);
     vm.add_next_block(&block).unwrap();
-    assert_eq!(vm.block_store().current_block_height(), v25_height);
+    assert_eq!(vm.block_store().current_block_height(), v25_height - 1);
 
     // The deployment is accepted at V25.
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
+    vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V25, false).unwrap();
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 1);
     assert_eq!(block.transactions().num_rejected(), 0);

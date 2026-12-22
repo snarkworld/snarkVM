@@ -385,7 +385,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             "Certificate '{}' does not name the historical committee for round {round}",
             certificate.id(),
         );
-        certificate.verify_signatures(genesis)?;
         let mut participants = HashSet::with_capacity(certificate.signers().len() + 1);
         for identity in std::iter::once(certificate.author_identity()).chain(certificate.signer_identities()) {
             ensure!(
@@ -399,7 +398,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 certificate.id(),
             );
         }
-        Self::check_certificate_quorum(certificate, committee, &participants)
+        Self::check_certificate_quorum(certificate, committee, &participants)?;
+        certificate.verify_signatures(genesis)
     }
 
     fn check_certificate_quorum(

@@ -90,12 +90,19 @@ impl<N: Network> Display for ValidatorIdentity<N> {
 
 impl<N: Network> Serialize for ValidatorIdentity<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        if serializer.is_human_readable() {
+            serializer.collect_str(self)
+        } else {
+            ToBytesSerializer::serialize_with_size_encoding(self, serializer)
+        }
     }
 }
 
 impl<'de, N: Network> Deserialize<'de> for ValidatorIdentity<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "validator identity");
+        }
         let text = String::deserialize(deserializer)?;
         if text.len() == TAddress::TEXT_LENGTH {
             text.parse().map(Self::Transparent).map_err(de::Error::custom)
@@ -185,11 +192,12 @@ impl<N: Network> ValidatorSigningKey<N> {
                 context.domain(),
                 &context.transparent_message()?,
             )?),
-            Self::MlDsa65(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign(
-                ZSigningKey::MlDsa65(key),
+            Self::MlDsa65(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign_validator_ml_dsa(
+                key,
                 *kem,
                 context.domain(),
                 &context.transparent_message()?,
+                rng,
             )?),
         })
     }

@@ -679,9 +679,21 @@ impl<N: Network> Instruction<N> {
 
     /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
     pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
-        // Each instruction that declares a type must be checked here. The other instructions declare no array type.
         match self {
             Self::Cast(instruction) => instruction.cast_type().exceeds_max_array_size(max_array_size),
+            Self::SerializeBits(instruction) => instruction.destination_type().exceeds_max_array_size(max_array_size),
+            Self::SerializeBitsRaw(instruction) => {
+                instruction.destination_type().exceeds_max_array_size(max_array_size)
+            }
+            Self::DeserializeBits(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
+            Self::DeserializeBitsRaw(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
+            _ => self.exceeds_extended_array_limit(max_array_size.max(2048)),
+        }
+    }
+
+    /// These destinations use the V14 decoder ceiling even when the V1 or V11 limit applies to casts.
+    fn exceeds_extended_array_limit(&self, max_array_size: u32) -> bool {
+        match self {
             Self::CastLossy(instruction) => instruction.cast_type().exceeds_max_array_size(max_array_size),
             Self::CallDynamic(instruction) => instruction
                 .operand_types()
@@ -691,12 +703,6 @@ impl<N: Network> Instruction<N> {
             Self::GetRecordDynamic(instruction) => {
                 instruction.destination_type().exceeds_max_array_size(max_array_size)
             }
-            Self::SerializeBits(instruction) => instruction.destination_type().exceeds_max_array_size(max_array_size),
-            Self::SerializeBitsRaw(instruction) => {
-                instruction.destination_type().exceeds_max_array_size(max_array_size)
-            }
-            Self::DeserializeBits(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
-            Self::DeserializeBitsRaw(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
             // The native hash variants declare a bit array.
             Self::HashKeccak256Native(instruction) => {
                 instruction.destination_type().exceeds_max_array_size(max_array_size)

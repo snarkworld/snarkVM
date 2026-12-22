@@ -366,9 +366,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().get_batch_certificate(certificate_id)
     }
 
-    /// Returns the delegators for a legacy validator.
-    pub fn get_delegators_for_validator(&self, validator: &Address<N>) -> Result<Vec<Address<N>>> {
-        self.get_delegators_for_identity((*validator).into())?.into_iter().map(ValidatorIdentity::legacy).collect()
+    /// Returns all delegators for the given validator.
+    pub fn get_delegators_for_validator(
+        &self,
+        validator: &(impl Copy + Into<ValidatorIdentity<N>>),
+    ) -> Result<Vec<ValidatorIdentity<N>>> {
+        self.get_delegators_for_identity((*validator).into())
     }
 
     /// Returns both kinds of delegator, excluding the validator's own bond.

@@ -58,6 +58,17 @@ impl<N: Network> BatchHeader<N> {
         unchecked: bool,
         cache: &mut ComputeKeyCache<N>,
     ) -> IoResult<Self> {
+        Self::read_for_certificate(&mut reader, unchecked, false, cache)
+    }
+
+    /// A subdag can defer identity checks until the ledger has the historical committee.
+    #[doc(hidden)]
+    pub fn read_for_certificate<R: Read>(
+        mut reader: R,
+        unchecked: bool,
+        defer: bool,
+        cache: &mut ComputeKeyCache<N>,
+    ) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
@@ -129,6 +140,23 @@ impl<N: Network> BatchHeader<N> {
 
         let batch = if let Some(genesis) = genesis {
             let signature = ValidatorSignature::read_le(&mut reader)?;
+            if unchecked || defer {
+                Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids).map_err(io_error)?;
+                if signature.identity().map_err(io_error)? != author {
+                    return Err(error("Invalid batch author identity"));
+                }
+                return Ok(Self {
+                    author,
+                    batch_id,
+                    round,
+                    timestamp,
+                    committee_id,
+                    transmission_ids,
+                    previous_certificate_ids,
+                    signature,
+                    genesis: Some(genesis),
+                });
+            }
             Self::from_transparent(
                 author,
                 genesis,

@@ -262,7 +262,12 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
         // Struct and array construction preserves the address type of every element.
         if !matches!(
             self.cast_type,
-            CastType::Plaintext(PlaintextType::Struct(_) | PlaintextType::ExternalStruct(_) | PlaintextType::Array(_))
+            CastType::Plaintext(
+                PlaintextType::Literal(LiteralType::Address)
+                    | PlaintextType::Struct(_)
+                    | PlaintextType::ExternalStruct(_)
+                    | PlaintextType::Array(_)
+            )
         ) {
             ensure!(!inputs.iter().any(Value::contains_identity), "Cannot convert a new identity");
         }
@@ -670,7 +675,12 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
         // Struct and array construction preserves the address type of every element.
         if !matches!(
             self.cast_type,
-            CastType::Plaintext(PlaintextType::Struct(_) | PlaintextType::ExternalStruct(_) | PlaintextType::Array(_))
+            CastType::Plaintext(
+                PlaintextType::Literal(LiteralType::Address)
+                    | PlaintextType::Struct(_)
+                    | PlaintextType::ExternalStruct(_)
+                    | PlaintextType::Array(_)
+            )
         ) {
             ensure!(!inputs.iter().any(Value::contains_identity), "Cannot convert a new identity");
         }

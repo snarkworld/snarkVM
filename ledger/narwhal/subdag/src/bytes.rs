@@ -61,7 +61,7 @@ impl<N: Network> Subdag<N> {
             // Read the certificates.
             let mut certificates = IndexSet::with_capacity(num_certificates as usize);
             for _ in 0..num_certificates {
-                let cert = BatchCertificate::read_le_with_cache(&mut reader, unchecked, cache)?;
+                let cert = BatchCertificate::read_for_subdag(&mut reader, unchecked, cache)?;
                 typed |= cert.genesis_hash().is_some();
                 certificates.insert(cert);
             }

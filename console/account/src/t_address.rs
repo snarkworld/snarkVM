@@ -183,6 +183,7 @@ impl KemBinding {
         Self(personalized(Self::RECEIVE_DOMAIN, &[&[0], &tag]))
     }
 
+    /// Wraps a wallet-supplied receive hash without validating a receiving bundle.
     pub fn ml_kem_768(digest: [u8; 64]) -> Self {
         Self(digest)
     }
@@ -308,6 +309,7 @@ impl FromStr for TAddress {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
+        ensure!(text.bytes().all(|b| !b.is_ascii_uppercase()), "Expected a lowercase identity");
         ensure!(text.len() == T_ADDRESS_TEXT_LENGTH, "Expected a {T_ADDRESS_TEXT_LENGTH}-character t-address");
         let checked = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(text)?;
         ensure!(checked.hrp() == HRP, "Invalid t-address prefix");
@@ -392,17 +394,36 @@ impl IdentitySignature {
         &self.0
     }
 
+    pub(super) fn sign_validator_ml_dsa<R: crate::Rng + crate::CryptoRng>(
+        key: &MlDsa65SigningKey,
+        kem: KemBinding,
+        domain: &[u8; 16],
+        message: &[u8],
+        rng: &mut R,
+    ) -> Result<Self> {
+        let address = TAddress::from_signer(ZSigningKey::MlDsa65(key), kem);
+        let digest = personalized(domain, &[address.as_bytes(), message]);
+        let signature = key
+            .0
+            .expanded_key()
+            .sign_randomized(&digest, &[], rng)
+            .map_err(|_| anyhow!("Failed to sign validator message"))?;
+        let bytes = [&[ML_DSA_65][..], &key.public_key(), kem.as_bytes(), signature.encode().as_slice()].concat();
+        Ok(Self(bytes.into_boxed_slice()))
+    }
+
     pub fn is_ml_dsa_65(&self) -> bool {
         self.0[0] == ML_DSA_65
     }
 
     fn parts(&self) -> (&[u8], KemBinding, &[u8]) {
         let (key, tail) = self.0[1..].split_at(if self.is_ml_dsa_65() { 1952 } else { 67 });
+        // Both constructors and the decoder enforce a 64-byte binding between the key and signature.
         let (kem, sig) = tail.split_first_chunk::<64>().expect("Identity signatures have a fixed-size KEM binding");
         (key, KemBinding(*kem), sig)
     }
 
-    /// Vote fields include the ARC-53 domain in their member names.
+    /// Signs the function tag and the compact vote bytes under the identity vote domain.
     pub fn sign_vote(key: ZSigningKey<'_>, kem: KemBinding, fields: &[u8]) -> Result<Self> {
         Self::sign(key, kem, b"Aleo_Sig_VoteMsg", fields)
     }

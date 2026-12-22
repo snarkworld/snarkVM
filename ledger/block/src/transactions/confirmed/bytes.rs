@@ -29,13 +29,16 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
             _ => None,
         };
         let count = usize::from(NumFinalizeSize::read_le(&mut reader)?);
-        let limit = match variant {
-            4 => *Self::accepted_builtin_operation_count(&transaction).map_err(error)?.end(),
-            5 => 1,
-            _ => N::MAX_COMMANDS,
-        };
-        if count > limit {
-            return Err(error(format!("Too many confirmed transaction finalize operations ({count} > {limit})")));
+        match variant {
+            4 => Self::check_builtin_operation_count(&transaction, count).map_err(error)?,
+            5 if count != 1 => return Err(error("Expected one built-in fee debit")),
+            _ if count > N::MAX_COMMANDS => {
+                return Err(error(format!(
+                    "Too many confirmed transaction finalize operations ({count} > {})",
+                    N::MAX_COMMANDS
+                )));
+            }
+            _ => {}
         }
         let finalize = (0..count).map(|_| FromBytes::read_le(&mut reader)).collect::<IoResult<Vec<_>>>()?;
         match (variant, rejected) {

@@ -76,7 +76,7 @@ constructor:
 fn test_array_declared_in_finalize_is_rejected_before_v25() {
     let rng = &mut TestRng::default();
     let caller_private_key = sample_genesis_private_key();
-    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 1, rng);
+    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 2, rng);
 
     for (index, command) in [
         "get.dynamic r0 r0 r0[r0] into r1 as [u8; 2049u32];",
@@ -104,6 +104,8 @@ constructor:
         ))
         .unwrap();
         let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng).unwrap();
+        let frozen = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24, false).unwrap_err();
+        assert!(frozen.to_string().contains(ERROR), "Unexpected frozen deployment error: {frozen}");
         let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
         assert!(error.to_string().contains(ERROR), "Unexpected error for '{command}': {error}");
     }

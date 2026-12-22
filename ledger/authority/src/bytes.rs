@@ -93,7 +93,7 @@ mod tests {
                 .values()
                 .flatten()
                 .flat_map(|certificate| {
-                    certificate.batch_header().signature().into_iter().chain(certificate.signatures())
+                    certificate.batch_header().signature().into_iter().chain(certificate.legacy_signatures())
                 })
                 .map(debug)
                 .collect(),

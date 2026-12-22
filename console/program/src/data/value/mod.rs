@@ -52,7 +52,10 @@ impl<N: Network> Value<N> {
         };
         match self {
             Self::Plaintext(p) => p.contains_identity(),
-            Self::Record(r) => r.data().values().any(check_entry),
+            Self::Record(r) => {
+                matches!(r.owner(), crate::Owner::Private(owner) if owner.contains_identity())
+                    || r.data().values().any(check_entry)
+            }
             Self::DynamicRecord(r) => r.data().iter().any(|data| data.values().any(check_entry)),
             Self::Future(f) => f.contains_identity(),
             Self::DynamicFuture(f) => f.arguments().iter().flatten().any(Argument::contains_identity),

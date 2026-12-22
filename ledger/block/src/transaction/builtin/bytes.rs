@@ -211,9 +211,7 @@ impl<N: Network> SignedBuiltin<N> {
 
 impl<N: Network> FromBytes for SignedBuiltin<N> {
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
-        let signed = Self::read_unverified(reader)?;
-        signed.verify().map_err(|e| error(e.to_string()))?;
-        Ok(signed)
+        Self::read_unverified(reader)
     }
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {

@@ -177,7 +177,8 @@ impl<N: Network> Subdag<N> {
         Ok(())
     }
 
-    fn has_typed_certificate(&self) -> bool {
+    /// Returns whether this subdag requires version-2 consensus support.
+    pub fn has_typed_certificate(&self) -> bool {
         self.certificates().any(|certificate| certificate.genesis_hash().is_some())
     }
 

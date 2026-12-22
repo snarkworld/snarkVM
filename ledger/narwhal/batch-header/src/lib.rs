@@ -276,6 +276,7 @@ impl<N: Network> BatchHeader<N> {
         Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
         let author = key.identity()?;
         let batch_preimage = Self::encode_batch_contents(
+            Some(genesis),
             author,
             round,
             timestamp,
@@ -312,6 +313,7 @@ impl<N: Network> BatchHeader<N> {
         ensure!(signature.as_legacy().is_none(), "Invalid transparent batch author signature");
         Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
         let batch_preimage = Self::encode_batch_contents(
+            Some(genesis),
             author,
             round,
             timestamp,

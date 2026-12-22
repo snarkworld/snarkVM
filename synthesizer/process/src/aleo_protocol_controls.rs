@@ -344,6 +344,29 @@ pub struct FreezeWindow {
 }
 
 impl FreezeWindow {
+    /// Computes the next state from the signed action and the window at its own control key.
+    pub fn apply_vote(self, vote: &snarkvm_ledger_block::ProofSwitchVote, height: u32) -> Result<Self> {
+        use snarkvm_ledger_block::ProofSwitchVote;
+        vote.validate()?;
+        let active = self.is_policy_active_at(height);
+        match vote.action {
+            ProofSwitchVote::ACTION_DISABLE if !active => Ok(Self {
+                start: height.checked_add(1).ok_or_else(|| anyhow!("Proof switch height overflow"))?,
+                end: u32::MAX,
+            }),
+            ProofSwitchVote::ACTION_FREEZE => Ok(Self {
+                start: if active {
+                    self.start
+                } else {
+                    height.checked_add(FREEZE_DELAY).ok_or_else(|| anyhow!("Freeze start overflow"))?
+                },
+                end: height.checked_add(MAX_FREEZE_BLOCKS).ok_or_else(|| anyhow!("Freeze end overflow"))?,
+            }),
+            ProofSwitchVote::ACTION_ENABLE | ProofSwitchVote::ACTION_THAW if active => Ok(Self::default()),
+            _ => bail!("Vote would not change the control"),
+        }
+    }
+
     /// Parses the freeze window from the mapping value.
     pub fn from_value<N: Network>(value: &Value<N>) -> Result<Self> {
         let Value::Plaintext(Plaintext::Struct(members, _)) = value else {

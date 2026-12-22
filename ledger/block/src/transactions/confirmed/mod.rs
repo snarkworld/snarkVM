@@ -145,22 +145,23 @@ impl<N: Network> ConfirmedTransaction<N> {
         transaction: Transaction<N>,
         operations: Vec<FinalizeOperation<N>>,
     ) -> Result<Self> {
-        let count = Self::accepted_builtin_operation_count(&transaction)?;
-        ensure!(count.contains(&operations.len()), "Invalid number of built-in finalize operations");
+        Self::check_builtin_operation_count(&transaction, operations.len())?;
         ensure!(operations.iter().all(Self::is_balance_write), "Invalid built-in finalize operation");
         Ok(Self::AcceptedBuiltin(index, transaction, operations))
     }
 
-    fn accepted_builtin_operation_count(transaction: &Transaction<N>) -> Result<std::ops::RangeInclusive<usize>> {
+    fn check_builtin_operation_count(transaction: &Transaction<N>, count: usize) -> Result<()> {
         let Transaction::Builtin(_, call) = transaction else { bail!("Expected a built-in transaction") };
-        Ok(match call.body.action {
-            BuiltinAction::Transfer { .. } | BuiltinAction::ProtocolVote(_) => 3..=3,
-            BuiltinAction::BondValidator { .. } => 5..=7,
-            BuiltinAction::BondPublic { .. } => 4..=6,
-            BuiltinAction::UnbondPublic { .. } => 4..=10,
-            BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
-            BuiltinAction::SetValidatorState { .. } => 2..=2,
-        })
+        let valid = match call.body.action {
+            BuiltinAction::Transfer { .. } | BuiltinAction::ProtocolVote(_) => count == 3,
+            BuiltinAction::BondValidator { .. } => matches!(count, 5 | 7),
+            BuiltinAction::BondPublic { .. } => matches!(count, 4 | 6),
+            BuiltinAction::UnbondPublic { .. } => (4..=10).contains(&count),
+            BuiltinAction::ClaimUnbondPublic { .. } => matches!(count, 3 | 4),
+            BuiltinAction::SetValidatorState { .. } => count == 2,
+        };
+        ensure!(valid, "Invalid number of built-in finalize operations");
+        Ok(())
     }
 
     /// Records the original intent and its single fee debit after the action fails.
@@ -170,7 +171,10 @@ impl<N: Network> ConfirmedTransaction<N> {
         operations: Vec<FinalizeOperation<N>>,
     ) -> Result<Self> {
         ensure!(matches!(transaction, Transaction::Builtin(..)), "Expected a built-in transaction");
-        ensure!(operations.len() == 1 && Self::is_balance_write(&operations[0]), "Expected one built-in fee debit");
+        ensure!(
+            matches!(operations.as_slice(), [FinalizeOperation::UpdateKeyValue(..)]),
+            "Expected one built-in fee debit"
+        );
         Ok(Self::RejectedBuiltin(index, transaction, operations))
     }
 

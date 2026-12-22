@@ -36,13 +36,13 @@ use console::{
 
 const CALL_VERSION: u8 = 1;
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
-// ARC-53 built-ins use fixed compute charges. Storage accounts for the signed wire size.
-const TRANSFER_PUBLIC_FINALIZE_COST: u64 = 1_305;
-const BOND_VALIDATOR_FINALIZE_COST: u64 = 4_702;
-const BOND_PUBLIC_FINALIZE_COST: u64 = 4_102;
-const UNBOND_PUBLIC_FINALIZE_COST: u64 = 9_397;
-const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_735;
-const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 714;
+// V25 compute charges match the credits finalize costs. Storage accounts for the signed wire size.
+const TRANSFER_PUBLIC_FINALIZE_COST: u64 = 1_596;
+const BOND_VALIDATOR_FINALIZE_COST: u64 = 5_943;
+const BOND_PUBLIC_FINALIZE_COST: u64 = 5_211;
+const UNBOND_PUBLIC_FINALIZE_COST: u64 = 11_245;
+const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_920;
+const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 859;
 const OPERATION_COST: u64 = 1_000;
 const LEGACY_AUTH: u8 = 0;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
@@ -176,8 +176,18 @@ impl<N: Network> BuiltinBody<N> {
     pub fn finalize_cost(&self) -> Result<u64> {
         let compute = match &self.action {
             BuiltinAction::ProtocolVote(vote) => {
-                let entry = 67_490;
-                (24_820 + entry * vote.entries.len() as u64) / N::ARC_0005_COMPUTE_DISCOUNT
+                use console::account::ValidatorSignature;
+                vote.check_entries()?;
+                let verification: u64 = vote
+                    .entries
+                    .iter()
+                    .map(|(_, signature)| match signature {
+                        ValidatorSignature::Legacy(_) => 67_490,
+                        ValidatorSignature::Transparent(signature) if signature.is_ml_dsa_65() => 115_000,
+                        ValidatorSignature::Transparent(_) => 540_000,
+                    })
+                    .sum();
+                (24_820 + verification) / N::ARC_0005_COMPUTE_DISCOUNT
             }
             _ => 0,
         };
@@ -283,7 +293,7 @@ impl<N: Network> SignedBuiltin<N> {
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {
                 ensure!(
-                    signature.verify(&address, &Signature::builtin_message(&self.body.to_bytes_le()?)?),
+                    signature.verify_builtin(&address, &self.body.to_bytes_le()?)?,
                     "Invalid legacy built-in signature"
                 );
                 Ok(())

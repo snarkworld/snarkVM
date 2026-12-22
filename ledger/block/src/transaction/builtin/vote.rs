@@ -96,7 +96,7 @@ pub struct ProofSwitchVote {
     pub network_id: u16,
     /// The proof system the vote disables or enables.
     pub system: ProofSystem,
-    /// [`ProofSwitchVote::ACTION_DISABLE`] or [`ProofSwitchVote::ACTION_ENABLE`].
+    /// A proof switch or deployment control action.
     pub action: u8,
     /// The system's current `nonce[k]`.
     pub nonce: u64,
@@ -109,6 +109,10 @@ impl ProofSwitchVote {
     pub const ACTION_DISABLE: u8 = 1;
     /// The `action` that restores the acceptance of the system's proofs.
     pub const ACTION_ENABLE: u8 = 2;
+    /// Freezes deployments for the ARC-48 maximum duration.
+    pub const ACTION_FREEZE: u8 = 3;
+    /// Clears the pending or active deployment freeze.
+    pub const ACTION_THAW: u8 = 4;
     /// The members of the vote message, in order.
     pub const MEMBERS: [&'static str; 6] = ["aleo_proof_switch", "network_id", "system", "action", "nonce", "expires"];
     /// The number of fields that [`ProofSwitchVote::to_fields`] returns. Every member has a fixed size, so
@@ -172,26 +176,37 @@ impl ProofSwitchVote {
         Value::<N>::from_str(&self.literal())?.to_fields()
     }
 
-    /// The identity signing message is the five ARC-53 fields, each in 32 little-endian bytes.
-    /// The compact argument with a numeric system key belongs only to the transaction body.
-    pub fn signing_bytes<N: Network>(&self) -> Result<Vec<u8>> {
-        let fields = self.to_fields::<N>()?;
-        Self::encode_fields(&fields)
+    /// The identity vote transcript is the function tag and the 16-byte argument, without the entry count.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut message = Vec::with_capacity(17);
+        message.push(BuiltinFunction::ProtocolVote as u8);
+        self.write_vote(&mut message)?;
+        Ok(message)
     }
 
-    fn encode_fields<N: Network>(fields: &[Field<N>]) -> Result<Vec<u8>> {
-        ensure!(fields.len() == Self::NUM_FIELDS, "Invalid protocol vote field count");
-        fields.to_bytes_le()
+    fn write_vote<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.network_id.write_le(&mut writer)?;
+        self.system.control_key().write_le(&mut writer)?;
+        self.action.write_le(&mut writer)?;
+        self.nonce.write_le(&mut writer)?;
+        self.expires.write_le(writer)
     }
 
-    /// Checks the action: a disable or an enable. Other values are reserved.
+    /// Returns the mapping key for the control that this action changes.
+    pub const fn control_key(&self) -> u8 {
+        match self.action {
+            Self::ACTION_FREEZE | Self::ACTION_THAW => 0,
+            _ => self.system.control_key(),
+        }
+    }
+
+    /// Checks the action and the system it addresses.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.action == Self::ACTION_DISABLE || self.action == Self::ACTION_ENABLE,
-            "Unknown proof switch action {}",
-            self.action
-        );
-        Ok(())
+        match self.action {
+            Self::ACTION_ENABLE | Self::ACTION_DISABLE => Ok(()),
+            Self::ACTION_FREEZE | Self::ACTION_THAW if self.system == ProofSystem::Varuna => Ok(()),
+            _ => bail!("Unknown protocol vote action {}", self.action),
+        }
     }
 
     /// Returns `true` if the vote stops the acceptance of the system's proofs.
@@ -238,7 +253,7 @@ impl<N: Network> ProtocolVote<N> {
     /// The vote struct member names separate the signed fields from other messages.
     pub fn verify_signatures(&self) -> Result<bool> {
         let fields = self.vote.to_fields::<N>()?;
-        let bytes = ProofSwitchVote::encode_fields(&fields)?;
+        let bytes = self.vote.signing_bytes()?;
         Ok(self.entries.iter().all(|(address, sig)| match (address, sig) {
             (ValidatorIdentity::Legacy(a), ValidatorSignature::Legacy(s)) => s.verify(a, &fields),
             (ValidatorIdentity::Transparent(a), ValidatorSignature::Transparent(s)) => s.verify_vote(*a, &bytes),
@@ -248,12 +263,7 @@ impl<N: Network> ProtocolVote<N> {
 
     /// Writes the vote message and the entries. The system is written as its control key.
     pub(super) fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        let ProofSwitchVote { network_id, system, action, nonce, expires } = self.vote;
-        network_id.write_le(&mut writer)?;
-        system.control_key().write_le(&mut writer)?;
-        action.write_le(&mut writer)?;
-        nonce.write_le(&mut writer)?;
-        expires.write_le(&mut writer)?;
+        self.vote.write_vote(&mut writer)?;
         // The count fits a byte: `new` and `read_arguments` cap it at `MAX_PROTOCOL_VOTE_ENTRIES`.
         u8::try_from(self.entries.len()).map_err(error)?.write_le(&mut writer)?;
         for (address, signature) in &self.entries {
@@ -402,8 +412,12 @@ mod tests {
             assert!(ProofSwitchVote::parse::<CurrentNetwork>(message).is_err(), "{message}");
         }
 
-        // Only the disable and enable actions are valid; 0, 3 and 4 are refused.
-        for action in [0, 3, 4, u8::MAX] {
+        for action in [3, 4] {
+            let freeze = ProofSwitchVote { action, ..vote };
+            assert!(freeze.validate().is_ok());
+            assert_eq!(freeze.control_key(), 0);
+        }
+        for action in [0, 5, u8::MAX] {
             assert!(ProofSwitchVote { action, ..vote }.validate().is_err(), "action {action}");
         }
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..vote };

@@ -33,7 +33,27 @@ fn run_check_at_v20_with_imports(imports: &[&str], program_text: &str) -> Result
     let program = Program::<CurrentNetwork>::from_str(program_text).unwrap();
     let stack = Stack::new(vm.process(), &program).unwrap();
     let max_bits = CurrentNetwork::LATEST_MAX_PLAINTEXT_TYPE_SIZE_IN_BITS();
-    check_program_plaintext_sizes(&program, &stack, max_bits)
+    check_program_plaintext_sizes(&program, &stack, max_bits, false)
+}
+
+#[test]
+fn test_v25_address_member_encoding() -> Result<()> {
+    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)? - 1, &mut TestRng::default());
+    for length in [116, 117, 200] {
+        let program = Program::<CurrentNetwork>::from_str(&format!(
+            "program owners.aleo;
+            struct recipients:
+                accounts as [address; {length}u32];
+            function echo:
+                input r0 as field.public;
+                output r0 as field.public;"
+        ))?;
+        let stack = Stack::new(vm.process(), &program)?;
+        let max_bits = CurrentNetwork::LATEST_MAX_PLAINTEXT_TYPE_SIZE_IN_BITS();
+        check_program_plaintext_sizes(&program, &stack, max_bits, false)?;
+        assert_eq!(check_program_plaintext_sizes(&program, &stack, max_bits, true).is_ok(), length == 116);
+    }
+    Ok(())
 }
 
 /// Builds a VM advanced to V20 height and runs `check_program_plaintext_sizes`

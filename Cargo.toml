@@ -418,6 +418,30 @@ features = ["backtrace"]
 [workspace.dependencies.bincode]
 version = "1.3.3"
 
+[workspace.dependencies.blake2]
+version = "=0.11.0"
+features = [ "zeroize" ]
+
+[workspace.dependencies.ecdsa]
+version = "=0.17.1"
+default-features = false
+
+[workspace.dependencies.elliptic-curve]
+version = "=0.14.3"
+default-features = false
+
+[workspace.dependencies.module-lattice]
+version = "=0.2.7"
+default-features = false
+
+[workspace.dependencies.primefield]
+version = "=0.14.0"
+default-features = false
+
+[workspace.dependencies.primeorder]
+version = "=0.14.0"
+default-features = false
+
 [workspace.dependencies.blake2s_simd]
 version = "1.0"
 

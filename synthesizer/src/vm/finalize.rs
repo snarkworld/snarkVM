@@ -646,11 +646,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
                 // An aborted built-in does not consume the block's compute budget.
                 if let Transaction::Builtin(id, signed) = &transaction {
-                    let failure = if Self::ensure_builtin_active(signed, state.block_height()).is_err() {
+                    let failure = if !builtin_ids.insert(*id) {
+                        Some("Duplicate built-in transaction ID")
+                    } else if Self::ensure_builtin_active(signed, state.block_height()).is_err() {
                         Some("Built-in action is inactive at this height")
-                    } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())?
-                        || builtin_ids.contains(id)
-                    {
+                    } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())? {
                         Some("Duplicate built-in transaction ID")
                     } else if !self.can_pay_builtin_fee(signed).map_err(|e| e.to_string())? {
                         Some("Insufficient public fee balance")
@@ -883,7 +883,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             }
                         }
                     }
-                    Transaction::Builtin(id, signed) => {
+                    Transaction::Builtin(_, signed) => {
                         let confirmed = match self
                             .finalize_builtin_with_committee(signed, state, &mut vote_committee)
                             .map_err(|e| e.to_string())?
@@ -901,7 +901,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 ])
                             }
                         };
-                        builtin_ids.insert(*id);
                         confirmed.map_err(|e| e.to_string())
                     }
                     // There are no finalize operations here.
@@ -1601,7 +1600,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
+        let mut builtin_ids = HashSet::new();
         for transaction in transactions.iter() {
+            // A subdag assigns the intent to its first transmission, including an aborted one.
+            if let Transaction::Builtin(id, _) = transaction
+                && !builtin_ids.insert(*id)
+            {
+                aborted_transactions.push((*transaction, "Duplicate built-in transaction ID".to_string()));
+                continue;
+            }
             match self.should_abort_transaction(
                 transaction,
                 &candidate_transaction_details,
