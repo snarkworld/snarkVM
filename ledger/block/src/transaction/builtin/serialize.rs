@@ -249,7 +249,7 @@ impl<N: Network> BuiltinAction<N> {
                                 ValidatorIdentity::Legacy(a),
                                 ValidatorSignature::Legacy(signature.parse().map_err(de::Error::custom)?),
                             ),
-                            (1, BuiltinAddress::Transparent(a)) if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => (
+                            (1, BuiltinAddress::Transparent(a)) => (
                                 ValidatorIdentity::Transparent(a),
                                 ValidatorSignature::Transparent(signature.parse().map_err(de::Error::custom)?),
                             ),

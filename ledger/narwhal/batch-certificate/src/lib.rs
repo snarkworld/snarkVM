@@ -98,7 +98,6 @@ impl<N: Network> BatchCertificate<N> {
         signatures: IndexSet<ValidatorSignature<N>>,
         cache: Option<&ComputeKeyCache<N>>,
     ) -> Result<Self> {
-        ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent certificates are not enabled");
         ensure!(!signatures.is_empty(), "Batch certificate must contain signatures");
         ensure!(signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
         ensure!(
@@ -591,7 +590,6 @@ mod validator_tests {
         let keys = signing_keys()?;
         let genesis = Field::<N>::from_u64(11).into();
         let committee_id = Field::from_u64(17);
-        let devnet = N::CREDITS_T_STAKING_HEIGHT.is_some();
         for (author_index, author) in keys[..3].iter().enumerate() {
             let header = BatchHeader::new_with_signer(
                 author,
@@ -603,19 +601,12 @@ mod validator_tests {
                 IndexSet::new(),
                 rng,
             );
-            if !devnet && author_index != 0 {
-                assert!(header.is_err());
-                continue;
-            }
             let header = header?;
             assert_eq!(header.author_identity(), author.identity()?);
             assert_eq!(header.to_bytes_le()?[0], if author_index == 0 { 1 } else { 2 });
             let same_scheme = &keys[author_index + 3..=author_index + 3];
             let all_schemes = &keys[3..];
             for voters in [same_scheme, all_schemes] {
-                if !devnet && voters.len() != 1 {
-                    continue;
-                }
                 let endorsements =
                     voters.iter().map(|key| header.sign_endorsement(key, genesis, rng)).collect::<Result<Vec<_>>>()?;
                 let certificate =
@@ -654,11 +645,6 @@ mod validator_tests {
 
     #[test]
     fn test_validator_certificate_rejects_invalid_votes_and_wire_data() -> Result<()> {
-        if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-            assert!(BatchHeader::<N>::read_le(&[2u8][..]).is_err());
-            assert!(BatchCertificate::<N>::read_le_unchecked(&[2u8][..]).is_err());
-            return Ok(());
-        }
         let rng = &mut TestRng::fixed(76);
         let [legacy, p521, ml_dsa, _, _, _] = signing_keys()?;
         let genesis = Field::<N>::from_u64(19).into();

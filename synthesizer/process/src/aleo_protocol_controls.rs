@@ -330,7 +330,7 @@ pub fn is_deployment_freeze_enforced<N: Network>(block_height: u32) -> bool {
 
 /// Returns `true` if the proof switch is enforced at the given block height.
 pub fn is_proof_switch_enforced<N: Network>(block_height: u32) -> bool {
-    N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version.prices_identities())
+    N::identities_active(block_height)
 }
 
 /// The value of `aleo_protocol_controls.aleo/freeze[key]`: the deployment freeze under

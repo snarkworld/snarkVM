@@ -21,7 +21,6 @@ use ml_kem::{
     KeyExport,
     ml_kem_768::{DecapsulationKey, EncapsulationKey},
 };
-use std::collections::BTreeMap;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -37,6 +36,8 @@ use crate::{
     IoResult,
     KemBinding,
     LongBech32m,
+    MlDsa65SigningKey,
+    P521SigningKey,
     Read,
     Result,
     Rng,
@@ -51,6 +52,7 @@ use crate::{
     de,
     ensure,
     fmt,
+    p521_builtin_public_key,
     t_address::{ML_DSA_65, ML_DSA_65_PUBLIC_KEY_BYTES, P521, parse_p521_public_key},
 };
 
@@ -59,7 +61,7 @@ const ML_KEM_768: u8 = 1;
 const VIEW_KEY_BYTES: usize = 1184;
 
 /// The wallet key for decrypting incoming notes and tracking their serial numbers.
-pub struct ZViewKey(pub(crate) DecapsulationKey, Option<Zeroizing<[u8; 64]>>);
+pub struct ZViewKey(DecapsulationKey, Option<Zeroizing<[u8; 64]>>);
 
 impl ZViewKey {
     pub const SERIAL_DOMAIN: &'static [u8; 16] = b"Aleo_Id_NkCommit";
@@ -143,16 +145,6 @@ impl ZAddress {
         self.kem
     }
 
-    pub(crate) fn check_p521(&self, key: &[u8; 67]) -> Result<()> {
-        ensure!(self.spend == TAddress::spend_hash(P521, key), "Unexpected P-521 spend key");
-        Ok(())
-    }
-
-    pub(crate) fn check_ml_dsa_65(&self, key: &[u8; ML_DSA_65_PUBLIC_KEY_BYTES]) -> Result<()> {
-        ensure!(self.spend == TAddress::spend_hash(ML_DSA_65, key), "Unexpected ML-DSA-65 spend key");
-        Ok(())
-    }
-
     fn new(spend: [u8; 64], view: [u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Result<Self> {
         let kem = KemBinding::from_receiving_keys(&view, serial);
         let address = Self { identity: TAddress::from_spend(&spend, kem), kem, spend, serial, view };
@@ -164,7 +156,7 @@ impl ZAddress {
         self.serial
     }
 
-    pub(crate) fn encapsulation_key(&self) -> Result<EncapsulationKey> {
+    fn encapsulation_key(&self) -> Result<EncapsulationKey> {
         EncapsulationKey::new((&self.view).into()).map_err(|_| anyhow!("Invalid ML-KEM-768 encapsulation key"))
     }
 
@@ -256,26 +248,32 @@ impl<'de> Deserialize<'de> for ZAddress {
     }
 }
 
-/// Request-local public delivery material. Only the identity is a program value.
-#[derive(Default)]
-pub struct DeliveryKeys(BTreeMap<TAddress, ZAddress>);
-
-impl DeliveryKeys {
-    pub fn insert(&mut self, address: ZAddress) -> Result<TAddress> {
-        let id = address.identity();
-        ensure!(self.0.get(&id).is_none_or(|old| old == &address), "Conflicting delivery address");
-        self.0.insert(id, address);
-        Ok(id)
-    }
-
-    pub fn resolve(&self, owner: TAddress) -> Result<&ZAddress> {
-        self.0.get(&owner).ok_or_else(|| anyhow!("Missing encryption key for record owner"))
-    }
-}
-
 impl KemBinding {
     /// The receiving hash commits to the serial commitment followed by the full ML-KEM key.
     pub fn from_receiving_keys(ek: &[u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Self {
         Self::ml_kem_768(crate::t_address::personalized(Self::RECEIVE_DOMAIN, &[&[ML_KEM_768], &serial, ek]))
+    }
+}
+
+/// Signing credential for a short identity with or without receiving keys.
+#[derive(Clone, Copy)]
+pub enum ZSigningKey<'a> {
+    P521(&'a P521SigningKey),
+    MlDsa65(&'a MlDsa65SigningKey),
+}
+
+impl ZSigningKey<'_> {
+    /// Derives a private destination from independent spend and view keys.
+    pub fn address(&self, view: &ZViewKey) -> Result<ZAddress> {
+        match self {
+            Self::P521(key) => ZAddress::from_p521_public_key(
+                &p521_builtin_public_key(key),
+                &view.public_key(),
+                view.serial_commitment()?,
+            ),
+            Self::MlDsa65(key) => {
+                ZAddress::from_ml_dsa_65_public_key(&key.public_key(), &view.public_key(), view.serial_commitment()?)
+            }
+        }
     }
 }

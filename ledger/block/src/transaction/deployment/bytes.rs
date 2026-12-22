@@ -23,7 +23,6 @@ impl<N: Network> FromBytes for Deployment<N> {
             1 => DeploymentVersion::V1,
             2 => DeploymentVersion::V2,
             3 => DeploymentVersion::V3,
-            4 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => DeploymentVersion::V4,
             version => return Err(error(format!("Invalid deployment version: {version}"))),
         };
 
@@ -54,10 +53,10 @@ impl<N: Network> FromBytes for Deployment<N> {
             verifying_keys.push((identifier, (verifying_key, certificate)));
         }
 
-        // If the deployment version is V2 or later, read the program checksum and verify it.
+        // If the deployment version is V2 or V3, read the program checksum and verify it.
         let program_checksum = match version {
             DeploymentVersion::V1 => None,
-            DeploymentVersion::V2 | DeploymentVersion::V3 | DeploymentVersion::V4 => {
+            DeploymentVersion::V2 | DeploymentVersion::V3 => {
                 // Read the program checksum.
                 let bytes: [u8; 32] = FromBytes::read_le(&mut reader)?;
                 let checksum = bytes.map(U8::new);
@@ -72,10 +71,10 @@ impl<N: Network> FromBytes for Deployment<N> {
                 Some(checksum)
             }
         };
-        // If the deployment version is V2, read the legacy program owner.
+        // If the deployment version is V2, read the program owner.
         // Note: V3 (amendments) do not have a program owner.
         let program_owner = match version {
-            DeploymentVersion::V1 | DeploymentVersion::V3 | DeploymentVersion::V4 => None,
+            DeploymentVersion::V1 | DeploymentVersion::V3 => None,
             DeploymentVersion::V2 => {
                 // Read the program owner.
                 let owner = Address::<N>::read_le(&mut reader)?;
@@ -83,16 +82,8 @@ impl<N: Network> FromBytes for Deployment<N> {
             }
         };
 
-        let signer = if version == DeploymentVersion::V4 {
-            if u8::read_le(&mut reader)? != 1 {
-                return Err(error("Expected a new identity for the deployment owner"));
-            }
-            Some(TAddress::read_le(&mut reader)?)
-        } else {
-            None
-        };
+        // Return the deployment.
         Self::new(edition, program, verifying_keys, program_checksum, program_owner)
-            .and_then(|d| d.with_identity_owner(signer))
             .map_err(|err| error(format!("{err}")))
     }
 
@@ -130,17 +121,18 @@ impl<N: Network> ToBytes for Deployment<N> {
             // Write the certificate.
             certificate.write_le(&mut writer)?;
         }
-        if let Some(checksum) = &self.program_checksum {
-            for byte in checksum {
+        // If the deployment version is V2 or V3, write the program checksum.
+        // Note: The unwrap is safe because `Deployment::version` only returns V2/V3 if the checksum is present.
+        if matches!(version, DeploymentVersion::V2 | DeploymentVersion::V3) {
+            // Write the bytes of the checksum.
+            for byte in &self.program_checksum.unwrap() {
                 byte.write_le(&mut writer)?;
             }
         }
-        if let Some(owner) = &self.program_owner {
-            owner.write_le(&mut writer)?;
-        }
-        if let Some(signer) = &self.identity_owner {
-            1u8.write_le(&mut writer)?;
-            signer.write_le(&mut writer)?;
+        // If the deployment version is V2, write the program owner.
+        // Note: The unwrap is safe because `Deployment::version` only returns V2 if the owner is present.
+        if matches!(version, DeploymentVersion::V2) {
+            self.program_owner.unwrap().write_le(&mut writer)?;
         }
         Ok(())
     }

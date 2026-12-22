@@ -38,11 +38,8 @@ impl<N: Network> FromBytes for Literal<N> {
             15 => Self::Signature(Box::new(Signature::read_le(&mut reader)?)),
             16 => Self::String(StringType::read_le(&mut reader)?),
             17 => Self::Identifier(Box::new(IdentifierLiteral::read_le(&mut reader)?)),
-            18 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => Self::Transparent(TAddress::read_le(&mut reader)?),
-            19 if N::IDENTITY_SIGNATURE_HEIGHT.is_some() => {
-                Self::IdentitySignature(IdentitySignature::read_le(&mut reader)?)
-            }
-            18.. => return Err(error(format!("Failed to decode literal variant {index}"))),
+            18 => Self::Transparent(TAddress::read_le(&mut reader)?),
+            19.. => return Err(error(format!("Failed to decode literal variant {index}"))),
         };
         Ok(literal)
     }
@@ -53,17 +50,7 @@ impl<N: Network> ToBytes for Literal<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         type Size = u16;
         match self {
-            Self::IdentitySignature(signature) => {
-                if N::IDENTITY_SIGNATURE_HEIGHT.is_none() {
-                    return Err(error("Identity signatures are inactive"));
-                }
-                (19 as Size).write_le(&mut writer)?;
-                signature.write_le(writer)
-            }
             Self::Transparent(primitive) => {
-                if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
-                    return Err(error("Transparent address literals are inactive"));
-                }
                 (18 as Size).write_le(&mut writer)?;
                 primitive.write_le(writer)
             }

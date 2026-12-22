@@ -46,8 +46,6 @@ impl<N: Network> Literal<N> {
     /// Note that casting to left along the hierarchy always preserves information.
     pub fn cast_lossy(&self, to_type: LiteralType) -> Result<Self> {
         match self {
-            Self::IdentitySignature(_) if to_type == LiteralType::Signature => Ok(self.clone()),
-            Self::IdentitySignature(_) => bail!("Identity signatures cannot be cast to '{to_type}'"),
             Self::Transparent(_) if to_type == LiteralType::Address => Ok(self.clone()),
             Self::Transparent(_) => bail!("Transparent signing identities cannot be cast to '{to_type}'"),
             Self::Address(address) => cast_lossy_group_to_type(address.to_group(), to_type),

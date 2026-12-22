@@ -41,12 +41,13 @@ const CALL_VERSION: u8 = 1;
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
 // The finalize costs, after the ARC-5 discount, of the `credits.aleo` functions that make the same state changes.
 // `snarkvm-synthesizer-process` checks them against `credits.aleo`.
+// ARC-53 fixes the transfer charge for both address kinds. Storage accounts for the actual wire size.
 const TRANSFER_PUBLIC_FINALIZE_COST: u64 = 1_305;
-const BOND_VALIDATOR_FINALIZE_COST: u64 = 4_702;
-const BOND_PUBLIC_FINALIZE_COST: u64 = 4_102;
-const UNBOND_PUBLIC_FINALIZE_COST: u64 = 9_397;
-const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_735;
-const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 714;
+const BOND_VALIDATOR_FINALIZE_COST: u64 = 5_943;
+const BOND_PUBLIC_FINALIZE_COST: u64 = 5_211;
+const UNBOND_PUBLIC_FINALIZE_COST: u64 = 11_245;
+const CLAIM_UNBOND_PUBLIC_FINALIZE_COST: u64 = 1_920;
+const SET_VALIDATOR_STATE_FINALIZE_COST: u64 = 859;
 const OPERATION_COST: u64 = 1_000;
 const LEGACY_AUTH: u8 = 0;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
@@ -89,17 +90,6 @@ pub enum BuiltinAction<N: Network> {
     PublicCall { digest: Field<N>, length: u16, compute: u64 },
 }
 
-impl<N: Network> BuiltinAction<N> {
-    pub fn uses_legacy_staker(&self, signer: BuiltinAddress<N>) -> bool {
-        matches!(self, Self::BondPublic { .. }) && matches!(signer, BuiltinAddress::Legacy(_))
-            || matches!(
-                self,
-                Self::UnbondPublic { staker: BuiltinAddress::Legacy(_), .. }
-                    | Self::ClaimUnbondPublic { staker: BuiltinAddress::Legacy(_) }
-            )
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum BuiltinFunction {
@@ -127,50 +117,14 @@ impl BuiltinFunction {
         }
     }
 
-    const fn finalize_cost(self, identities: bool, public_compute: u64) -> u64 {
+    const fn finalize_cost(self, public_compute: u64) -> u64 {
         match self {
-            Self::Transfer => {
-                if identities {
-                    1_596
-                } else {
-                    TRANSFER_PUBLIC_FINALIZE_COST
-                }
-            }
-            Self::BondValidator => {
-                if identities {
-                    5_943
-                } else {
-                    BOND_VALIDATOR_FINALIZE_COST
-                }
-            }
-            Self::BondPublic => {
-                if identities {
-                    5_211
-                } else {
-                    BOND_PUBLIC_FINALIZE_COST
-                }
-            }
-            Self::UnbondPublic => {
-                if identities {
-                    11_245
-                } else {
-                    UNBOND_PUBLIC_FINALIZE_COST
-                }
-            }
-            Self::ClaimUnbondPublic => {
-                if identities {
-                    1_920
-                } else {
-                    CLAIM_UNBOND_PUBLIC_FINALIZE_COST
-                }
-            }
-            Self::SetValidatorState => {
-                if identities {
-                    859
-                } else {
-                    SET_VALIDATOR_STATE_FINALIZE_COST
-                }
-            }
+            Self::Transfer => TRANSFER_PUBLIC_FINALIZE_COST,
+            Self::BondValidator => BOND_VALIDATOR_FINALIZE_COST,
+            Self::BondPublic => BOND_PUBLIC_FINALIZE_COST,
+            Self::UnbondPublic => UNBOND_PUBLIC_FINALIZE_COST,
+            Self::ClaimUnbondPublic => CLAIM_UNBOND_PUBLIC_FINALIZE_COST,
+            Self::SetValidatorState => SET_VALIDATOR_STATE_FINALIZE_COST,
             Self::PublicCall | Self::ProtocolVote => public_compute,
         }
     }
@@ -235,12 +189,12 @@ impl<N: Network> BuiltinBody<N> {
         let compute = match &self.action {
             BuiltinAction::PublicCall { compute, .. } => *compute,
             BuiltinAction::ProtocolVote(vote) => {
-                let entry = if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() { 70_625 } else { 67_490 };
+                let entry = 70_625;
                 (24_820 + entry * vote.entries.len() as u64) / N::ARC_0005_COMPUTE_DISCOUNT
             }
             _ => 0,
         };
-        Ok(self.function()?.finalize_cost(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), compute))
+        Ok(self.function()?.finalize_cost(compute))
     }
 
     /// Returns the checked sum of the fees in microcredits.
@@ -262,11 +216,6 @@ impl<N: Network> BuiltinBody<N> {
 
     fn function(&self) -> Result<BuiltinFunction> {
         use BuiltinAction::*;
-
-        ensure!(
-            !self.action.uses_legacy_staker(self.signer) || N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some(),
-            "Legacy delegation is disabled on this network"
-        );
 
         match &self.action {
             ProtocolVote(vote) => {
@@ -340,9 +289,7 @@ impl<N: Network> SignedBuiltin<N> {
             "Key does not match signer"
         );
         let signature = IdentitySignature::sign_builtin(key, kem, &body.to_bytes_le()?)?;
-        let signed = Self { body, public_call: None, authorization: BuiltinAuthorization::Transparent(signature) };
-        signed.check_scheme()?;
-        Ok(signed)
+        Ok(Self { body, public_call: None, authorization: BuiltinAuthorization::Transparent(signature) })
     }
 
     pub fn scheme(&self) -> BuiltinScheme {
@@ -353,20 +300,9 @@ impl<N: Network> SignedBuiltin<N> {
         }
     }
 
-    fn check_scheme(&self) -> Result<()> {
-        ensure!(
-            !matches!(self.body.action, BuiltinAction::BondValidator { .. })
-                || self.scheme() != BuiltinScheme::P521
-                || N::CREDITS_T_STAKING_HEIGHT.is_some(),
-            "Unsupported validator signing scheme"
-        );
-        Ok(())
-    }
-
     /// Verifies the intent and its authorization. Inclusion checks use the candidate ledger state.
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
-        self.check_scheme()?;
         self.check_public_call()?;
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {

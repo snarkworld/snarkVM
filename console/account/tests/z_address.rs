@@ -51,6 +51,37 @@ fn v1_spend_hashes_and_view_rotation() -> Result<()> {
         hex::encode(p521.spend_public_key()),
         "6dc7a66d1e46236ff5de1837cd95aef90343a6c37b1fc5a5c0eab77fc649425ea435e01b810db28110d7e8242d9b6a509a21bb3c7c8dcea8ecdb305844358784"
     );
+    use snarkvm_console_account::KemBinding;
+    assert_eq!(ml.kem_binding(), p521.kem_binding());
+    for (binding, receive, ml_id, p521_id) in [
+        (
+            KemBinding::NONE,
+            "21f9d518869500a94de9c74b6b84b101d9bf37be852ec0012914603d486a7898396c4af7460fb13e2bd70ce69dee6d76227c95efd91c4d404426c75164f9370d",
+            "01582c1e9d155dc5731197d32057bdfe48915ddeb06f62f3a133744a66d4a18fd754448f07a955e46b170a51202aae0fa5c0921f673a8e4aaa32c1e236cf3bcb80",
+            "01cb874200a5b3c9a3fd7c59a8e71ec14617a6c6da66f7d5467c95cdb09c1ae91a41e7f168448a4b654524f59a27153be78fae73fa282c5f5191d5ebda129925c4",
+        ),
+        (
+            KemBinding::public_only([9; 64]),
+            "b320020cc1fb9a8fb17d5b525077f1f5b616d85ea8aa5ff47ceb3a5322b4c8d3150ec8bfa6940657eb4a15dd50d2863f59e04f92b4e767885aac54f02fb4dd46",
+            "019ef23727d17d3cc5b4d761807817573cdfe959b5de960cfea28ad9635f234f873cb6b5b26c6d907b70eabf9205be335ee2bacec442581896835cc86127c1c724",
+            "01a3cb11ba84844934bee34b66b2401af967553c2a0b68ed6d65e1f7d18d0ea78b6c11d8902d9e4242099fd44a270c6e91aedd8827a7bc3042f19978ca8edab817",
+        ),
+        (
+            ml.kem_binding(),
+            "6709c950c3d25fd51e03f953570e2dcb780872195f4312042f51835fce8292c5eb62a3f89c6ef5ce9520e02ab6b090e15c357ec2f42522a07bbb1674fc1926bd",
+            "0195c76eeced3983fc5103d16adf6bd3f9feb6f7d82aae07a134e465db419e5d1bed03440d959c9293e894727d9a0a4ad5d73016127e6eacae96b64851b8f69633",
+            "016a8d5b144dead8f393df1c55af949cb17082173536e9b0ee6a277622efc7e8b4680c374928c7bf415ea255eb241996e5da91a76654bee0cdb604f8dbee6da8fa",
+        ),
+    ] {
+        assert_eq!(hex::encode(binding.as_bytes()), receive);
+        for (long, expected) in [(&ml, ml_id), (&p521, p521_id)] {
+            let identity = TAddress::from_spend(long.spend_public_key(), binding);
+            assert_eq!(hex::encode(identity.as_bytes()), expected);
+            if binding == long.kem_binding() {
+                assert_eq!(identity, long.identity());
+            }
+        }
+    }
     assert_eq!(ml.view_public_key(), &public);
     let new_view = ZViewKey::generate(&mut TestRng::fixed(45));
     let seed = new_view.to_seed()?;
@@ -81,11 +112,6 @@ fn v1_address_wire_and_text() -> Result<()> {
     assert_eq!(&raw[..65], address.identity().as_bytes());
     assert_eq!(&address.to_string()[..109], &address.identity().to_string()[..109]);
     assert_ne!(address.identity(), TAddress::from_ml_dsa_65_public_key(ML_DSA)?);
-    let mut table = snarkvm_console_account::DeliveryKeys::default();
-    assert!(table.resolve(address.identity()).is_err());
-    assert_eq!(table.insert(address.clone())?, address.identity());
-    assert_eq!(table.resolve(address.identity())?, &address);
-    assert!(table.resolve(TAddress::from_ml_dsa_65_public_key(ML_DSA)?).is_err());
     assert_eq!(&raw[65..129], address.spend_public_key());
     assert_eq!(raw[129], 1);
     assert_eq!(&raw[130..194], &view.serial_commitment()?);
@@ -151,25 +177,25 @@ fn signatures_authenticate_the_encryption_commitment() -> Result<()> {
     for key in [ZSigningKey::MlDsa65(&ml), ZSigningKey::P521(&ec)] {
         let long = key.address(&view)?;
         let signer = long.identity();
-        let message = b"program message";
-        let sig = IdentitySignature::sign_program(key, long.kem_binding(), message)?;
+        let message = b"vote message";
+        let sig = IdentitySignature::sign_vote(key, long.kem_binding(), message)?;
         assert_eq!(sig.to_string().parse::<IdentitySignature>()?, sig);
-        assert!(sig.verify_program(signer, message));
-        assert!(!sig.verify_program(signer, b"other"));
-        assert!(!sig.verify_program(key.address(&rotated)?.identity(), message));
+        assert!(sig.verify_vote(signer, message));
+        assert!(!sig.verify_vote(signer, b"other"));
+        assert!(!sig.verify_vote(key.address(&rotated)?.identity(), message));
         assert!(sig.verify_builtin(signer, message).is_err());
         let mut bytes = sig.to_bytes_le()?;
         let offset = if sig.is_ml_dsa_65() { 1953 } else { 68 };
         bytes[offset + 1] ^= 1;
         let changed = IdentitySignature::from_bytes_le(&bytes)?;
-        assert!(!changed.verify_program(changed.identity(), message));
+        assert!(!changed.verify_vote(changed.identity(), message));
         for scheme in [0, 3, 127, 128, 255] {
             bytes[0] = scheme;
             assert!(IdentitySignature::from_bytes_le(&bytes).is_err());
         }
-        let public = IdentitySignature::sign_program(key, KemBinding::NONE, message)?;
+        let public = IdentitySignature::sign_vote(key, KemBinding::NONE, message)?;
         assert_ne!(public.identity(), signer);
-        assert!(public.verify_program(public.identity(), message));
+        assert!(public.verify_vote(public.identity(), message));
     }
     Ok(())
 }

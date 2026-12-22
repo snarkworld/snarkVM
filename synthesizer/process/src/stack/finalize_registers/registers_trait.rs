@@ -71,8 +71,7 @@ impl<N: Network> FinalizeRegisters<N> {
             // If the operand is a literal, return the literal.
             Operand::Literal(literal) => {
                 ensure!(
-                    !literal.is_identity_literal()
-                        || N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| self.state.block_height() >= h),
+                    !literal.is_identity_literal() || N::identities_active(self.state.block_height()),
                     "Identity literals are inactive"
                 );
                 return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(literal))));
@@ -150,15 +149,15 @@ impl<N: Network> FinalizeRegisters<N> {
             Operand::ProgramOwner(program_id) => {
                 // Get the program owner from the stack.
                 let program_owner = match program_id {
-                    Some(program_id) => stack.get_external_stack(program_id)?.program_owner().clone(),
-                    None => stack.program_owner().clone(),
+                    Some(program_id) => *stack.get_external_stack(program_id)?.program_owner(),
+                    None => *stack.program_owner(),
                 };
                 // Get the address, if it exists.
                 let address = match program_owner {
                     Some(address) => address,
                     None => bail!("The program owner does not exist for the program '{}'.", stack.program_id()),
                 };
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(address))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(address)))));
             }
             // If the operand is a component checksum, load the checksum of the named component.
             Operand::ComponentChecksum(program_id, name) => {
@@ -266,8 +265,7 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
     /// This method will halt if the register is already used.
     fn store(&mut self, stack: &impl StackTrait<N>, register: &Register<N>, stack_value: Value<N>) -> Result<()> {
         ensure!(
-            N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| self.state.block_height() >= h)
-                || !stack_value.contains_identity(),
+            N::identities_active(self.state.block_height()) || !stack_value.contains_identity(),
             "Identity literals are inactive"
         );
         // Store the value to the register.

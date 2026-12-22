@@ -34,7 +34,7 @@ impl<N: Network> Literal<N> {
             Self::U64(..) => LiteralType::U64,
             Self::U128(..) => LiteralType::U128,
             Self::Scalar(..) => LiteralType::Scalar,
-            Self::Signature(..) | Self::IdentitySignature(..) => LiteralType::Signature,
+            Self::Signature(..) => LiteralType::Signature,
             Self::String(..) => LiteralType::String,
             Self::Identifier(..) => LiteralType::Identifier,
         }

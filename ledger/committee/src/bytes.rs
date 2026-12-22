@@ -38,7 +38,7 @@ impl<N: Network> FromBytes for Committee<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 && !(version == 2 && N::CREDITS_T_STAKING_HEIGHT.is_some()) {
+        if version != 1 && version != 2 {
             return Err(error("Invalid committee version"));
         }
 
@@ -166,10 +166,6 @@ mod tests {
         members.insert(ValidatorIdentity::Transparent(p521), (MIN_VALIDATOR_STAKE, true, 1));
         let typed = Committee::new_typed(2, members);
         assert_eq!(legacy.to_bytes_le()?[0], 1);
-        if TestnetV0::CREDITS_T_STAKING_HEIGHT.is_none() {
-            assert!(typed.is_err());
-            return Ok(());
-        }
         let typed = typed?;
         assert_ne!(typed.id(), legacy.id());
         assert_eq!(typed.to_id()?, typed.id());

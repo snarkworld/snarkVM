@@ -727,7 +727,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                         Transaction::from_fee(fee.clone()).map(|fee_tx| (fee_tx, finalize))
                                     })
                                     .map(|(fee_tx, finalize)| {
-                                        let rejected = Rejected::new_deployment(program_owner.clone(), deployment);
+                                        let rejected = Rejected::new_deployment(*program_owner, deployment);
                                         ConfirmedTransaction::rejected_deploy(counter, fee_tx, rejected, finalize)
                                             .and_then(|confirmed_tx| {
                                                 // Store the rejection reason.
@@ -1122,7 +1122,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             // Note: This will abort the entire atomic batch.
                             _ => return Err("Expected execute transaction".to_string()),
                         };
-                        if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|height| state.block_height() >= height) {
+                        if N::identities_active(state.block_height()) {
                             self.prepare_for_execution(state, store, execution).map_err(|error| error.to_string())?;
                         }
                         // The finalize operation here involves calling 'update_key_value',
@@ -1358,7 +1358,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         if let Err(error) =
-            self.check_identity_deployment(transaction, self.block_store().current_block_height().saturating_add(1))
+            Self::check_identity_deployment(transaction, self.block_store().current_block_height().saturating_add(1))
         {
             return ShouldAbortResult::Abort(error.to_string());
         }
@@ -1724,7 +1724,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let is_bond_public = |transition: &snarkvm_ledger_block::Transition<N>| {
             transition.program_id() == &program_id && transition.function_name() == &bond_public
         };
-        if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|height| state.block_height() >= height)
+        if N::identities_active(state.block_height())
             && (!bond_validator_addresses.is_empty() || execution.transitions().any(is_bond_public))
         {
             let validator_key: Identifier<N> = "validator".parse()?;
@@ -1784,7 +1784,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             Ok(console::account::ValidatorIdentity::Legacy(address))
                         }
                         Plaintext::Literal(Literal::Transparent(address), _)
-                            if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|start| state.block_height() >= start) =>
+                            if N::identities_active(state.block_height()) =>
                         {
                             Ok(console::account::ValidatorIdentity::Transparent(address))
                         }
@@ -2085,11 +2085,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         delegated: current_delegator_map,
                         bonded: current_bonded_map,
                     }
-                    .into_stakes(
-                        state.block_round(),
-                        N::CREDITS_T_STAKING_HEIGHT.is_some_and(|start| state.block_height() >= start),
-                        N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|start| state.block_height() >= start),
-                    )?;
+                    .into_stakes(state.block_round(), N::identities_active(state.block_height()))?;
 
                     // Ensure the committee matches the bonded mapping.
                     ensure_stakers_matches(&current_committee, &current_stakers)?;
@@ -2754,7 +2750,7 @@ finalize transfer_public:
         use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
 
         let rng = &mut TestRng::fixed(240);
-        let height = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing dev staking height")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let cap = consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, height).context("Missing committee cap")?;
         let legacy = ProgramID::credits();
         let metadata = "metadata".parse()?;
@@ -2895,7 +2891,7 @@ finalize transfer_public:
         use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
 
         let rng = &mut TestRng::fixed(1200);
-        let height = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.context("Missing legacy delegation height")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let legacy = ProgramID::credits();
         let account = "account".parse()?;
         let bonded = "bonded".parse()?;

@@ -25,10 +25,7 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 mod address;
 
 mod z_address;
-pub use z_address::{DeliveryKeys, ZAddress, ZViewKey};
-
-mod z_payment;
-pub use z_payment::{ZAuthorization, ZNote, ZPayment, ZSigningKey};
+pub use z_address::{ZAddress, ZSigningKey, ZViewKey};
 
 mod t_address;
 pub use t_address::{

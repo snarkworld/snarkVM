@@ -20,7 +20,6 @@ impl<N: Network> Literal<N> {
     pub fn size_in_bits(&self) -> u16 {
         let size = match self {
             Self::Transparent(..) => TAddress::SIZE_IN_BYTES * 8,
-            Self::IdentitySignature(sig) => sig.as_bytes().len() * 8,
             Self::Address(..) => Address::<N>::size_in_bits(),
             Self::Boolean(..) => Boolean::<N>::size_in_bits(),
             Self::Field(..) => Field::<N>::size_in_bits(),

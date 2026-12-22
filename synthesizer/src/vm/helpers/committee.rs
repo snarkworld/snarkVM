@@ -339,41 +339,34 @@ impl<N: Network> StakingMappings<N> {
         self,
         round: u64,
         active: bool,
-        allow_legacy: bool,
     ) -> Result<(Committee<N>, IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)>)> {
         use ValidatorIdentity::{Legacy, Transparent};
         let mut stakers = bonded_map_into_stakers(self.bonded)?;
         let mut members = committee_members(&self.committee, &self.delegated)?;
         ensure!(members.len() == self.committee.len(), "Duplicate committee member");
-        let mut totals = IndexMap::<TAddress, u64>::new();
-        for (owner, (validator, stake)) in &stakers {
-            match (owner, validator) {
-                (Legacy(_), Legacy(_)) => continue,
-                (Transparent(_), Legacy(_)) => bail!("Invalid delegation to legacy validator"),
-                (_, Transparent(address)) => {
-                    ensure!(active && (*stake > 0), "Invalid native bond");
-                    ensure!(allow_legacy || matches!(owner, Transparent(_)), "Legacy delegation is inactive");
-                    let total = totals.entry(*address).or_default();
-                    *total = total.checked_add(*stake).ok_or_else(|| anyhow::anyhow!("Delegated stake overflow"))?;
-                }
+        let mixed = members.keys().any(|id| matches!(id, Transparent(_)))
+            || stakers
+                .iter()
+                .any(|(owner, (target, _))| matches!(owner, Transparent(_)) || matches!(target, Transparent(_)))
+            || self.delegated.iter().any(|(key, _)| matches!(key, Plaintext::Literal(Literal::Transparent(_), _)));
+        if mixed {
+            ensure!(active, "Native staking is inactive");
+            let mut totals = IndexMap::<ValidatorIdentity<N>, u64>::new();
+            for (validator, stake) in stakers.values() {
+                ensure!(*stake > 0, "Invalid bond");
+                let total = totals.entry(*validator).or_default();
+                *total = total.checked_add(*stake).ok_or_else(|| anyhow::anyhow!("Delegated stake overflow"))?;
             }
-        }
-        for (key, value) in self.delegated {
-            if let Plaintext::Literal(Literal::Transparent(address), _) = key {
+            for (key, value) in self.delegated {
                 let Value::Plaintext(Plaintext::Literal(Literal::U64(amount), _)) = value else {
                     bail!("Invalid delegated amount")
                 };
                 ensure!(
-                    active && totals.swap_remove(&address).unwrap_or_default() == *amount,
+                    totals.swap_remove(&staking_identity(&key)?).unwrap_or_default() == *amount,
                     "Inconsistent delegated stake"
                 );
             }
-        }
-        ensure!(totals.is_empty(), "Missing delegated stake");
-        if members.keys().any(|id| matches!(id, Transparent(_)))
-            || stakers.values().any(|(id, _)| matches!(id, Transparent(_)))
-        {
-            ensure!(active, "Native staking is inactive");
+            ensure!(totals.is_empty(), "Missing delegated stake");
             let order = |id: &ValidatorIdentity<N>| match id {
                 Legacy(a) => (None, Some(a.to_x_coordinate())),
                 Transparent(a) => (Some(*a), None),
@@ -651,7 +644,7 @@ mod tests {
         for address in [legacy_a, legacy_b] {
             raw.add_legacy_validator(address, MIN_VALIDATOR_STAKE)?;
         }
-        let (committee, current_stakers) = raw.into_stakes(10, true, false)?;
+        let (committee, current_stakers) = raw.into_stakes(10, true)?;
         assert_eq!(committee.total_stake(), 4 * MIN_VALIDATOR_STAKE);
         assert!(committee.members().contains_key(&other));
         let legacy_a = ValidatorIdentity::Legacy(legacy_a);
@@ -714,17 +707,16 @@ mod tests {
         for _ in 0..3 {
             raw.add_legacy_validator(Address::new(rng.random()), MIN_VALIDATOR_STAKE)?;
         }
-        assert!(raw.clone().into_stakes(10, true, false).is_err());
-        assert!(raw.clone().into_stakes(10, false, false).is_err());
+        assert!(raw.clone().into_stakes(10, false).is_err());
         let mut duplicate = raw.clone();
         duplicate.bonded.push(raw.bonded[1].clone());
-        assert!(duplicate.into_stakes(10, true, true).is_err());
+        assert!(duplicate.into_stakes(10, true).is_err());
         let mut inconsistent = raw.clone();
         inconsistent.delegated[0].1 = Value::from(Literal::U64(U64::new(delegation)));
-        assert!(inconsistent.into_stakes(10, true, true).is_err());
-        let (committee, current_stakers) = raw.clone().into_stakes(10, true, true)?;
+        assert!(inconsistent.into_stakes(10, true).is_err());
+        let (committee, current_stakers) = raw.clone().into_stakes(10, true)?;
         raw.bonded.reverse();
-        let (_, reversed) = raw.clone().into_stakes(10, true, true)?;
+        let (_, reversed) = raw.clone().into_stakes(10, true)?;
         assert!(current_stakers.keys().eq(reversed.keys()));
         let legacy_staker = ValidatorIdentity::Legacy(legacy_staker);
         assert_eq!(current_stakers.len(), 6);
@@ -743,7 +735,7 @@ mod tests {
         raw.committee.remove(0);
         raw.bonded.retain(|(key, _)| key != &validator_key);
         raw.delegated[0].1 = Value::from(Literal::U64(U64::new(2 * delegation)));
-        let (committee, current_stakers) = raw.into_stakes(14, true, true)?;
+        let (committee, current_stakers) = raw.into_stakes(14, true)?;
         ensure_stakers_matches(&committee, &current_stakers)?;
         let rewarded = staking_rewards(&current_stakers, &committee, 400_000_000);
         assert_eq!(rewarded[&legacy_staker], (validator, delegation));

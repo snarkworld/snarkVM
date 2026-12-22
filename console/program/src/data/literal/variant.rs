@@ -20,7 +20,6 @@ impl<N: Network> Literal<N> {
     pub fn variant(&self) -> u8 {
         match self {
             Self::Transparent(..) => 18,
-            Self::IdentitySignature(..) => 19,
             Self::Address(..) => LiteralType::Address.type_id(),
             Self::Boolean(..) => LiteralType::Boolean.type_id(),
             Self::Field(..) => LiteralType::Field.type_id(),

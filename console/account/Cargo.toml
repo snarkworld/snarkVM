@@ -20,10 +20,6 @@ workspace = true
 workspace = true
 features = [ "address", "boolean", "field", "group", "scalar" ]
 
-[dependencies.aes-gcm]
-workspace = true
-features = [ "aes", "alloc", "zeroize" ]
-
 [dependencies.blake2]
 version = "0.11"
 

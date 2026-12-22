@@ -368,20 +368,6 @@ impl IdentitySignature {
     const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("signid");
     pub const ML_DSA_SIZE: usize = 1 + 1952 + 64 + 3309;
     pub const P521_SIZE: usize = 1 + 67 + 64 + 132;
-    const PROGRAM_DOMAIN: &[u8; 16] = b"Aleo_Sig_Program";
-
-    pub fn sign_program(key: ZSigningKey<'_>, kem: KemBinding, message: &[u8]) -> Result<Self> {
-        Self::sign(key, kem, Self::PROGRAM_DOMAIN, message)
-    }
-
-    /// Signs a chain-scoped program upgrade including its ownership transition.
-    pub fn sign_deployment(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
-        Self::sign(key, kem, b"Aleo_Sig_ProgOwn", body)
-    }
-
-    pub fn verify_deployment(&self, body: &[u8]) -> bool {
-        self.verify(b"Aleo_Sig_ProgOwn", body).is_ok()
-    }
 
     pub fn sign_builtin(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
         Self::sign(key, kem, BUILTIN_CALL_DOMAIN, body)
@@ -432,10 +418,6 @@ impl IdentitySignature {
     pub fn identity(&self) -> TAddress {
         let (key, kem, _) = self.parts();
         TAddress::from_spend(&TAddress::spend_hash(self.0[0], key), kem)
-    }
-
-    pub fn verify_program(&self, address: TAddress, message: &[u8]) -> bool {
-        address == self.identity() && self.verify(Self::PROGRAM_DOMAIN, message).is_ok()
     }
 
     pub fn verify_builtin(&self, address: TAddress, body: &[u8]) -> Result<()> {

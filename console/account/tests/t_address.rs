@@ -103,9 +103,11 @@ fn standalone_bytes_and_framed_reads() -> Result<()> {
     let mut stream = framed.as_slice();
     assert_eq!(TAddress::read_le(&mut stream)?, address);
     assert_eq!(stream, [0xa5]);
-    let mut reserved_scheme = raw;
-    reserved_scheme[0] = 0x03;
-    assert!(TAddress::from_bytes_le(&reserved_scheme).is_err());
+    for version in [0, 2, 127, 128, 255] {
+        let mut invalid = raw.clone();
+        invalid[0] = version;
+        assert!(TAddress::from_bytes_le(&invalid).is_err());
+    }
     Ok(())
 }
 

@@ -16,21 +16,6 @@
 use super::*;
 
 impl<N: Network> Stack<N> {
-    /// Recognizes a constructor whose entire policy is a single, literal administrator.
-    pub fn single_admin(program: &Program<N>) -> Option<Literal<N>> {
-        use snarkvm_synthesizer_program::Command;
-        let [Command::Instruction(Instruction::AssertEq(check))] = program.constructor()?.commands() else {
-            return None;
-        };
-        match check.operands() {
-            [
-                Operand::ProgramOwner(None),
-                Operand::Literal(admin @ (Literal::Address(_) | Literal::Transparent(_))),
-            ] => Some(admin.clone()),
-            _ => None,
-        }
-    }
-
     /// Checks that the new program is a valid upgrade.
     /// At a high-level, an upgrade must preserve the existing interfaces of the original program.
     /// An upgrade may add new components, except for constructors, and modify logic **only** in functions and finalize scopes.
@@ -70,6 +55,7 @@ impl<N: Network> Stack<N> {
                 bail!("Cannot upgrade '{program_id}' because it is missing the original import '{old_import}'");
             }
         }
+        // Ensure that the constructors in both programs are exactly the same.
         // Note: Programs without constructors are not allowed to be upgraded.
         match (old_program.constructor(), new_program.constructor()) {
             (_, None) => bail!("A program cannot be upgraded to a program without a constructor"),

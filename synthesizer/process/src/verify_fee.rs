@@ -636,32 +636,29 @@ mod tests {
     /// A signed `fee_public` verifies natively from identity activation, and a proof `fee_public` verifies before and from identity activation.
     #[test]
     fn test_verify_fee_public_signature() -> Result<()> {
-        if !ConsensusVersion::latest().prices_identities() {
-            return Ok(());
-        }
         let rng = &mut TestRng::default();
         let process = Process::load()?;
 
         let fee = sample_signature_fee(rng);
         assert!(fee.signature().is_some());
-        verify_at(&process, ConsensusVersion::latest(), &fee)?;
+        verify_at(&process, ConsensusVersion::V25, &fee)?;
 
         // A signed fee is refused before identity activation.
-        let error = verify_at(&process, ConsensusVersion::V25, &fee).unwrap_err();
+        let error = verify_at(&process, ConsensusVersion::V24, &fee).unwrap_err();
         assert_eq!(error.to_string(), "A signature-authorized fee is not accepted before identity activation");
 
         // A proof `fee_public` is accepted before identity activation and from it.
         let Transaction::Fee(_, proof_fee) = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng) else {
             bail!("Expected a fee transaction")
         };
+        verify_at(&process, ConsensusVersion::V24, &proof_fee)?;
         verify_at(&process, ConsensusVersion::V25, &proof_fee)?;
-        verify_at(&process, ConsensusVersion::latest(), &proof_fee)?;
 
         // A proof `fee_private` is accepted at every version.
         let Transaction::Fee(_, private_fee) = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng) else {
             bail!("Expected a fee transaction")
         };
-        for version in [ConsensusVersion::V25, ConsensusVersion::latest()] {
+        for version in [ConsensusVersion::V24, ConsensusVersion::V25] {
             verify_at(&process, version, &private_fee)?;
         }
         Ok(())

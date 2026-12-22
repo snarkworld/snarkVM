@@ -28,7 +28,6 @@ impl<N: Network> Serialize for Deployment<N> {
                     DeploymentVersion::V1 => 3,
                     DeploymentVersion::V2 => 5,
                     DeploymentVersion::V3 => 4,
-                    DeploymentVersion::V4 => 5,
                 };
                 let mut deployment = serializer.serialize_struct("Deployment", len)?;
                 deployment.serialize_field("edition", &self.edition)?;
@@ -39,9 +38,6 @@ impl<N: Network> Serialize for Deployment<N> {
                 }
                 if let Some(program_owner) = &self.program_owner {
                     deployment.serialize_field("program_owner", program_owner)?;
-                }
-                if let Some(signer) = &self.identity_owner {
-                    deployment.serialize_field("identity_owner", signer)?;
                 }
                 deployment.end()
             }
@@ -58,11 +54,6 @@ impl<'de, N: Network> Deserialize<'de> for Deployment<N> {
                 // Parse the deployment from a string into a value.
                 let mut deployment = serde_json::Value::deserialize(deserializer)?;
 
-                let signer = if deployment.get("identity_owner").is_some() {
-                    Some(DeserializeExt::take_from_value::<D>(&mut deployment, "identity_owner")?)
-                } else {
-                    None
-                };
                 // Recover the deployment.
                 let deployment = Self::new(
                     // Retrieve the edition.
@@ -84,7 +75,7 @@ impl<'de, N: Network> Deserialize<'de> for Deployment<N> {
                 )
                 .map_err(de::Error::custom)?;
 
-                deployment.with_identity_owner(signer).map_err(de::Error::custom)
+                Ok(deployment)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "deployment"),
         }

@@ -97,12 +97,7 @@ pub fn evaluate_sign_verify<N: Network>(
 ) -> Result<bool> {
     match (signature, address) {
         (Literal::Signature(sig), Literal::Address(owner)) => evaluate_schnorr_verification(sig, owner, message),
-        (Literal::IdentitySignature(sig), Literal::Transparent(owner)) if N::IDENTITY_SIGNATURE_HEIGHT.is_some() => {
-            Ok(sig.verify_program(*owner, &message.to_bytes_le()?))
-        }
-        (Literal::Signature(_), Literal::Transparent(_)) | (Literal::IdentitySignature(_), Literal::Address(_)) => {
-            Ok(false)
-        }
+        (Literal::Signature(_), Literal::Transparent(_)) => Ok(false),
         _ => bail!("Expected a signature and an address for sign.verify"),
     }
 }

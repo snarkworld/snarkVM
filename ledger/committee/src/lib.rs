@@ -100,7 +100,7 @@ impl<N: Network> Committee<N> {
             "All members must have a commission percentage less than or equal to 100"
         );
         if members.keys().any(|id| matches!(id, ValidatorIdentity::Transparent(_))) {
-            ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some() && starting_round > 0, "Mixed committee is not enabled");
+            ensure!(starting_round > 0, "Mixed committee is not enabled");
         }
         let total_stake = Self::compute_total_stake(&members)?;
         // Compute the committee ID.

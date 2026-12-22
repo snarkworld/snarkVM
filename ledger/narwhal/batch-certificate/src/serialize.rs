@@ -53,7 +53,7 @@ impl<'de, N: Network> Deserialize<'de> for BatchCertificate<N> {
             let mut value = serde_json::Value::deserialize(deserializer)?;
             if value.get("version").is_some() {
                 let version: u8 = DeserializeExt::take_from_value::<D>(&mut value, "version")?;
-                if version != 2 || N::CREDITS_T_STAKING_HEIGHT.is_none() {
+                if version != 2 {
                     return Err(de::Error::custom("Invalid batch certificate version"));
                 }
                 let header = DeserializeExt::take_from_value::<D>(&mut value, "batch_header")?;

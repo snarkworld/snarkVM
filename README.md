@@ -2,22 +2,19 @@
 
 This development branch prototypes the first short-address release in [snarkVM issue 4055](https://github.com/aleo-labs-protocol/snarkVM/issues/4055). It shares the existing `credits.aleo` mappings across legacy addresses and new identities. Start a fresh development ledger with matching snarkOS sources. Prototype ledgers from earlier address formats are incompatible.
 
-## Validator migration on a development ledger
+## Activation and validator migration
 
-| Height | Development behavior |
-| --- | --- |
-| 120 | Signed public credit payments, identity pricing and protocol votes |
-| 240 | Native staking for new identities |
-| 1,200 | Legacy delegators can use the native staking actions |
-| From 1,800 | Public payments allow legacy to legacy, legacy to new, and new to new |
+V25 activates short identities, built-in transfers, staking, protocol votes, signed public fees, validator signatures and address pricing together. The default development schedule starts V25 at block 28. Development networks can override that schedule with `CONSENSUS_VERSION_HEIGHTS`. Mainnet and testnet have no V25 date.
 
-`bond_validator` (3), `bond_public` (4), `unbond_public` (5), `claim_unbond_public` (6) and `set_validator_state` (7) run the existing credits finalize scopes. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
+Both kinds of address can send and receive public credits through `transfer_public` (11). The fee includes storage, finalize work and one signature check. The ARC-53 transfer between two old addresses is 389 bytes and costs at least 2,694 microcredits. A transfer between two short identities with ML-DSA-65 is 5,686 bytes and costs at least 8,771 microcredits. These examples use the ARC-53 built-in transfer charge of 1,305 microcredits for either address kind. From V25, program finalize pricing counts each `address` as 65 bytes, even for legacy accounts. A mapping write from `address` to `u64` rises from 560 to 692 microcredits.
+
+`bond_validator` (3), `bond_public` (4), `unbond_public` (5), `claim_unbond_public` (6) and `set_validator_state` (7) run the existing credits finalize scopes. Delegators can choose a validator and a withdrawal address of either kind. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
 
 Changing validator keys creates a new validator. Unbond the old stake, wait for maturity and claim the funds. Transfer the credits to the new identity and submit a fresh `bond_validator`. Each delegator must also unbond, wait, claim and delegate again. Commission and voting weight do not carry over. Operators should stagger exits so the remaining validators can still reach quorum.
 
 ## Identity and signing
 
-A short identity is version 1 followed by a 64-byte BLAKE2b digest. Its text form is a 115-character `aleo1` Bech32m string. An old address remains 63 characters. Both have type `address`. In a built-in or a versioned address container, kind 0 precedes the 32 legacy bytes and kind 1 precedes the 65 identity bytes. Legacy-only containers keep their old encoding. Literal variant 18 carries a short identity. A mapping key uses address type ID 0 with a 520-bit body.
+A short identity is version 1 followed by a 64-byte BLAKE2b digest. Its text form is a 115-character `aleo1` Bech32m string. An old address remains 63 characters. Both have type `address`. In a built-in or a versioned address container, kind 0 precedes the 32 legacy bytes and kind 1 precedes the 65 identity bytes. The draft leaves the precise batch and committee layouts open. This branch uses version 2 for typed headers, certificates and committees. Legacy-only containers keep their old encoding. Literal variant 18 carries a short identity. A mapping key uses address type ID 0 with a 520-bit body.
 
 The wallet derives the identity using BLAKE2b-512 with the indicated personalization at each step. The signing scheme is 1 for ML-DSA-65 and 2 for compressed P-521. A public-only identity uses KEM scheme 0, a 64-byte tag (zero by default) and no encryption key. A receiving identity uses scheme 1 and commits to the full ML-KEM-768 encapsulation key. Back up the tag or receiving information along with the signing key. A different tag or key changes the address.
 
@@ -30,7 +27,7 @@ short      = 0x01 || Aleo_Id_Identity(spend_hash || recv_hash)
 
 A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. A built-in transaction ID covers the body and stays the same for either signature.
 
-Every identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
+Every identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. The signature occupies 5,326 bytes for ML-DSA-65 and 264 bytes for P-521. P-521 is a classical option. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
 
 Use a different validator key on each network. A proposal signs the batch ID under `Aleo_Sig_Propose` and an endorsement signs the same bytes under `Aleo_Sig_Endorse`. These digests do not include a network identifier. A validator signs the handshake transcript under `Aleo_Sig_BftPeer` and the two peer nonces under `Aleo_Sig_P2pPeer`. The transport signs the metadata and the validator proof.
 
@@ -40,11 +37,11 @@ A `protocol_vote` entry for a short identity contains its tagged address and the
 
 Finalize code can store, compare, hash and commit to short addresses, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
 
-A legacy administrator of a program guarded solely by an exact `assert.eq program_owner` can transfer its role through `VM::transfer_program_owner`. The successor cannot sign another upgrade in this release. Plan upgrades before transferring control. Application roles, balances and records do not follow the owner automatically.
+Only legacy accounts can deploy programs or authorize Varuna calls. A short identity cannot sign a program message, receive a payment from a proved call, own a legacy record or make a general proofless program call. The deployment freeze vote inside a program still requires legacy signatures. Validators of either kind can vote to disable proofs through `protocol_vote`, which also freezes deployments.
 
-General proofless calls and new program signatures have no activation height.
+The 1,378-byte receiving bundle contains the short identity, spending hash, KEM scheme 1, serial-key commitment and full ML-KEM-768 public key. The wallet checks the public key and recomputes the short identity before accepting the bundle. Its long Bech32m text is experimental. The draft defines only the prefix. The ledger accepts only the short identity.
 
-Payments to new identities are public. Long addresses, receiving keys and encrypted notes are wallet experiments. They cannot create, spend or settle private records on the ledger. A legacy owner can unshield credits to a legacy account and pay a short identity publicly. This reveals the amount. It does not move USDCx or provide a private destination.
+Payments to new identities are public. A legacy owner can unshield credits to a legacy account and pay a short identity publicly. This reveals the amount. The release provides no new private pool, account alias, program ownership migration or USDCx migration.
 
 ## ARC-0051 proof of concept
 

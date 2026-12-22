@@ -45,7 +45,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
 
         // Finalize the deployment based on its version.
         match version {
-            DeploymentVersion::V1 | DeploymentVersion::V2 | DeploymentVersion::V4 => {
+            DeploymentVersion::V1 | DeploymentVersion::V2 => {
                 // Compute the program stack.
                 let mut stack = Stack::new(self.process, deployment.program()).into_indexed(
                     Some((*deploy_program_id, deployment.edition())),
@@ -55,7 +55,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                 timing_event!("Compute the stack");
 
                 // Set the program owner.
-                stack.set_program_owner(deployment.owner_literal());
+                stack.set_program_owner(deployment.program_owner());
 
                 // Insert all verifying keys (unified: functions + records).
                 for (function_name, (verifying_key, _)) in deployment.verifying_keys() {
@@ -126,20 +126,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                     // If the program has a constructor, execute it and extend the finalize operations.
                     // This must happen after the mappings are initialized as the constructor may depend on them.
                     if deployment.program().contains_constructor() {
-                        // A verified successor exercises only the immutable single-admin guard.
-                        // All program reads outside that guard see the registered identity.
-                        if deployment.identity_owner().is_some() {
-                            let Some(guard @ Literal::Address(_)) = Stack::single_admin(stack.program()) else {
-                                indexed_finalize_bail!(
-                                    Some((*program_id, deployment.edition())),
-                                    None,
-                                    "Expected a single-admin guard"
-                                )
-                            };
-                            stack.set_program_owner(Some(guard));
-                        }
                         let operations = finalize_constructor(state, store, &stack, N::TransitionID::default())?;
-                        stack.set_program_owner(deployment.owner_literal());
                         finalize_operations.extend(operations);
                         timing_event!("Execute the constructor");
                     }
@@ -176,7 +163,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                 // Set the amendment count for this edition.
                 stack.set_program_amendment_count(amendment_count);
                 // Set the program owner to the existing owner.
-                stack.set_program_owner(existing_stack.program_owner().clone());
+                stack.set_program_owner(*existing_stack.program_owner());
 
                 // Insert all verifying keys (unified: functions + records).
                 for (name, (verifying_key, _)) in deployment.verifying_keys() {

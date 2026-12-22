@@ -476,7 +476,7 @@ constructor:
     // Get the deployed program info.
     let stack = vm.process().get_stack("permissionless_test.aleo")?;
     let deployed_program = stack.program().clone();
-    let original_program_owner = stack.program_owner().clone();
+    let original_program_owner = *stack.program_owner();
 
     // Advance the VM to V14 height.
     let transactions: [Transaction<CurrentNetwork>; 0] = [];
@@ -497,7 +497,7 @@ constructor:
     // Verify the program owner hasn't changed.
     let stack = vm.process().get_stack("permissionless_test.aleo")?;
     assert_eq!(
-        stack.program_owner().clone(),
+        *stack.program_owner(),
         original_program_owner,
         "Program owner should remain unchanged after an amendment"
     );

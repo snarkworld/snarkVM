@@ -50,13 +50,13 @@ impl<N: Network> Process<N> {
 
         // Load the deployment based on its version.
         let stack = match version {
-            DeploymentVersion::V1 | DeploymentVersion::V2 | DeploymentVersion::V4 => {
+            DeploymentVersion::V1 | DeploymentVersion::V2 => {
                 // Compute the program stack.
                 let mut stack = Stack::new(self, deployment.program())?;
                 timing_event!("Compute the stack");
 
                 // Set the program owner.
-                stack.set_program_owner(deployment.owner_literal());
+                stack.set_program_owner(deployment.program_owner());
 
                 stack
             }
@@ -79,7 +79,7 @@ impl<N: Network> Process<N> {
                 // Set the amendment count for this edition.
                 stack.set_program_amendment_count(amendment_count);
                 // Set the program owner to the existing owner.
-                stack.set_program_owner(existing_stack.program_owner().clone());
+                stack.set_program_owner(*existing_stack.program_owner());
 
                 stack
             }

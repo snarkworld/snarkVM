@@ -169,7 +169,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let height = current_block_height.checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
             return self.check_builtin_at(transaction, signed, height);
         }
-        self.check_identity_deployment(transaction, current_block_height.saturating_add(1))?;
+        Self::check_identity_deployment(transaction, current_block_height.saturating_add(1))?;
 
         // Compute the Merkle root of the transaction.
         // Debug-mode only, as the `Transaction` constructor recomputes the transaction ID at initialization.
@@ -455,7 +455,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // V3 deployments (amendments) do not include a program owner in the deployment.
                     if version != DeploymentVersion::V3 {
                         ensure!(
-                            deployment.owner_literal().is_some(),
+                            deployment.program_owner().is_some(),
                             "Invalid deployment transaction '{id}' - missing program owner"
                         );
                     }
@@ -527,7 +527,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Ensure the program writes do not exceed the maximum allowed based on the current block height.
                 deployment.program().check_program_writes(current_block_height)?;
 
-                deployment.check_owner(owner)?;
+                // If the program owner exists in the deployment, then verify that it matches the owner in the transaction.
+                if let Some(given_owner) = deployment.program_owner() {
+                    // Ensure the program owner matches the owner in the transaction.
+                    ensure!(
+                        given_owner == owner.address(),
+                        "The program owner in the deployment did not match the owner in the transaction\n('[{}]' != '[{}]')",
+                        given_owner,
+                        owner.address()
+                    );
+                }
 
                 // Determine if the program is in the storage or process.
                 let is_program_in_storage = self.transaction_store().contains_program_id(deployment.program_id())?;
@@ -1002,7 +1011,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let block_height = self.block_store().current_block_height();
 
         // Determine which Varuna version to use.
-        let consensus_version = N::CONSENSUS_VERSION(block_height)?;
+        let consensus_version = N::transaction_fee_version(block_height)?;
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
         let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
@@ -1076,9 +1085,10 @@ mod tests {
     #[ignore = "slow"]
     fn test_signed_fee_activation_and_replay() -> Result<()> {
         use crate::vm::test_helpers::{self, CurrentNetwork};
-        let Some(height) = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        ensure!(height != u32::MAX, "This test requires a scheduled V25 activation");
         let rng = &mut TestRng::fixed(5301);
-        let mut vm = test_helpers::sample_vm_at_height(height - 1, rng);
+        let mut vm = test_helpers::sample_vm_at_height(height - 2, rng);
         let payer = test_helpers::sample_genesis_private_key();
         let id = Field::from_u64(53);
         let auth = vm.authorize_fee_public(&payer, 100_000, 2, id, rng)?;
@@ -1089,7 +1099,7 @@ mod tests {
         assert!(proven.proof().is_some());
         assert!(vm.check_fee_internal(&signed, id, false).is_err());
         vm.check_fee_internal(&proven, id, false)?;
-        test_helpers::advance_vm_to_height(&mut vm, payer, height, rng);
+        test_helpers::advance_vm_to_height(&mut vm, payer, height - 1, rng);
         for fee in [signed, proven] {
             let replay = Fee::from_bytes_le(&fee.to_bytes_le()?)?;
             assert_eq!(fee, replay);
@@ -1241,7 +1251,7 @@ function identity:
             rng,
         )?;
         let fee = vm.execute_fee_authorization(authorization, None, rng)?;
-        let upgraded_deploy = Transaction::from_deployment(owner.clone(), deployment.as_ref().clone(), fee)?;
+        let upgraded_deploy = Transaction::from_deployment(*owner, deployment.as_ref().clone(), fee)?;
         vm.check_transaction(&upgraded_deploy, None, rng)?;
         let block = test_helpers::sample_next_block(&vm, &private_key, &[upgraded, upgraded_deploy], rng)?;
         assert_eq!(block.transactions().num_accepted(), 2);

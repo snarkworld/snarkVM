@@ -31,7 +31,7 @@ mod to_type;
 mod variant;
 
 use crate::{LiteralType, ProgramID, TAddress};
-use snarkvm_console_account::{ComputeKey, IdentitySignature, PrivateKey, Signature};
+use snarkvm_console_account::{ComputeKey, PrivateKey, Signature};
 use snarkvm_console_network::Network;
 use snarkvm_console_types::{Boolean, prelude::*};
 
@@ -46,8 +46,6 @@ pub enum Literal<N: Network> {
     Address(Address<N>),
     /// A public signing identity with the same program type as a legacy address.
     Transparent(TAddress),
-    /// A key-carrying signature for native execution.
-    IdentitySignature(IdentitySignature),
     /// The boolean type.
     Boolean(Boolean<N>),
     /// The field type.
@@ -111,6 +109,6 @@ impl<N: Network> From<Signature<N>> for Literal<N> {
 
 impl<N: Network> Literal<N> {
     pub fn is_identity_literal(&self) -> bool {
-        matches!(self, Self::Transparent(_) | Self::IdentitySignature(_))
+        matches!(self, Self::Transparent(_))
     }
 }

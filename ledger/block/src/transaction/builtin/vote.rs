@@ -216,8 +216,7 @@ impl<N: Network> ProtocolVote<N> {
         for (address, signature) in &self.entries {
             match (address, signature) {
                 (ValidatorIdentity::Legacy(_), ValidatorSignature::Legacy(_)) => {}
-                (ValidatorIdentity::Transparent(a), ValidatorSignature::Transparent(s))
-                    if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && *a == s.identity() => {}
+                (ValidatorIdentity::Transparent(a), ValidatorSignature::Transparent(s)) if *a == s.identity() => {}
                 _ => bail!("Invalid vote signature kind or identity"),
             }
         }
@@ -285,7 +284,7 @@ impl<N: Network> ProtocolVote<N> {
                     ValidatorIdentity::Legacy(Address::read_le(&mut reader)?),
                     ValidatorSignature::Legacy(Signature::read_le(&mut reader)?),
                 ),
-                1 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => (
+                1 => (
                     ValidatorIdentity::Transparent(TAddress::read_le(&mut reader)?),
                     ValidatorSignature::Transparent(IdentitySignature::read_le(&mut reader)?),
                 ),

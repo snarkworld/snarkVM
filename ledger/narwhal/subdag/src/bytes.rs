@@ -26,7 +26,7 @@ impl<N: Network> Subdag<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 && !(version == 2 && N::CREDITS_T_STAKING_HEIGHT.is_some()) {
+        if version != 1 && version != 2 {
             return Err(error(format!("Invalid subdag version ({version})")));
         }
 
@@ -134,9 +134,6 @@ mod tests {
         };
 
         type N = TestnetV0;
-        if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-            return Ok(());
-        }
         let rng = &mut TestRng::fixed(66);
         let mut scalar = [0; 66];
         scalar[65] = 12;

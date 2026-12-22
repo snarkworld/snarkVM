@@ -1908,12 +1908,9 @@ finalize verify:
 
     #[test]
     fn test_identity_pricing_at_activation() -> Result<()> {
-        let Some(height) = MainnetV0::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
-        let before = MainnetV0::CONSENSUS_VERSION(height - 1)?;
-        let active = MainnetV0::CONSENSUS_VERSION(height)?;
+        let before = ConsensusVersion::V24;
+        let active = ConsensusVersion::V25;
         assert!(!before.prices_identities() && active.prices_identities());
-        assert_eq!(MainnetV0::transaction_fee_version(height - 2)?, before);
-        assert_eq!(MainnetV0::transaction_fee_version(height - 1)?, active);
         let process = Process::<MainnetV0>::load()?;
         let stack = process.get_stack(ProgramID::credits())?;
         let size = |name: &str, version| plaintext_size_in_bytes(&stack, &name.parse()?, Some(version));
@@ -1934,6 +1931,8 @@ finalize verify:
         let cost = |version| cost_per_command(&stack, &types, &command, ConsensusFeeVersion::V3, Some(version));
         assert_eq!(cost(before)?, 14_000);
         assert_eq!(cost(active)?, 17_300);
+        assert_eq!(cost(before)? / MainnetV0::ARC_0005_COMPUTE_DISCOUNT, 560);
+        assert_eq!(cost(active)? / MainnetV0::ARC_0005_COMPUTE_DISCOUNT, 692);
         Ok(())
     }
 
@@ -1959,6 +1958,7 @@ finalize verify:
         let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_key))?;
 
         let mut cases: Vec<(BuiltinAddress<N>, BuiltinAction<N>, &str)> = vec![
+            (Legacy(legacy), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
             (Legacy(legacy), Transfer { recipient: Transparent(ml_dsa), amount: 1 }, "transfer_public"),
             (Transparent(ml_dsa), Transfer { recipient: Transparent(p521), amount: 1 }, "transfer_public"),
             (Transparent(p521), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
@@ -1976,17 +1976,15 @@ finalize verify:
             (Transparent(p521), ClaimUnbondPublic { staker: Transparent(p521) }, "claim_unbond_public"),
             (Transparent(ml_dsa), SetValidatorState { is_open: false }, "set_validator_state"),
         ];
-        if N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some() {
-            cases.extend([
-                (
-                    Legacy(legacy),
-                    BondPublic { validator: Transparent(ml_dsa), withdrawal: Legacy(legacy), amount: 1 },
-                    "bond_public",
-                ),
-                (Transparent(p521), UnbondPublic { staker: Legacy(legacy), amount: 1 }, "unbond_public"),
-                (Legacy(legacy), ClaimUnbondPublic { staker: Legacy(legacy) }, "claim_unbond_public"),
-            ]);
-        }
+        cases.extend([
+            (
+                Legacy(legacy),
+                BondPublic { validator: Transparent(ml_dsa), withdrawal: Legacy(legacy), amount: 1 },
+                "bond_public",
+            ),
+            (Transparent(p521), UnbondPublic { staker: Legacy(legacy), amount: 1 }, "unbond_public"),
+            (Legacy(legacy), ClaimUnbondPublic { staker: Legacy(legacy) }, "claim_unbond_public"),
+        ]);
 
         let process = Process::<N>::load()?;
         let credits = process.get_stack(ProgramID::<N>::from_str("credits.aleo")?)?;
@@ -2012,8 +2010,12 @@ finalize verify:
             body.base_fee = body.minimum_base_fee_for(scheme)?;
             let name = body.function_name()?;
 
+            let key_pricing = match body.action {
+                Transfer { .. } => ConsensusVersion::V24,
+                _ => version,
+            };
             let credits_cost =
-                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(version))?;
+                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(key_pricing))?;
             if body.finalize_cost()? != credits_cost {
                 mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
             }

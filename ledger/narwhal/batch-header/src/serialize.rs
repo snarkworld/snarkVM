@@ -60,7 +60,7 @@ impl<'de, N: Network> Deserialize<'de> for BatchHeader<N> {
                 let committee_id = DeserializeExt::take_from_value::<D>(&mut header, "committee_id")?;
                 let batch_header = if header.get("version").is_some() {
                     let version: u8 = DeserializeExt::take_from_value::<D>(&mut header, "version")?;
-                    if version != 2 || N::CREDITS_T_STAKING_HEIGHT.is_none() {
+                    if version != 2 {
                         return Err(de::Error::custom("Invalid batch header version"));
                     }
                     let genesis = DeserializeExt::take_from_value::<D>(&mut header, "genesis")?;

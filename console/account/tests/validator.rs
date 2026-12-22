@@ -67,11 +67,13 @@ fn legacy_uses_the_existing_field_and_peer_binding_messages() -> Result<()> {
 #[test]
 fn transparent_signatures_bind_role_key_and_batch_id() -> Result<()> {
     use ValidatorSigningContext::{BatchAuthor, BatchEndorsement, PeerAuth};
-    let batch_id = Field::from_u64(49);
+    let batch_id = Field::<N>::from_u64(49);
     let author = BatchAuthor { batch_id };
     let endorsement = BatchEndorsement { batch_id };
-    let binding = b"transport transcript";
+    let bytes = batch_id.to_bytes_le()?;
+    let binding = bytes.as_slice();
     let peer = PeerAuth { binding };
+    let client = ValidatorSigningContext::P2pPeer { binding };
     let p521 = ValidatorSigningKey::<N>::P521(p521_key(1)?, KemBinding::NONE);
     let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[73; 32])), KemBinding::NONE);
     let mismatched_p521 = ValidatorSigningKey::<N>::P521(p521_key(2)?, KemBinding::NONE).identity()?;
@@ -79,25 +81,21 @@ fn transparent_signatures_bind_role_key_and_batch_id() -> Result<()> {
         ValidatorSigningKey::<N>::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[74; 32])), KemBinding::NONE)
             .identity()?;
     let rng = &mut TestRng::fixed(40);
-    if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-        assert!(p521.sign(&author, rng).is_err());
-        assert!(ml_dsa.sign(&peer, rng).is_err());
-        assert!(ValidatorSignature::<N>::from_bytes_le(&[1]).unwrap_err().to_string().contains("require dev-network"));
-        assert!(
-            ValidatorSignature::<N>::from_bytes_le_unchecked(&[2])
-                .unwrap_err()
-                .to_string()
-                .contains("require dev-network")
-        );
-        return Ok(());
-    }
-
     for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 264), (ml_dsa, mismatched_ml_dsa, 1, 5326)] {
         let identity = signer.identity()?;
         let author_sig = signer.sign(&author, rng)?;
         let endorsement_sig = signer.sign(&endorsement, rng)?;
         let peer_sig = signer.sign(&peer, rng)?;
-        for (signature, context) in [(&author_sig, &author), (&endorsement_sig, &endorsement), (&peer_sig, &peer)] {
+        let client_sig = signer.sign(&client, rng)?;
+        let contexts = [&author, &endorsement, &peer, &client];
+        for (index, signature) in [&author_sig, &endorsement_sig, &peer_sig, &client_sig].into_iter().enumerate() {
+            let context = contexts[index];
+            for (other, role) in contexts.iter().enumerate() {
+                assert_eq!(signature.verify(role).is_ok(), other == index);
+            }
+            let ValidatorSignature::Transparent(sig) = signature else { bail!("Expected an identity signature") };
+            assert!(!sig.verify_vote(sig.identity(), binding));
+            assert!(sig.verify_builtin(sig.identity(), binding).is_err());
             signature.verify_for(&identity, context)?;
             assert!(signature.verify_for(&wrong_key, context).is_err());
             assert!(
@@ -134,9 +132,6 @@ fn transparent_signatures_bind_role_key_and_batch_id() -> Result<()> {
 
 #[test]
 fn validator_receiving_identity_survives_restart() -> Result<()> {
-    if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-        return Ok(());
-    }
     let rng = &mut TestRng::fixed(4055);
     let view = ZViewKey::generate(rng);
     let signing = MlDsa65SigningKey::from_seed(&[82; 32]);
@@ -147,7 +142,11 @@ fn validator_receiving_identity_survives_restart() -> Result<()> {
     let context = ValidatorSigningContext::PeerAuth { binding: b"session" };
     let signature = signer(binding).sign(&context, rng)?;
     assert_eq!(ValidatorIdentity::<N>::from_bytes_le(&expected.to_bytes_le()?)?, expected);
-    assert!(ValidatorIdentity::<N>::from_bytes_le(&[2; 66]).is_err());
+    for kind in [2, 128, 255] {
+        let mut bytes = expected.to_bytes_le()?;
+        bytes[0] = kind;
+        assert!(ValidatorIdentity::<N>::from_bytes_le(&bytes).is_err());
+    }
     let mut trailing = expected.to_bytes_le()?;
     trailing.push(0);
     assert!(ValidatorIdentity::<N>::from_bytes_le(&trailing).is_err());
@@ -161,9 +160,6 @@ fn validator_receiving_identity_survives_restart() -> Result<()> {
 
 #[test]
 fn transparent_validator_envelopes_reject_noncanonical_encodings() -> Result<()> {
-    if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-        return Ok(());
-    }
     let peer: ValidatorSigningContext<'_, N> = ValidatorSigningContext::PeerAuth { binding: b"transcript" };
     let rng = &mut TestRng::fixed(41);
     let p521 = ValidatorSigningKey::P521(p521_key(1)?, KemBinding::NONE).sign(&peer, rng)?;

@@ -207,18 +207,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(committee)
     }
 
-    pub(super) fn check_identity_deployment(&self, transaction: &Transaction<N>, height: u32) -> Result<()> {
-        if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
-            return Ok(());
-        }
-        if let Transaction::Deploy(_, _, owner, deployment, _) = transaction {
-            self.check_upgrade_owner(deployment, owner, height)?;
-            if N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height < activation) {
-                ensure!(
-                    !Stack::new(&self.process, deployment.program())?.uses_identities(),
-                    "Identity literals are inactive"
-                );
-            }
+    pub(super) fn check_identity_deployment(transaction: &Transaction<N>, height: u32) -> Result<()> {
+        if let Transaction::Deploy(_, _, _, deployment, _) = transaction {
+            deployment.program().check_identity_literals(N::identities_active(height))?;
         }
         Ok(())
     }
@@ -227,7 +218,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
         cfg_iter!(transactions).try_for_each(|transaction| {
             let transaction = transaction.transaction();
-            self.check_identity_deployment(transaction, height)?;
+            Self::check_identity_deployment(transaction, height)?;
             if let Transaction::Builtin(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,
@@ -345,22 +336,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     pub(super) fn ensure_builtin_active(signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
-        ensure!(
-            N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|activation| height >= activation),
-            "Native transparent credits are inactive at height {height}"
-        );
+        ensure!(N::identities_active(height), "Native transparent credits are inactive at height {height}");
         check_credits_inputs(signed.body.signer, &signed.body.action)?;
         match signed.body.action {
             BuiltinAction::ProtocolVote(_) => {
                 ensure!(is_proof_switch_enforced::<N>(height), "Protocol votes are inactive")
-            }
-            BuiltinAction::Transfer { recipient, .. } => {
-                ensure!(
-                    matches!(signed.body.signer, BuiltinAddress::Legacy(_))
-                        || N::ONE_WAY_TRANSFER_HEIGHT.is_none_or(|start| height < start)
-                        || !matches!(recipient, BuiltinAddress::Legacy(_)),
-                    "Transfers from a new identity to a legacy recipient are disabled"
-                );
             }
             BuiltinAction::PublicCall { .. } => {
                 ensure!(
@@ -369,18 +349,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     "Public calls are inactive"
                 );
             }
-            ref action if action.uses_legacy_staker(signed.body.signer) => {
-                ensure!(
-                    legacy_delegation_active::<N>(height),
-                    "Legacy delegation to transparent validators is inactive at height {height}"
-                );
-            }
-            _ => {
-                ensure!(
-                    N::CREDITS_T_STAKING_HEIGHT.is_some_and(|activation| height >= activation),
-                    "Native staking is inactive at height {height}"
-                );
-            }
+            _ => {}
         }
         Ok(())
     }
@@ -546,10 +515,6 @@ fn check_credits_inputs<N: Network>(signer: BuiltinAddress<N>, action: &BuiltinA
         _ => (),
     }
     Ok(())
-}
-
-fn legacy_delegation_active<N: Network>(height: u32) -> bool {
-    N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|activation| height >= activation)
 }
 
 fn builtin_account<N: Network>(address: &BuiltinAddress<N>) -> Result<(ProgramID<N>, Plaintext<N>)> {
@@ -879,7 +844,7 @@ finalize forward:
             vm.process().lock().add_program(program)?;
             store.initialize_mapping(*program.id(), name.parse()?)?;
         }
-        let height = CurrentNetwork::ONE_WAY_TRANSFER_HEIGHT.context("Missing activation")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let signer = TestSigner::ml_dsa(15);
         fund(&vm, &signer)?;
         let payer = signer.builtin_address()?;
@@ -969,7 +934,7 @@ function hidden:
     fn test_public_balances(vm: &TestVm, program: ProgramID<CurrentNetwork>, issuer: bool) -> Result<()> {
         use crate::vm::test_helpers::sample_finalize_state;
         let store = vm.finalize_store();
-        let height = CurrentNetwork::ONE_WAY_TRANSFER_HEIGHT.context("Missing migration height")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let old = TestSigner::legacy(88)?;
         let new = TestSigner::ml_dsa(16);
         let third = TestSigner::p521(17)?;
@@ -1193,12 +1158,12 @@ function hidden:
     fn test_identity_instructions() -> Result<()> {
         use crate::vm::test_helpers::{CurrentAleo, sample_finalize_state};
         use console::{
-            account::{IdentitySignature, KemBinding, ZSigningKey},
+            account::{KemBinding, ZSigningKey},
             program::LiteralType,
         };
         use snarkvm_synthesizer_program::StackTrait;
 
-        let Some(height) = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let (vm, _) = staking_vm()?;
         for op in ["lt", "lte", "gt", "gte"] {
             let invalid = Program::from_str(&format!(
@@ -1235,6 +1200,11 @@ function hidden:
                 get.or_use balances[r1] 0u64 into r3;
                 output r2 as boolean.public;
                 output r3 as u64.public;
+
+            view as_field:
+                input r0 as address.public;
+                cast r0 into r1 as field;
+                output r1 as field.public;
 
             view hash_owner:
                 input r0 as address.public;
@@ -1273,13 +1243,29 @@ function hidden:
             let kem = KemBinding::ml_kem_768([3; 64]);
             let short = TAddress::from_signer(key, kem);
             let identity = Literal::Transparent(short);
-            let signature: Literal<CurrentNetwork> =
-                Literal::IdentitySignature(IdentitySignature::sign_program(key, kem, &message.to_bytes_le()?)?);
             assert_eq!(identity.to_type(), LiteralType::Address);
+            assert!(Address::<CurrentNetwork>::from_str(&short.to_string()).is_err());
+            for (owner, valid) in [(old.to_string(), true), (short.to_string(), false)] {
+                let record = format!("{{ owner: {owner}.private, amount: 1u64.private, _nonce: 0group.public }}");
+                assert_eq!(
+                    record.parse::<console::program::Record<CurrentNetwork, Plaintext<CurrentNetwork>>>().is_ok(),
+                    valid
+                );
+            }
+            for statement in [format!("assert.eq {short} {short};"), format!("output {short} as address.constant;")] {
+                let invalid = Program::from_str(&format!(
+                    "program proof_constant.aleo;
+                     function echo:
+                         input r0 as address.public;
+                         {statement}"
+                ))?;
+                assert!(invalid.check_identity_literals(true).is_err());
+                assert!(invalid.check_identity_literals(false).is_err());
+                assert!(vm.process().lock().add_program(&invalid).is_err());
+            }
             assert!(identity.cast(LiteralType::Field).is_err());
             assert!(identity.cast_lossy(LiteralType::Group).is_err());
-            assert!(signature.to_bytes_le().is_err());
-            assert!(Literal::<CurrentNetwork>::from_str(&signature.to_string()).is_err());
+            assert!(Literal::<CurrentNetwork>::from_bytes_le(&[19, 0]).is_err());
             {
                 let literal = &identity;
                 assert_eq!(&Literal::from_str(&literal.to_string())?, literal);
@@ -1326,6 +1312,8 @@ function hidden:
             assert!(check(height - 1, "inspect", vec![old.clone(), user.clone()]).is_err());
             assert_eq!(check(height, "inspect", vec![old.clone(), user.clone()])?, vec![no, message.clone()]);
             assert_eq!(check(height, "inspect", vec![user.clone(), user.clone()])?, vec![yes, message.clone()]);
+            assert!(check(height, "as_field", vec![user.clone()]).is_err());
+            assert!(check(height, "as_field", vec![old.clone()]).is_ok());
             let hashed = check(height, "hash_owner", vec![user.clone()])?;
             assert_eq!(hashed, vec![Value::from(Literal::Field(CurrentNetwork::hash_psd2(&user.to_fields()?)?))]);
             assert_ne!(hashed, check(height, "hash_owner", vec![old.clone()])?);
@@ -1341,7 +1329,7 @@ function hidden:
 
     fn staking_vm() -> Result<(TestVm, u32)> {
         let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
-        let staking = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing development staking height")?;
+        let staking = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         Ok((vm, staking))
     }
 
@@ -1409,7 +1397,7 @@ function hidden:
 
     fn legacy_delegation_vm() -> Result<(TestVm, u32, TestSigner, TestSigner)> {
         let (vm, _) = staking_vm()?;
-        let height = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.context("Missing legacy delegation height")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let validator = TestSigner::p521(41)?;
         let validator_withdrawal = TestSigner::ml_dsa(41);
         for signer in [&validator, &validator_withdrawal] {
@@ -1424,6 +1412,49 @@ function hidden:
             withdrawal: BuiltinAddress::Transparent(withdrawal.address()?),
             commission: 12,
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_identity_delegates_to_legacy_validator() -> Result<()> {
+        let (vm, height) = staking_vm()?;
+        let validator = TestSigner::legacy(71)?;
+        let owner = TestSigner::ml_dsa(72);
+        let payout = TestSigner::legacy(73)?;
+        let authority = TestSigner::p521(74)?;
+        for signer in [&owner, &payout, &authority] {
+            fund(&vm, signer)?;
+        }
+        let withdrawal = authority.builtin_address()?;
+        for member in [&validator, &TestSigner::legacy(75)?, &TestSigner::legacy(76)?] {
+            fund(&vm, member)?;
+            accept(&vm, height, member, BuiltinAction::BondValidator {
+                amount: MIN_VALIDATOR_STAKE,
+                withdrawal,
+                commission: 0,
+            })?;
+        }
+        let staker = owner.builtin_address()?;
+        let recipient = payout.builtin_address()?;
+        accept(&vm, height, &owner, BuiltinAction::BondPublic {
+            validator: validator.builtin_address()?,
+            withdrawal: recipient,
+            amount: MIN_DELEGATOR_STAKE,
+        })?;
+        accept(&vm, height, &validator, BuiltinAction::SetValidatorState { is_open: false })?;
+        let mapping = |name: &str| vm.finalize_store().get_mapping_speculative(ProgramID::credits(), name.parse()?);
+        let raw = StakingMappings {
+            committee: mapping("committee")?,
+            bonded: mapping("bonded")?,
+            delegated: mapping("delegated")?,
+        };
+        let (committee, positions) = raw.into_stakes(10, true)?;
+        ensure_stakers_matches(&committee, &positions)?;
+        assert_eq!(committee.get_stake(validator.legacy_address()?), MIN_VALIDATOR_STAKE + MIN_DELEGATOR_STAKE);
+        accept(&vm, height, &payout, BuiltinAction::UnbondPublic { staker, amount: MIN_DELEGATOR_STAKE })?;
+        let before = balance(&vm, recipient)?;
+        accept(&vm, height + UNBONDING_DELAY, &validator, BuiltinAction::ClaimUnbondPublic { staker })?;
+        assert_eq!(balance(&vm, recipient)?, before + MIN_DELEGATOR_STAKE);
         Ok(())
     }
 
@@ -1443,7 +1474,7 @@ function hidden:
             amount: MIN_DELEGATOR_STAKE,
         };
 
-        assert_eq!(height, 1200);
+        assert_eq!(height, CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?);
         let opening_balance = balance(&vm, owner)?;
         assert!(execute(&vm, height - 1, &staker, deposit.clone()).is_err());
         assert_eq!(balance(&vm, owner)?, opening_balance);
@@ -1769,7 +1800,7 @@ function hidden:
             amount: MIN_VALIDATOR_STAKE - MIN_VALIDATOR_SELF_STAKE,
         };
         let transfer = BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(staker_address), amount: 0 };
-        assert_eq!(accept(&vm, height - 1, &staker, transfer)?.len(), 3);
+        assert!(execute(&vm, height - 1, &staker, transfer).is_err());
         let staker_balance = state.amount_at(ProgramID::credits(), "account", &staker_key)?;
         assert!(execute(&vm, height - 1, &staker, deposit.clone()).is_err());
         assert_eq!(state.amount_at(ProgramID::credits(), "account", &staker_key)?, staker_balance);
@@ -2106,9 +2137,9 @@ function hidden:
     }
 
     #[test]
-    fn test_one_way_migration() -> Result<()> {
+    fn test_v25_all_transfer_directions() -> Result<()> {
         let (vm, _, validator, other) = legacy_delegation_vm()?;
-        let height = CurrentNetwork::ONE_WAY_TRANSFER_HEIGHT.context("Missing migration height")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let legacy = TestSigner::legacy(45)?;
         fund(&vm, &legacy)?;
         let recipient = legacy.builtin_address()?;
@@ -2117,10 +2148,10 @@ function hidden:
         assert_eq!(balance(&vm, destination)?, MIN_BOND_CALL);
         for signer in [&validator, &other] {
             let reverse = BuiltinAction::Transfer { recipient, amount: MIN_BOND_CALL };
-            accept(&vm, height - 1, signer, reverse.clone())?;
-            let before = balance(&vm, signer.builtin_address()?)?;
-            assert!(execute(&vm, height, signer, reverse).is_err());
-            assert_eq!(balance(&vm, signer.builtin_address()?)?, before);
+            assert!(execute(&vm, height - 1, signer, reverse.clone()).is_err());
+            let before = balance(&vm, recipient)?;
+            accept(&vm, height, signer, reverse)?;
+            assert_eq!(balance(&vm, recipient)?, before + MIN_BOND_CALL);
             accept(&vm, height, &legacy, BuiltinAction::Transfer {
                 recipient: signer.builtin_address()?,
                 amount: MIN_BOND_CALL,
@@ -2136,7 +2167,7 @@ function hidden:
     #[test]
     fn test_native_staking_preserves_m1_transfer_finalization() -> Result<()> {
         let (vm, _) = staking_vm()?;
-        let height = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing transfer activation")?;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         let rng = &mut TestRng::fixed(120);
         let legacy_key = PrivateKey::<CurrentNetwork>::new(rng)?;
         let legacy = Address::try_from(&legacy_key)?;

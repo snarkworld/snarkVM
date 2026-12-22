@@ -528,7 +528,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         )?;
 
         self.check_builtins_for_finalize(block.height(), block.transactions())?;
-        let expected_finalize_root = (N::CREDITS_T_ACTIVATION_HEIGHT == Some(block.height())
+        let expected_finalize_root = (N::identities_active(block.height())
+            && !N::identities_active(block.height().saturating_sub(1))
             || block.transactions().iter().any(|tx| tx.is_builtin()))
         .then(|| block.finalize_root());
 

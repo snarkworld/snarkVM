@@ -481,8 +481,7 @@ finalize foo:
             .unwrap();
         let insufficient_fee = ledger.vm.execute_fee_authorization(insufficient_fee_authorization, None, rng).unwrap();
         let insufficient_fee_transaction =
-            Transaction::from_deployment(transaction.owner().unwrap().clone(), deployment.clone(), insufficient_fee)
-                .unwrap();
+            Transaction::from_deployment(*transaction.owner().unwrap(), deployment.clone(), insufficient_fee).unwrap();
         assert!(ledger.check_transaction_basic(&insufficient_fee_transaction, None, rng).is_err());
     }
 }
@@ -1372,7 +1371,7 @@ function create_duplicate_record:
 
         // Extract the deployment and owner.
         let deployment = transaction.deployment().unwrap().clone();
-        let owner = transaction.owner().unwrap().clone();
+        let owner = *transaction.owner().unwrap();
 
         // Create a new fee for the execution.
         let fee_authorization = ledger
@@ -3941,7 +3940,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let genesis = ledger.latest_block();
     let replay_storage = StorageMode::new_test(None);
     let replay = CurrentLedger::load(genesis.clone(), replay_storage.clone())?;
-    let activation = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing dev activation height")?;
+    let activation = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
     let credits = ProgramID::credits();
     let account = Identifier::from_str("account")?;
     let legacy_signer = BuiltinAddress::Legacy(address);
@@ -4271,7 +4270,7 @@ fn test_validator_registration_and_replay() -> Result<()> {
     let restart_store = crate::test_helpers::CurrentConsensusStore::open(StorageMode::new_test(None))?;
     let restart_vm = VM::from(restart_store.clone())?;
     restart_vm.add_next_block(&genesis)?;
-    let height = CurrentNetwork::ONE_WAY_TRANSFER_HEIGHT.context("Missing transfer cutoff")?;
+    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
     let advance = |transactions, rng: &mut TestRng| -> Result<_> {
         let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
             &private_key,
@@ -4387,7 +4386,7 @@ fn test_validator_registration_and_replay() -> Result<()> {
             sign(BuiltinAction::Transfer { recipient, amount }, None, false, salt, rng)
         };
         let old_destination = pay(BuiltinAddress::Legacy(address), 1, 3, rng)?;
-        assert!(ledger.check_transaction_basic(&old_destination, None, rng).is_err());
+        ledger.check_transaction_basic(&old_destination, None, rng)?;
         let onward = pay(BuiltinAddress::Transparent(withdrawal), 1_000_000, 4, rng)?;
         let overspend = pay(BuiltinAddress::Transparent(withdrawal), 10_000_000, 5, rng)?;
         let fees = *onward.base_fee_amount()? + *overspend.base_fee_amount()?;
@@ -4459,12 +4458,11 @@ fn test_validator_registration_and_replay() -> Result<()> {
 #[test]
 fn test_identity_program_activation_and_replay() -> Result<()> {
     use console::account::{MlDsa65SigningKey, ZSigningKey, ZViewKey};
-    use snarkvm_synthesizer::program::StackTrait;
 
     let rng = &mut TestRng::fixed(4054);
-    let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
+    let crate::test_helpers::TestEnv { ledger, private_key, .. } = crate::test_helpers::sample_test_env(rng);
     let replay = CurrentLedger::load(ledger.latest_block(), StorageMode::new_test(None))?;
-    let activation = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing identity activation")?;
+    let activation = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
     let key = MlDsa65SigningKey::from_seed(&[42; 32]);
     let signer = ZSigningKey::MlDsa65(&key);
     let destination = signer.address(&ZViewKey::generate(rng))?;
@@ -4526,92 +4524,5 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
         assert_eq!(value.as_ref(), Some(&message));
     }
 
-    // The signed administrator changes while the constructor remains byte-for-byte identical.
-    let edition = |admin: String, extra: &str| {
-        Program::<CurrentNetwork>::from_str(&format!(
-            "program identity_admin.aleo;
-        function increment:
-            input r0 as u64.public;
-            add r0 1u64 into r1;
-            output r1 as u64.public;
-        {extra}
-        constructor:
-            assert.eq program_owner {admin};"
-        ))
-    };
-    let initial = edition(address.to_string(), "")?;
-    let first = edition(address.to_string(), "function first:")?;
-    let second = edition(address.to_string(), "function first: function second:")?;
-    let accept = |tx: Transaction<CurrentNetwork>, rng: &mut TestRng| -> Result<()> {
-        ledger.vm.check_transaction(&tx, None, rng)?;
-        assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
-        assert_eq!(tx, Transaction::from_str(&tx.to_string())?);
-        assert_eq!(advance(vec![tx], rng)?.transactions().num_accepted(), 1);
-        Ok(())
-    };
-    accept(ledger.vm.deploy(&private_key, &initial, None, 0, None, rng)?, rng)?;
-    let wrong = PrivateKey::<CurrentNetwork>::new(rng)?;
-    let upgrade = |previous, signer, program, rng: &mut TestRng| {
-        ledger.vm.deploy_with_identity_owner(&private_key, previous, signer, destination.kem_binding(), program, rng)
-    };
-    assert!(upgrade(Some(&wrong), signer, &first, rng).is_err());
-    assert!(upgrade(None, signer, &first, rng).is_err());
-    assert!(ledger.vm.transfer_program_owner(&private_key, &wrong, owner, &first, rng).is_err());
-    let changed = edition(owner.to_string(), "function first:")?;
-    assert!(upgrade(Some(&private_key), signer, &changed, rng).is_err());
-    let transfer = ledger.vm.transfer_program_owner(&private_key, &private_key, owner, &first, rng)?;
-    ledger.vm.check_transaction(&transfer, None, rng)?;
-    if CurrentNetwork::IDENTITY_SIGNATURE_HEIGHT.is_none() {
-        assert!(upgrade(Some(&private_key), signer, &first, rng).is_err());
-        let deployment = transfer.deployment().context("Missing handoff deployment")?;
-        let mut bytes = deployment.to_bytes_le()?;
-        let tag = bytes.len() - 66;
-        assert_eq!(bytes[tag], 1);
-        bytes[tag] = 0;
-        assert!(snarkvm_ledger_block::Deployment::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
-        let mut bytes = transfer.owner().context("Missing handoff owner")?.to_bytes_le()?;
-        let tag = bytes.len() - 66;
-        assert_eq!((bytes[33], bytes[tag]), (0, 1));
-        for offset in [33, tag] {
-            bytes[offset] ^= 1;
-            assert!(console::program::ProgramOwner::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
-            bytes[offset] ^= 1;
-        }
-        accept(transfer, rng)?;
-        for chain in [&ledger, &replay] {
-            assert_eq!(chain.vm.process().get_stack(initial.id())?.program_owner(), &Some(Literal::Transparent(owner)));
-        }
-        let stale = ledger.vm.deploy(&private_key, &second, None, 0, None, rng)?;
-        assert!(ledger.vm.check_transaction(&stale, None, rng).is_err());
-        return Ok(());
-    }
-    let handoff = upgrade(Some(&private_key), signer, &first, rng)?;
-    let d = handoff.deployment().context("Missing deployment")?;
-    assert_eq!(d.identity_owner(), Some(owner));
-    let fork = console::program::ProgramOwner::transfer(
-        &private_key,
-        owner,
-        ledger.latest_hash(),
-        d.to_deployment_id()?,
-        rng,
-    )?;
-    let other = Transaction::from_deployment(fork, d.clone(), handoff.fee_transition().context("Missing fee")?)?;
-    assert!(replay.vm.check_transaction(&other, None, rng).is_err());
-    accept(handoff, rng)?;
-    let stale = ledger.vm.deploy(&private_key, &second, None, 0, None, rng)?;
-    assert!(ledger.vm.check_transaction(&stale, None, rng).is_err());
-    let another = MlDsa65SigningKey::from_seed(&[81; 32]);
-    assert!(upgrade(None, ZSigningKey::MlDsa65(&another), &second, rng).is_err());
-    assert!(upgrade(Some(&private_key), signer, &second, rng).is_err());
-    let tx = upgrade(None, signer, &second, rng)?;
-    let id = tx.id();
-    accept(tx, rng)?;
-    for chain in [&ledger, &replay] {
-        let stored = chain.get_unconfirmed_transaction(&id)?;
-        assert_eq!(stored.owner().context("Missing owner")?.identity_owner(), Some(owner));
-        assert_eq!(chain.get_program(*initial.id())?, second);
-        assert_eq!(initial.constructor(), second.constructor());
-        assert_eq!(chain.vm.process().get_stack(initial.id())?.program_owner(), &Some(Literal::Transparent(owner)));
-    }
     Ok(())
 }

@@ -309,7 +309,6 @@ impl<N: Network> BatchHeader<N> {
         previous_certificate_ids: IndexSet<Field<N>>,
         signature: ValidatorSignature<N>,
     ) -> Result<Self> {
-        ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent batches are not enabled");
         ensure!(signature.as_legacy().is_none(), "Invalid transparent batch author signature");
         Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
         let batch_preimage = Self::encode_batch_contents(

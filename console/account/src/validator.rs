@@ -55,12 +55,9 @@ impl<N: Network> ToBytes for ValidatorIdentity<N> {
                 0u8.write_le(&mut writer)?;
                 address.write_le(writer)
             }
-            Self::Transparent(address) if N::CREDITS_T_STAKING_HEIGHT.is_some() => {
+            Self::Transparent(address) => {
                 1u8.write_le(&mut writer)?;
                 address.write_le(writer)
-            }
-            _ => {
-                Err(io::Error::new(io::ErrorKind::InvalidData, "Transparent validator identities require dev-network"))
             }
         }
     }
@@ -76,7 +73,7 @@ impl<N: Network> FromBytes for ValidatorIdentity<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         match u8::read_le(&mut reader)? {
             0 => Ok(Self::Legacy(Address::read_le(reader)?)),
-            1 if N::CREDITS_T_STAKING_HEIGHT.is_some() => Ok(Self::Transparent(TAddress::read_le(reader)?)),
+            1 => Ok(Self::Transparent(TAddress::read_le(reader)?)),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported validator identity")),
         }
     }
@@ -100,7 +97,7 @@ impl<N: Network> Serialize for ValidatorIdentity<N> {
 impl<'de, N: Network> Deserialize<'de> for ValidatorIdentity<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if text.len() == TAddress::TEXT_LENGTH && N::CREDITS_T_STAKING_HEIGHT.is_some() {
+        if text.len() == TAddress::TEXT_LENGTH {
             text.parse().map(Self::Transparent).map_err(de::Error::custom)
         } else {
             text.parse().map(Self::Legacy).map_err(de::Error::custom)
@@ -150,8 +147,6 @@ impl<N: Network> ValidatorSigningContext<'_, N> {
     }
 
     fn transparent_message(&self) -> Result<Vec<u8>> {
-        ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent validator signing requires dev-network");
-
         match self {
             Self::BatchAuthor { batch_id } | Self::BatchEndorsement { batch_id } => batch_id.to_bytes_le(),
             Self::PeerAuth { binding } | Self::P2pPeer { binding } => Ok(binding.to_vec()),
@@ -256,15 +251,7 @@ impl<N: Network> ValidatorSignature<N> {
     fn read_envelope<R: Read>(mut reader: R, read_legacy: impl FnOnce(R) -> IoResult<Signature<N>>) -> IoResult<Self> {
         match u8::read_le(&mut reader)? {
             LEGACY => Ok(Self::Legacy(read_legacy(reader)?)),
-            tag @ (ML_DSA_65 | P521) => {
-                if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Transparent validator signatures require dev-network",
-                    ));
-                }
-                Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?))
-            }
+            tag @ (ML_DSA_65 | P521) => Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?)),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown validator signature scheme")),
         }
     }
@@ -293,15 +280,7 @@ impl<N: Network> ToBytes for ValidatorSignature<N> {
                 LEGACY.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
-            Self::Transparent(sig) => {
-                if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Transparent validator signatures require dev-network",
-                    ));
-                }
-                sig.write_le(writer)
-            }
+            Self::Transparent(sig) => sig.write_le(writer),
         }
     }
 }

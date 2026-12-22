@@ -73,8 +73,6 @@ pub struct FinalizeTypes<N: Network> {
     /// The mapping of all destination registers to their defined types.
     /// Note that in a finalize context, all registers are finalize types.
     destinations: IndexMap<u64, FinalizeType<N>>,
-    /// A literal or address comparison requires the identity activation height.
-    pub(super) uses_identities: bool,
     public_body: bool,
 }
 
@@ -82,8 +80,7 @@ impl<N: Network> FinalizeTypes<N> {
     /// A public body uses plaintext registers and returns its async operands to the validator.
     pub(crate) fn public_body(stack: &Stack<N>, name: &Identifier<N>, body: &[Instruction<N>]) -> Result<Self> {
         let types = stack.get_register_types(name)?;
-        let mut result =
-            Self { public_body: true, inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false };
+        let mut result = Self { public_body: true, inputs: IndexMap::new(), destinations: IndexMap::new() };
         let mut add = |register: &Register<N>| -> Result<()> {
             let RegisterType::Plaintext(ty) = types.get_type(stack, register)? else {
                 bail!("Expected plaintext input")

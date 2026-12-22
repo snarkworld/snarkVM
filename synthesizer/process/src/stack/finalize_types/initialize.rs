@@ -26,8 +26,7 @@ impl<N: Network> FinalizeTypes<N> {
         constructor: &Constructor<N>,
     ) -> Result<Self> {
         // Initialize a map of registers to their types.
-        let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
+        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new(), public_body: false };
 
         // Check the commands are well-formed.
         for command in constructor.commands() {
@@ -55,8 +54,7 @@ impl<N: Network> FinalizeTypes<N> {
         stack: &Stack<N>,
         view: &snarkvm_synthesizer_program::ViewCore<N>,
     ) -> Result<Self> {
-        let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
+        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new(), public_body: false };
 
         // Type-check the inputs. View inputs are guaranteed to be plaintext at construction time.
         for input in view.inputs() {
@@ -76,8 +74,6 @@ impl<N: Network> FinalizeTypes<N> {
             if let Operand::ComponentChecksum(program_id, name) = output.operand() {
                 Self::check_component_checksum(stack, program_id, name)?;
             }
-            finalize_types.uses_identities |=
-                matches!(output.operand(), Operand::Literal(lit) if lit.is_identity_literal());
             let actual = finalize_types.get_type_from_operand(stack, output.operand())?;
             if &actual != output.finalize_type() {
                 bail!(
@@ -103,8 +99,7 @@ impl<N: Network> FinalizeTypes<N> {
     #[inline]
     pub(super) fn initialize_finalize_types_from_finalize(stack: &Stack<N>, finalize: &Finalize<N>) -> Result<Self> {
         // Initialize a map of registers to their types.
-        let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
+        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new(), public_body: false };
 
         // Initialize a list of input futures.
         let mut input_futures = Vec::new();
@@ -239,7 +234,6 @@ impl<N: Network> FinalizeTypes<N> {
     ) -> Result<()> {
         // Check the operands.
         for operand in command.operands() {
-            self.uses_identities |= matches!(operand, Operand::Literal(lit) if lit.is_identity_literal());
             // If the operand is `Operand::Checksum`, `Operand::Edition`, or `Operand::ProgramOwner` and it contains a
             // program ID, ensure that the program ID is imported by the current program.
             match operand {

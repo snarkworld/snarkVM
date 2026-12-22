@@ -19,7 +19,6 @@ impl<N: Network> Literal<N> {
     /// Parses a canonical short identity. Wallets project long destinations before signing.
     pub fn parse_transparent(string: &str) -> ParserResult<'_, TAddress> {
         map_res(recognize(pair(tag("aleo1"), many1(one_of("qpzry9x8gf2tvdw0s3jn54khce6mua7l")))), |text: &str| {
-            ensure!(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), "Transparent address literals are inactive");
             text.parse::<TAddress>()
         })(string)
     }
@@ -45,16 +44,7 @@ impl<N: Network> Parser for Literal<N> {
             map(U64::<N>::parse, |literal| Self::U64(literal)),
             map(U128::<N>::parse, |literal| Self::U128(literal)),
             map(Scalar::<N>::parse, |literal| Self::Scalar(literal)),
-            alt((
-                map(Signature::<N>::parse, |literal| Self::Signature(Box::new(literal))),
-                map_res(
-                    recognize(pair(tag("signid1"), many1(one_of("qpzry9x8gf2tvdw0s3jn54khce6mua7l")))),
-                    |text: &str| {
-                        ensure!(N::IDENTITY_SIGNATURE_HEIGHT.is_some(), "Identity signatures are inactive");
-                        text.parse::<IdentitySignature>().map(Self::IdentitySignature)
-                    },
-                ),
-            )),
+            map(Signature::<N>::parse, |literal| Self::Signature(Box::new(literal))),
             map(IdentifierLiteral::<N>::parse, |literal| Self::Identifier(Box::new(literal))),
             map(StringType::<N>::parse, |literal| Self::String(literal)),
             // This allows users to implicitly declare program IDs as literals.
@@ -91,7 +81,6 @@ impl<N: Network> Display for Literal<N> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             Self::Address(literal) => Display::fmt(literal, f),
-            Self::IdentitySignature(literal) => Display::fmt(literal, f),
             Self::Transparent(literal) => Display::fmt(literal, f),
             Self::Boolean(literal) => Display::fmt(literal, f),
             Self::Field(literal) => Display::fmt(literal, f),

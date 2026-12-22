@@ -33,7 +33,6 @@ impl<N: Network> ToBits for &Literal<N> {
         match self {
             Literal::Address(literal) => literal.write_bits_le(vec),
             Literal::Transparent(address) => address.as_bytes().write_bits_le(vec),
-            Literal::IdentitySignature(address) => address.as_bytes().write_bits_le(vec),
             Literal::Boolean(literal) => literal.write_bits_le(vec),
             Literal::Field(literal) => literal.write_bits_le(vec),
             Literal::Group(literal) => literal.write_bits_le(vec),
@@ -59,7 +58,6 @@ impl<N: Network> ToBits for &Literal<N> {
         match self {
             Literal::Address(literal) => literal.write_bits_be(vec),
             Literal::Transparent(address) => address.as_bytes().write_bits_be(vec),
-            Literal::IdentitySignature(address) => address.as_bytes().write_bits_be(vec),
             Literal::Boolean(literal) => literal.write_bits_be(vec),
             Literal::Field(literal) => literal.write_bits_be(vec),
             Literal::Group(literal) => literal.write_bits_be(vec),

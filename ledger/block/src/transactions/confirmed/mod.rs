@@ -738,7 +738,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(1, Uniform::rand(rng), false, true, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();
@@ -749,7 +749,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(1, Uniform::rand(rng), false, false, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();
@@ -760,7 +760,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();
@@ -771,7 +771,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, false, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();
@@ -782,7 +782,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, true, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();
@@ -793,7 +793,7 @@ mod test {
         let deployment_transaction =
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, false, rng);
         let rejected = Rejected::new_deployment(
-            deployment_transaction.owner().unwrap().clone(),
+            *deployment_transaction.owner().unwrap(),
             deployment_transaction.deployment().unwrap().clone(),
         );
         let fee = Transaction::from_fee(deployment_transaction.fee_transition().unwrap()).unwrap();

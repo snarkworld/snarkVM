@@ -32,7 +32,7 @@ impl<N: Network> BatchCertificate<N> {
         let version = u8::read_le(&mut reader)?;
         let genesis = match version {
             1 => None,
-            2 if N::CREDITS_T_STAKING_HEIGHT.is_some() => Some(N::BlockHash::read_le(&mut reader)?),
+            2 => Some(N::BlockHash::read_le(&mut reader)?),
             _ => return Err(error("Invalid batch certificate version")),
         };
 

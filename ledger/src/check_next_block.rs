@@ -444,6 +444,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
             cfg_iter!(certificates).try_for_each(|certificate| {
                 if uses_typed_committee || certificate.genesis_hash().is_some() {
+                    ensure!(N::identities_active(block.height()), "Typed certificates require V25");
                     Self::check_certificate_committee(certificate, &committee_lookback, genesis)
                 } else {
                     // The legacy check uses only the signers' combined stake.
@@ -537,9 +538,6 @@ mod tests {
 
     #[test]
     fn test_typed_certificate_requires_historical_roster_origin_and_quorum() -> Result<()> {
-        if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-            return Ok(());
-        }
         let rng = &mut TestRng::fixed(36);
         let mut scalar = [0u8; 66];
         scalar[65] = 99;
