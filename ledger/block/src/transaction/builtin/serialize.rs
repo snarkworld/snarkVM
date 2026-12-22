@@ -177,12 +177,6 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["compute"] = json!(compute);
                 fields["payload"] = json!(self.public_call().ok_or_else(|| anyhow!("Missing public call"))?.encode()?);
             }
-            BuiltinAction::ZTransfer { digest, length } => {
-                fields["digest"] = json!(digest);
-                fields["length"] = json!(length);
-                fields["payload"] =
-                    json!(self.z_transfer().ok_or_else(|| anyhow!("Missing Z payload"))?.to_bytes_le()?);
-            }
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
     }
@@ -191,12 +185,6 @@ impl<N: Network> SignedBuiltin<N> {
         let mut fields: Value = DeserializeExt::take_from_value::<D>(&mut value, "body")?;
         let signer: String = DeserializeExt::take_from_value::<D>(&mut fields, "signer")?;
         let function: String = DeserializeExt::take_from_value::<D>(&mut fields, "function")?;
-        let z_transfer = if function == "z_transfer" {
-            let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut fields, "payload")?;
-            Some(Box::new(ZTransfer::from_bytes_le(&bytes).map_err(de::Error::custom)?))
-        } else {
-            None
-        };
         let public_call = if function == "public_call" {
             let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut fields, "payload")?;
             Some(Box::new(PublicCall::decode(&bytes).map_err(de::Error::custom)?))
@@ -225,7 +213,7 @@ impl<N: Network> SignedBuiltin<N> {
         if !reader.is_empty() {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
-        Ok(Self { body, authorization, z_transfer, public_call })
+        Ok(Self { body, authorization, public_call })
     }
 }
 
@@ -292,13 +280,6 @@ impl<N: Network> BuiltinAction<N> {
                     compute: DeserializeExt::take_from_value::<D>(fields, "compute")?,
                 },
                 &["digest", "length", "compute", "payload"],
-            ),
-            "z_transfer" => (
-                Self::ZTransfer {
-                    digest: DeserializeExt::take_from_value::<D>(fields, "digest")?,
-                    length: DeserializeExt::take_from_value::<D>(fields, "length")?,
-                },
-                &["digest", "length", "payload"],
             ),
             "bond_validator" => (
                 Self::BondValidator {

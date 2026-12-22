@@ -21,7 +21,6 @@ use snarkvm_console_account::{
     TestRng,
     ZAddress,
     ZPayment,
-    ZRecord,
     ZSigningKey,
     ZViewKey,
     p521_builtin_public_key,
@@ -100,6 +99,9 @@ fn authenticated_delivery_and_key_separation() -> Result<()> {
     assert!(payment.open(0, &dest, &rotated).is_err());
     assert!(payment.open(0, &later, &rotated).is_err());
     assert!(payment.open(0, &other, &view).is_err());
+    let alternate = view.with_serial_key([5; 64]);
+    assert_eq!(&alternate.public_key(), dest.view_public_key());
+    assert!(payment.open(0, &dest, &alternate).is_err());
     let bytes = payment.as_bytes();
     let id = payment.id();
     assert_ne!(id, ZPayment::<N>::seal(genesis, &[(&dest, u64::MAX)], rng)?.id());
@@ -209,50 +211,5 @@ fn spend_witnesses_bind_chain_signer_and_signature_domain() -> Result<()> {
         }
         assert!(note.verify_spend(&payment, &auth).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn ledger_record_requires_the_exact_recipient_and_chain() -> Result<()> {
-    let rng = &mut TestRng::fixed(249);
-    let key = MlDsa65SigningKey::from_seed(&[7; 32]);
-    let view = ZViewKey::generate(rng);
-    let rotated = ZViewKey::generate(rng);
-    let owner = ZSigningKey::MlDsa65(&key).address(&view)?;
-    let other = ZAddress::from_ml_dsa_65_public_key(
-        &MlDsa65SigningKey::from_seed(&[8; 32]).public_key(),
-        &view.public_key(),
-        view.serial_commitment()?,
-    )?;
-    let genesis = Default::default();
-    assert!(ZRecord::<N>::seal(genesis, &owner, 0, rng).is_err());
-    let (record, original) = ZRecord::<N>::seal(genesis, &owner, u64::MAX, rng)?;
-    let opening = record.open(genesis, &owner, &view)?;
-    assert_eq!(opening.amount, u64::MAX);
-    assert!(original.nullifier().is_err());
-    assert_eq!(opening.nullifier()?, record.open(genesis, &owner, &view)?.nullifier()?);
-    let (second, _) = ZRecord::<N>::seal(genesis, &owner, u64::MAX, rng)?;
-    assert_ne!(opening.nullifier()?, second.open(genesis, &owner, &view)?.nullifier()?);
-    assert!(record.open(Field::<N>::from_u64(1).into(), &owner, &view).is_err());
-    assert!(record.open(genesis, &other, &view).is_err());
-    assert!(record.open(genesis, &owner, &rotated).is_err());
-    assert!(record.open(genesis, &ZSigningKey::MlDsa65(&key).address(&rotated)?, &rotated).is_err());
-    let seed = view.to_seed()?;
-    let shared = ZViewKey::from_seed(&seed).with_serial_key([5; 64]);
-    let alternate = ZSigningKey::MlDsa65(&key).address(&shared)?;
-    assert_eq!(alternate.view_public_key(), owner.view_public_key());
-    assert!(record.open(genesis, &owner, &shared).is_err());
-    let (delivery, _) = ZRecord::<N>::seal(genesis, &alternate, 12, rng)?;
-    assert!(delivery.open(genesis, &alternate, &view).is_err());
-    assert_eq!(delivery.open(genesis, &alternate, &shared)?.amount, 12);
-    let mut changed = record.clone();
-    changed.kem[0] ^= 1;
-    assert!(changed.open(genesis, &owner, &view).is_err());
-    let mut changed = record.clone();
-    changed.encrypted -= Field::from_u64(1);
-    assert!(changed.open(genesis, &owner, &view).is_err());
-    let mut changed = record;
-    changed.commitment += Field::from_u64(1);
-    assert!(changed.open(genesis, &owner, &view).is_err());
     Ok(())
 }

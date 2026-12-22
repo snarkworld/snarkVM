@@ -172,8 +172,7 @@ pub trait Network:
     /// The activation height of native transparent credits on disposable development chains.
     const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(120) } else { None };
 
-    /// Private settlement and proofless application calls have no activation in the credits release.
-    const CREDITS_Z_ACTIVATION_HEIGHT: Option<u32> = None;
+    /// Proofless application calls have no activation in the credits release.
     const PUBLIC_CALL_HEIGHT: Option<u32> = None;
 
     /// Program signatures and identity-signed deployments require a separate consensus activation.

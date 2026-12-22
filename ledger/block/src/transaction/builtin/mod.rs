@@ -19,9 +19,6 @@ pub use vote::*;
 mod public_call;
 pub use public_call::PublicCall;
 
-mod z_transfer;
-pub use z_transfer::{ZInput, ZTransfer};
-
 mod bytes;
 pub(crate) mod serialize;
 
@@ -90,7 +87,6 @@ pub enum BuiltinAction<N: Network> {
     ClaimUnbondPublic { staker: BuiltinAddress<N> },
     SetValidatorState { is_open: bool },
     PublicCall { digest: Field<N>, length: u16, compute: u64 },
-    ZTransfer { digest: Field<N>, length: u16 },
 }
 
 impl<N: Network> BuiltinAction<N> {
@@ -114,7 +110,6 @@ enum BuiltinFunction {
     UnbondPublic = 5,
     ClaimUnbondPublic = 6,
     SetValidatorState = 7,
-    ZTransfer = 240,
     PublicCall = 242,
 }
 
@@ -129,7 +124,6 @@ impl BuiltinFunction {
             Self::ClaimUnbondPublic => "claim_unbond_public",
             Self::SetValidatorState => "set_validator_state",
             Self::PublicCall => "public_call",
-            Self::ZTransfer => "z_transfer",
         }
     }
 
@@ -178,7 +172,6 @@ impl BuiltinFunction {
                 }
             }
             Self::PublicCall | Self::ProtocolVote => public_compute,
-            Self::ZTransfer => 100_000,
         }
     }
 }
@@ -225,7 +218,7 @@ impl<N: Network> BuiltinBody<N> {
     pub fn storage_cost(&self, scheme: BuiltinScheme) -> Result<u64> {
         // The transaction header includes two tags and a 32-byte transaction ID.
         let extra = match self.action {
-            BuiltinAction::PublicCall { length, .. } | BuiltinAction::ZTransfer { length, .. } => usize::from(length),
+            BuiltinAction::PublicCall { length, .. } => usize::from(length),
             _ => 0,
         };
         let size = u64::try_from(34 + self.to_bytes_le()?.len() + scheme.authorization_size() + extra)?;
@@ -269,20 +262,19 @@ impl<N: Network> BuiltinBody<N> {
 
     fn function(&self) -> Result<BuiltinFunction> {
         use BuiltinAction::*;
-        use BuiltinAddress::{Legacy, Transparent};
 
         ensure!(
             !self.action.uses_legacy_staker(self.signer) || N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some(),
             "Legacy delegation is disabled on this network"
         );
 
-        match (&self.action, self.signer) {
-            (ProtocolVote(vote), _) => {
+        match &self.action {
+            ProtocolVote(vote) => {
                 vote.check_entries()?;
                 Ok(BuiltinFunction::ProtocolVote)
             }
-            (Transfer { .. }, _) => Ok(BuiltinFunction::Transfer),
-            (PublicCall { length, compute, .. }, _) => {
+            Transfer { .. } => Ok(BuiltinFunction::Transfer),
+            PublicCall { length, compute, .. } => {
                 ensure!(
                     N::PUBLIC_CALL_HEIGHT.is_some()
                         && (1..=self::PublicCall::<N>::MAX_BYTES).contains(length)
@@ -291,19 +283,11 @@ impl<N: Network> BuiltinBody<N> {
                 );
                 Ok(BuiltinFunction::PublicCall)
             }
-            (ZTransfer { length, .. }, Transparent(_)) => {
-                ensure!(
-                    N::CREDITS_Z_ACTIVATION_HEIGHT.is_some() && (1..=8192).contains(length),
-                    "Invalid or disabled Z transfer"
-                );
-                Ok(BuiltinFunction::ZTransfer)
-            }
-            (ZTransfer { .. }, Legacy(_)) => bail!("Z transfers require a new identity"),
-            (BondValidator { .. }, _) => Ok(BuiltinFunction::BondValidator),
-            (BondPublic { .. }, _) => Ok(BuiltinFunction::BondPublic),
-            (UnbondPublic { .. }, _) => Ok(BuiltinFunction::UnbondPublic),
-            (ClaimUnbondPublic { .. }, _) => Ok(BuiltinFunction::ClaimUnbondPublic),
-            (SetValidatorState { .. }, _) => Ok(BuiltinFunction::SetValidatorState),
+            BondValidator { .. } => Ok(BuiltinFunction::BondValidator),
+            BondPublic { .. } => Ok(BuiltinFunction::BondPublic),
+            UnbondPublic { .. } => Ok(BuiltinFunction::UnbondPublic),
+            ClaimUnbondPublic { .. } => Ok(BuiltinFunction::ClaimUnbondPublic),
+            SetValidatorState { .. } => Ok(BuiltinFunction::SetValidatorState),
         }
     }
 
@@ -327,7 +311,6 @@ enum BuiltinAuthorization<N: Network> {
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
     authorization: BuiltinAuthorization<N>,
-    z_transfer: Option<Box<ZTransfer<N>>>,
     public_call: Option<Box<PublicCall<N>>>,
 }
 
@@ -337,7 +320,7 @@ impl<N: Network> SignedBuiltin<N> {
         body.validate()?;
         ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
         let signature = Signature::sign_builtin(key, &body.to_bytes_le()?, rng)?;
-        Ok(Self { body, public_call: None, z_transfer: None, authorization: BuiltinAuthorization::Legacy(signature) })
+        Ok(Self { body, public_call: None, authorization: BuiltinAuthorization::Legacy(signature) })
     }
 
     /// Signs a public call from a P-521 transparent account.
@@ -357,12 +340,7 @@ impl<N: Network> SignedBuiltin<N> {
             "Key does not match signer"
         );
         let signature = IdentitySignature::sign_builtin(key, kem, &body.to_bytes_le()?)?;
-        let signed = Self {
-            body,
-            public_call: None,
-            z_transfer: None,
-            authorization: BuiltinAuthorization::Transparent(signature),
-        };
+        let signed = Self { body, public_call: None, authorization: BuiltinAuthorization::Transparent(signature) };
         signed.check_scheme()?;
         Ok(signed)
     }
@@ -389,7 +367,6 @@ impl<N: Network> SignedBuiltin<N> {
     pub fn verify(&self) -> Result<()> {
         self.body.validate()?;
         self.check_scheme()?;
-        self.check_z_payload()?;
         self.check_public_call()?;
         match (&self.authorization, self.body.signer) {
             (BuiltinAuthorization::Legacy(signature), BuiltinAddress::Legacy(address)) => {

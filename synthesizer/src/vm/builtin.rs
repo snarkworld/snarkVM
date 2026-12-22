@@ -15,11 +15,10 @@
 
 use super::*;
 
-use crate::snark::z_pool;
 use console::types::Boolean;
 #[cfg(test)]
 use console::{account::TAddress, types::U32};
-use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, ProtocolVote, PublicCall, SignedBuiltin, ZTransfer};
+use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, ProtocolVote, PublicCall, SignedBuiltin};
 #[cfg(test)]
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
@@ -288,26 +287,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             );
         }
         signed.verify()?;
-        self.check_public_call(signed, height)?;
-        if let Some(z) = signed.z_transfer() {
-            let program = ProgramID::credits();
-            let known = |mapping: &str, value: Field<N>| -> Result<bool> {
-                self.finalize_store().contains_key_confirmed(
-                    program,
-                    mapping.parse()?,
-                    &Plaintext::from(Literal::Field(value)),
-                )
-            };
-            if z.deposit() == 0 {
-                ensure!(known("z_roots", z.root())?, "Unknown Z anchor");
-                ensure!(!known("z_spent", z.nullifier())?, "Z input already spent");
-            }
-            for output in z.outputs() {
-                ensure!(!known("z_notes", output.commitment)?, "Duplicate Z commitment");
-            }
-            signed.verify_z_proof()?;
-        }
-        Ok(())
+        self.check_public_call(signed, height)
     }
 
     /// Quotes the deployed edition and binds the exact entry point, arguments and compute charge.
@@ -389,13 +369,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     "Public calls are inactive"
                 );
             }
-            BuiltinAction::ZTransfer { .. } => {
-                ensure!(N::CREDITS_Z_ACTIVATION_HEIGHT.is_some_and(|h| height >= h), "Z pool is inactive");
-                ensure!(
-                    signed.z_transfer().is_some() && matches!(signed.body.signer, BuiltinAddress::Transparent(_)),
-                    "Invalid Z call"
-                );
-            }
             ref action if action.uses_legacy_staker(signed.body.signer) => {
                 ensure!(
                     legacy_delegation_active::<N>(height),
@@ -471,10 +444,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         self.restrictions.restricts_nested_call(p, f, height)
                     })
                     .ok())
-            }),
-            BuiltinAction::ZTransfer { .. } => CreditsFinalize::new(store).and_then(|mut credits| {
-                let transfer = signed.z_transfer().context("Missing Z transfer")?;
-                Ok(credits.settle_z(&payer_key, transfer, balance_after_fee)?.then_some(credits.operations))
             }),
             _ => self.finalize_credits_action(state, signed, payer_key),
         };
@@ -561,7 +530,7 @@ fn credits_inputs<N: Network>(action: &BuiltinAction<N>) -> Result<Option<Vec<Pl
         UnbondPublic { staker, amount } => vec![address(staker)?, amount_value(amount)],
         ClaimUnbondPublic { staker } => vec![address(staker)?],
         SetValidatorState { is_open } => vec![Plaintext::from(Literal::Boolean(Boolean::new(is_open)))],
-        ProtocolVote(_) | PublicCall { .. } | ZTransfer { .. } => return Ok(None),
+        ProtocolVote(_) | PublicCall { .. } => return Ok(None),
     }))
 }
 
@@ -596,10 +565,6 @@ fn amount_value<N: Network>(amount: u64) -> Plaintext<N> {
     Plaintext::from(Literal::U64(U64::new(amount)))
 }
 
-fn count_key<N: Network>(index: u8) -> Plaintext<N> {
-    Plaintext::from(Literal::U8(U8::new(index)))
-}
-
 #[cfg(test)]
 fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
     let Plaintext::Literal(Literal::Transparent(address), _) = value else { bail!("Expected a transparent identity") };
@@ -631,77 +596,16 @@ struct NativeValidator {
     commission: u8,
 }
 
-/// Records ordered finalize operations inside a native credits action.
+/// Reads speculative credits state during native staking checks.
 struct CreditsFinalize<'a, N: Network, F: FinalizeStorage<N>> {
     store: &'a FinalizeStore<N, F>,
     program: ProgramID<N>,
-    operations: Vec<FinalizeOperation<N>>,
 }
 
 impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
     fn new(store: &'a FinalizeStore<N, F>) -> Result<Self> {
         let program = ProgramID::credits();
-        Ok(Self { store, program, operations: Vec::new() })
-    }
-
-    fn settle_z(&mut self, payer: &Plaintext<N>, z: &ZTransfer<N>, balance: u64) -> Result<bool> {
-        let field = |value| Plaintext::from(Literal::Field(value));
-        if z.deposit() == 0 {
-            let spent = field(z.nullifier());
-            if self.amount("z_roots", &field(z.root()))?.is_none()
-                || self.plaintext(self.program, "z_spent", &spent)?.is_some()
-            {
-                return Ok(false);
-            }
-            self.write("z_spent", &spent, Plaintext::from(Literal::Boolean(Boolean::new(true))))?;
-        }
-        if z.deposit() != 0 || z.withdrawal() != 0 {
-            let pool = self.amount("z_metadata", &count_key(1))?.unwrap_or(0);
-            let Some(new_pool) = pool.checked_add(z.deposit()).and_then(|p| p.checked_sub(z.withdrawal())) else {
-                return Ok(false);
-            };
-            let Some(new_balance) = balance.checked_sub(z.deposit()).and_then(|b| b.checked_add(z.withdrawal())) else {
-                return Ok(false);
-            };
-            self.write_at(ProgramID::credits(), "account", payer, amount_value(new_balance))?;
-            self.write("z_metadata", &count_key(1), amount_value(new_pool))?;
-        }
-        if z.outputs().is_empty() {
-            return Ok(true);
-        }
-        let mut count = self.amount("z_metadata", &count_key(0))?.unwrap_or(0);
-        let mut root = Field::zero();
-        let empty = z_pool::empty()?;
-        for output in z.outputs() {
-            let key = field(output.commitment);
-            if count >= u64::from(u32::MAX) || self.amount("z_notes", &key)?.is_some() {
-                return Ok(false);
-            }
-            self.write("z_notes", &key, amount_value(count))?;
-            root = z_pool::leaf(output.commitment)?;
-            // Only the first completed left subtree becomes a new frontier entry.
-            let save_at = count.trailing_ones();
-            for level in 0..z_pool::DEPTH {
-                let slot = count_key(level);
-                if count >> level & 1 == 0 {
-                    if u32::from(level) == save_at {
-                        self.write("z_frontier", &slot, field(root))?;
-                    }
-                    root = z_pool::parent(root, empty)?;
-                } else {
-                    let Some(Plaintext::Literal(Literal::Field(left), _)) =
-                        self.plaintext(self.program, "z_frontier", &slot)?
-                    else {
-                        bail!("Missing Z frontier entry")
-                    };
-                    root = z_pool::parent(left, root)?;
-                }
-            }
-            count += 1;
-        }
-        self.write("z_metadata", &count_key(0), amount_value(count))?;
-        self.write("z_roots", &field(root), amount_value(count))?;
-        Ok(true)
+        Ok(Self { store, program })
     }
 
     fn plaintext(&self, program: ProgramID<N>, mapping: &str, key: &Plaintext<N>) -> Result<Option<Plaintext<N>>> {
@@ -712,10 +616,12 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         }
     }
 
+    #[cfg(test)]
     fn amount(&self, mapping: &str, key: &Plaintext<N>) -> Result<Option<u64>> {
         self.amount_at(self.program, mapping, key)
     }
 
+    #[cfg(test)]
     fn amount_at(&self, program: ProgramID<N>, mapping: &str, key: &Plaintext<N>) -> Result<Option<u64>> {
         match self.plaintext(program, mapping, key)? {
             None => Ok(None),
@@ -807,19 +713,9 @@ impl<'a, N: Network, F: FinalizeStorage<N>> CreditsFinalize<'a, N, F> {
         }
     }
 
+    #[cfg(test)]
     fn write(&mut self, mapping: &str, key: &Plaintext<N>, value: Plaintext<N>) -> Result<()> {
-        self.write_at(self.program, mapping, key, value)
-    }
-
-    fn write_at(
-        &mut self,
-        program: ProgramID<N>,
-        mapping: &str,
-        key: &Plaintext<N>,
-        value: Plaintext<N>,
-    ) -> Result<()> {
-        let operation = self.store.update_key_value(program, mapping.parse()?, key.clone(), Value::from(value))?;
-        self.operations.push(operation);
+        self.store.update_key_value(self.program, mapping.parse()?, key.clone(), Value::from(value))?;
         Ok(())
     }
 
@@ -1843,10 +1739,7 @@ function hidden:
             assert_eq!(mapping.key().plaintext_type(), &"address".parse()?);
         }
         for name in ["z_notes", "z_frontier", "z_roots", "z_spent", "z_metadata"] {
-            assert_eq!(
-                program.mappings().contains_key(&name.parse::<Identifier<CurrentNetwork>>()?),
-                CurrentNetwork::CREDITS_Z_ACTIVATION_HEIGHT.is_some()
-            );
+            assert!(!program.mappings().contains_key(&name.parse::<Identifier<CurrentNetwork>>()?));
         }
         assert_eq!(program, Program::from_str(&program.to_string())?);
         Ok(())

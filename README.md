@@ -42,7 +42,9 @@ Finalize code can store, compare, hash and commit to short addresses, including 
 
 A legacy administrator of a program guarded solely by an exact `assert.eq program_owner` can transfer its role through `VM::transfer_program_owner`. The successor cannot sign another upgrade in this release. Plan upgrades before transferring control. Application roles, balances and records do not follow the owner automatically.
 
-General proofless calls, new program signatures and Z settlement have no activation height. Long addresses, key tables and encrypted wallet notes are experimental. The development network cannot accept a private record for a new identity. A legacy owner can unshield credits to a legacy account and pay a short identity publicly. This reveals the amount. It does not move USDCx or provide a private destination.
+General proofless calls and new program signatures have no activation height.
+
+Payments to new identities are public. Long addresses, receiving keys and encrypted notes are wallet experiments. They cannot create, spend or settle private records on the ledger. A legacy owner can unshield credits to a legacy account and pay a short identity publicly. This reveals the amount. It does not move USDCx or provide a private destination.
 
 ## ARC-0051 proof of concept
 

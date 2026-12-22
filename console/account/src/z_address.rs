@@ -30,7 +30,6 @@ use crate::{
     Deserializer,
     Display,
     Error,
-    Field,
     Formatter,
     FromBytes,
     FromBytesDeserializer,
@@ -44,7 +43,6 @@ use crate::{
     Serialize,
     Serializer,
     TAddress,
-    ToBits,
     ToBytes,
     ToBytesSerializer,
     Write,
@@ -55,7 +53,6 @@ use crate::{
     fmt,
     t_address::{ML_DSA_65, ML_DSA_65_PUBLIC_KEY_BYTES, P521, parse_p521_public_key},
 };
-use snarkvm_console_network::prelude::*;
 
 const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleo");
 const ML_KEM_768: u8 = 1;
@@ -91,7 +88,7 @@ impl ZViewKey {
         self
     }
 
-    pub(crate) fn serial_key(&self) -> Result<Zeroizing<[u8; 64]>> {
+    fn serial_key(&self) -> Result<Zeroizing<[u8; 64]>> {
         if let Some(key) = &self.1 {
             return Ok(key.clone());
         }
@@ -169,11 +166,6 @@ impl ZAddress {
 
     pub(crate) fn encapsulation_key(&self) -> Result<EncapsulationKey> {
         EncapsulationKey::new((&self.view).into()).map_err(|_| anyhow!("Invalid ML-KEM-768 encapsulation key"))
-    }
-
-    /// Commits the short identity to a single circuit field.
-    pub fn owner<N: Network>(&self) -> Result<Field<N>> {
-        N::hash_bhp1024(&self.identity.as_bytes().to_bits_le())
     }
 
     /// Returns the domain-separated BLAKE2b-512 commitment to the signing public key.

@@ -385,6 +385,23 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
 }
 
 #[test]
+fn private_settlement_is_not_a_builtin_function() -> Result<()> {
+    let (body, key) = golden_body()?;
+    let mut header = body.to_bytes_le()?;
+    header.truncate(1 + 2 + body.genesis.to_bytes_le()?.len());
+    header.push(240);
+    let error = BuiltinBody::<CurrentNetwork>::from_bytes_le(&header).expect_err("Unexpected private transfer tag");
+    assert_eq!(error.to_string(), "Invalid built-in function tag");
+
+    let tx = CurrentTransaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, &mut TestRng::fixed(4055))?)?;
+    let mut json = serde_json::to_value(tx)?;
+    json["builtin"]["body"]["function"] = json!("z_transfer");
+    let error = serde_json::from_value::<CurrentTransaction>(json).expect_err("Unexpected private transfer function");
+    assert!(error.to_string().contains("Invalid built-in function"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn transfer_json_rejects_duplicate_and_unknown_fields() -> Result<()> {
     let (body, key) = golden_body()?;
     let tx = CurrentTransaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, &mut TestRng::fixed(4055))?)?;

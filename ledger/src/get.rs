@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::*;
-use console::account::{ValidatorIdentity, ZAddress, ZOpening, ZViewKey};
+use console::account::ValidatorIdentity;
 
 // Getters for `Ledger`.
 impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
@@ -253,28 +253,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the transaction for the given transaction ID, or `None` if no transaction of this ID exists.
     pub fn try_get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
         self.vm.block_store().get_transaction(transaction_id)
-    }
-
-    /// Opens a delivery locally from an accepted Z transaction, including notes already spent.
-    /// The view key must stay on the wallet host.
-    pub fn open_z_output(
-        &self,
-        id: N::TransactionID,
-        index: usize,
-        recipient: &ZAddress,
-        view: &ZViewKey,
-    ) -> Result<ZOpening<N>> {
-        let ConfirmedTransaction::AcceptedBuiltin(_, transaction, _) = self.get_confirmed_transaction(id)? else {
-            bail!("Expected an accepted Z transaction")
-        };
-        ensure!(transaction.id() == id && transaction.to_root()? == *id, "Unexpected transaction commitment");
-        let signed = transaction.builtin().context("Expected a native call")?;
-        let genesis = self.genesis_block.hash();
-        ensure!(signed.body.genesis == genesis, "Incorrect delivery chain");
-        let record = signed.z_transfer().and_then(|z| z.outputs().get(index)).context("Missing Z output")?;
-        signed.verify()?;
-        signed.verify_z_proof()?;
-        record.open(genesis, recipient, view)
     }
 
     /// Returns the confirmed transaction for the given transaction ID.

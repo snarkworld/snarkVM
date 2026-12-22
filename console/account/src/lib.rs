@@ -28,7 +28,7 @@ mod z_address;
 pub use z_address::{DeliveryKeys, ZAddress, ZViewKey};
 
 mod z_payment;
-pub use z_payment::{ZAuthorization, ZNote, ZOpening, ZPayment, ZRecord, ZSigningKey};
+pub use z_payment::{ZAuthorization, ZNote, ZPayment, ZSigningKey};
 
 mod t_address;
 pub use t_address::{

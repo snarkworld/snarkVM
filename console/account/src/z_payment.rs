@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Wallet-side encrypted credits outputs and spend authorizations.
-//! Ledger inclusion, uniqueness and proof of value conservation require a shielded pool.
+//! These messages have no ledger value and cannot be submitted as transactions.
 
 use aes_gcm::{
     Aes256Gcm,
@@ -24,12 +24,10 @@ use aes_gcm::{
 use blake2::{Blake2b512, Digest};
 use ml_kem::{Decapsulate, Encapsulate, SharedKey, ml_kem_768::Ciphertext};
 use snarkvm_console_network::prelude::*;
-use snarkvm_console_types::U64;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     CryptoRng,
-    Field,
     MlDsa65SigningKey,
     P521SigningKey,
     Result,
@@ -261,121 +259,6 @@ impl<N: Network> ZNote<'_, N> {
                 verify_ml_dsa_65_signature(public_key.as_slice(), &intent, SPEND_DOMAIN, signature.as_slice())
             }
         }
-    }
-}
-
-/// A private credits opening. Keep the blinding field with the wallet's secret material.
-pub struct ZOpening<N: Network> {
-    pub owner: Field<N>,
-    pub amount: u64,
-    pub blind: Field<N>,
-    pub ek: Box<[u8; 1184]>,
-    pub binding: crate::KemBinding,
-    serial_key: Option<Zeroizing<[u8; 64]>>,
-}
-
-impl<N: Network> ZOpening<N> {
-    pub const MASK_DOMAIN: &'static str = "aleo/z/mask/v1";
-    pub const NOTE_DOMAIN: &'static str = "aleo/z/note/v1";
-    pub const SERIAL_DOMAIN: &'static str = "aleo/z/nullifier/v1";
-
-    pub fn commitment(&self) -> Result<Field<N>> {
-        N::hash_psd4(&[
-            Field::new_domain_separator(Self::NOTE_DOMAIN),
-            self.owner,
-            Field::from_u64(self.amount),
-            self.blind,
-        ])
-    }
-
-    /// Private witness available only after the recipient opens a note.
-    pub fn serial_key(&self) -> Result<&[u8; 64]> {
-        self.serial_key.as_deref().ok_or_else(|| anyhow!("Missing serial-number secret"))
-    }
-
-    pub fn nullifier(&self) -> Result<Field<N>> {
-        let mut inputs = vec![Field::new_domain_separator(Self::SERIAL_DOMAIN), self.commitment()?];
-        for limb in self.serial_key()?.chunks_exact(16) {
-            inputs.push(Field::from_u128(u128::from_le_bytes(limb.try_into()?)));
-        }
-        N::hash_psd4(&inputs)
-    }
-
-    fn pad(blind: Field<N>, context: Field<N>) -> Result<Field<N>> {
-        N::hash_psd4(&[Field::new_domain_separator(Self::MASK_DOMAIN), blind, context])
-    }
-}
-
-/// An on-chain delivery. The Varuna statement binds the encrypted amount to the note commitment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZRecord<N: Network> {
-    pub kem: Box<[u8; ENCAPSULATION]>,
-    pub commitment: Field<N>,
-    pub encrypted: Field<N>,
-}
-
-impl<N: Network> ZRecord<N> {
-    pub const SIZE_IN_BYTES: usize = ENCAPSULATION + 2 * Field::<N>::SIZE_IN_BYTES;
-
-    fn derive(genesis: N::BlockHash, address: &ZAddress, secret: &mut SharedKey) -> Result<Field<N>> {
-        let mut material = Blake2b512::new()
-            .chain_update(b"aleo/z/opening/v1")
-            .chain_update(N::ID.to_le_bytes())
-            .chain_update(genesis.to_bytes_le()?)
-            .chain_update(address.to_bytes_le()?)
-            .chain_update(secret.as_slice())
-            .finalize();
-        secret.as_mut_slice().zeroize();
-        let result = Field::new(N::Field::from_bytes_le_mod_order(&material));
-        material.as_mut_slice().zeroize();
-        Ok(result)
-    }
-
-    /// Public encryption context, including the full encapsulation.
-    pub fn context(&self) -> Result<Field<N>> {
-        N::hash_bhp1024(&self.kem.as_slice().to_bits_le())
-    }
-
-    pub fn seal<R: Rng + CryptoRng>(
-        genesis: N::BlockHash,
-        address: &ZAddress,
-        amount: u64,
-        rng: &mut R,
-    ) -> Result<(Self, ZOpening<N>)> {
-        ensure!(amount > 0, "Empty Z record");
-        let (kem, mut secret) = address.encapsulation_key()?.encapsulate_with_rng(rng);
-        let blind = Self::derive(genesis, address, &mut secret)?;
-        let opening = ZOpening {
-            owner: address.owner()?,
-            amount,
-            blind,
-            ek: Box::new(*address.view_public_key()),
-            binding: address.kem_binding(),
-            serial_key: None,
-        };
-        let mut record =
-            Self { kem: Box::new(kem.into()), commitment: opening.commitment()?, encrypted: Field::zero() };
-        record.encrypted = Field::from_u64(amount) + ZOpening::pad(blind, record.context()?)?;
-        Ok((record, opening))
-    }
-
-    /// Authenticates the recovered opening against the exact on-chain commitment.
-    pub fn open(&self, genesis: N::BlockHash, address: &ZAddress, view: &ZViewKey) -> Result<ZOpening<N>> {
-        ensure!(address.view_public_key() == &view.public_key(), "Unexpected Z view key");
-        let mut secret = view.0.decapsulate(&Ciphertext::try_from(self.kem.as_slice())?);
-        let blind = Self::derive(genesis, address, &mut secret)?;
-        let amount = *U64::from_field(&(self.encrypted - ZOpening::pad(blind, self.context()?)?))?;
-        let opening = ZOpening {
-            owner: address.owner()?,
-            amount,
-            blind,
-            ek: Box::new(*address.view_public_key()),
-            binding: address.kem_binding(),
-            serial_key: Some(view.serial_key()?),
-        };
-        ensure!(view.serial_commitment()? == address.serial_commitment(), "Incorrect serial key");
-        ensure!(amount > 0 && opening.commitment()? == self.commitment, "Invalid Z opening");
-        Ok(opening)
     }
 }
 

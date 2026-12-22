@@ -161,16 +161,6 @@ impl<N: Network> ConfirmedTransaction<N> {
             BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
             BuiltinAction::SetValidatorState { .. } => 2..=2,
             BuiltinAction::PublicCall { .. } => 1..=1 + usize::from(N::LATEST_MAX_WRITES()),
-            BuiltinAction::ZTransfer { .. } => {
-                let z = call.z_transfer().ok_or_else(|| anyhow!("Missing Z payload"))?;
-                let n = z.outputs().len();
-                let count = 1
-                    + usize::from(z.deposit() == 0)
-                    + 2 * usize::from(z.withdrawal() > 0 || z.deposit() > 0)
-                    + 2 * usize::from(n > 0)
-                    + 2 * n;
-                count..=count
-            }
         })
     }
 
