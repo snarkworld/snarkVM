@@ -385,6 +385,43 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
 }
 
 #[test]
+fn transfer_json_rejects_duplicate_and_unknown_fields() -> Result<()> {
+    let (body, key) = golden_body()?;
+    let tx = CurrentTransaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, &mut TestRng::fixed(4055))?)?;
+    let json = tx.to_string();
+    assert_eq!(json.parse::<CurrentTransaction>()?, tx);
+
+    // Keep the signed value last so a last-wins parser would still verify the transaction.
+    for (field, prefix) in [
+        (r#""amount":"#, r#""amount":1,"#),
+        (r#""recipient":"#, r#""recipient":"other","#),
+        (r#""function":"#, r#""function":"bond_public","#),
+        (r#""authorization":"#, r#""authorization":[],"#),
+        (r#""type":"#, r#""type":"execute","#),
+        (r#""id":"#, r#""unexpected":true,"#),
+        (r#""body":"#, r#""unexpected":true,"#),
+        (r#""signer":"#, r#""unexpected":true,"#),
+    ] {
+        let invalid = json.replacen(field, &format!("{prefix}{field}"), 1);
+        assert_ne!(invalid, json);
+        assert!(invalid.parse::<CurrentTransaction>().is_err(), "Accepted {prefix} before {field}");
+    }
+
+    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
+    for receipt in [
+        ConfirmedTransaction::accepted_builtin(0, tx.clone(), vec![write; 3])?,
+        ConfirmedTransaction::rejected_builtin(0, tx, vec![write])?,
+    ] {
+        let json = receipt.to_string();
+        assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&json)?, receipt);
+        let invalid = json.replacen(r#""amount":"#, r#""amount":1,"amount":"#, 1);
+        assert_ne!(invalid, json);
+        assert!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
     let (body, key) = golden_body()?;
     let mut rng = TestRng::from_seed(LEGACY_SIGNATURE_RNG_SEED);

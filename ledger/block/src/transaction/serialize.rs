@@ -109,16 +109,14 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                     Transaction::from_fee(fee).map_err(de::Error::custom)?
                 }
                 Some("builtin") => {
+                    if let Some(duplicate) = duplicate {
+                        return Err(de::Error::custom(format!("Duplicate built-in field '{duplicate}'")));
+                    }
+                    check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id" | "builtin"))?;
                     let signed = SignedBuiltin::from_json::<D>(DeserializeExt::take_from_value::<D>(
                         &mut transaction,
                         "builtin",
                     )?)?;
-                    if !matches!(signed.body.action, BuiltinAction::Transfer { .. }) {
-                        if let Some(duplicate) = duplicate {
-                            return Err(de::Error::custom(format!("Duplicate built-in field '{duplicate}'")));
-                        }
-                        check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id" | "builtin"))?;
-                    }
                     Transaction::from_builtin(signed).map_err(de::Error::custom)?
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
