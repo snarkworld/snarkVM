@@ -15,14 +15,10 @@
 
 use std::io::{Error as IoError, ErrorKind};
 
-use blake2::{Blake2b512, Digest};
-use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature as MlDsaSignature, SigningKey, VerifyingKey};
+use blake2::{Blake2b512, Digest, digest::CustomizedInit};
+use ml_dsa::{MlDsa65, Signature as MlDsaSignature, SigningKey};
 pub use p521::ecdsa::SigningKey as P521SigningKey;
-use p521::ecdsa::{
-    Signature as P521Signature,
-    VerifyingKey as P521VerifyingKey,
-    signature::{MultipartSigner, MultipartVerifier},
-};
+use p521::ecdsa::{Signature as P521Signature, VerifyingKey as P521VerifyingKey, signature::MultipartSigner};
 
 use crate::{
     Deserialize,
@@ -51,13 +47,22 @@ use crate::{
     fmt,
 };
 
+const ID_VERSION: u8 = 1;
 const T_ADDRESS_BYTES: usize = 1 + 64;
 const T_ADDRESS_TEXT_LENGTH: usize = 115;
 const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleo");
 pub(super) const ML_DSA_65: u8 = 0x01;
 pub(super) const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 pub(super) const P521: u8 = 0x02;
-const BUILTIN_CALL_DOMAIN: &[u8] = b"aleo/builtin/v1";
+const BUILTIN_CALL_DOMAIN: &[u8; 16] = b"Aleo_Sig_BuiltIn";
+
+pub(super) fn personalized(domain: &[u8; 16], parts: &[&[u8]]) -> [u8; 64] {
+    let mut hash = Blake2b512::new_customized(domain);
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
 
 /// An ML-DSA-65 signing key derived from a FIPS 204 key-generation seed.
 pub struct MlDsa65SigningKey(SigningKey<MlDsa65>);
@@ -74,20 +79,24 @@ impl MlDsa65SigningKey {
     }
 }
 
-/// Signs the canonical unsigned body with pure ML-DSA-65 and the built-in-call context.
+/// Signs the personalized built-in digest with empty-context pure ML-DSA-65.
 pub fn sign_ml_dsa_65_builtin_call(key: &MlDsa65SigningKey, unsigned_body: &[u8]) -> Result<[u8; 3309]> {
-    sign_ml_dsa_65_with_context(key, unsigned_body, BUILTIN_CALL_DOMAIN)
+    sign_ml_dsa_65_with_context(
+        key,
+        &TAddress::from_signer(ZSigningKey::MlDsa65(key), KemBinding::NONE).transcript(unsigned_body),
+        BUILTIN_CALL_DOMAIN,
+    )
 }
 
 pub(super) fn sign_ml_dsa_65_with_context(
     key: &MlDsa65SigningKey,
     message: &[u8],
-    context: &[u8],
+    context: &[u8; 16],
 ) -> Result<[u8; 3309]> {
     let signature = key
         .0
         .expanded_key()
-        .sign_deterministic(message, context)
+        .sign_deterministic(&personalized(context, &[message]), &[])
         .map_err(|_| anyhow!("Failed to sign with ML-DSA-65"))?;
     Ok(signature.encode().into())
 }
@@ -100,14 +109,18 @@ pub fn p521_builtin_public_key(key: &P521SigningKey) -> [u8; 67] {
     public_key
 }
 
-/// Signs the built-in-call domain followed by the canonical unsigned body with ECDSA P-521/SHA-512.
+/// Signs the personalized built-in digest with ECDSA P-521/SHA-512.
 /// The result is the fixed-width, big-endian concatenation of r and low-s (66 bytes each).
 pub fn sign_p521_builtin_call(key: &P521SigningKey, unsigned_body: &[u8]) -> Result<[u8; 132]> {
-    sign_p521_with_domain(key, unsigned_body, BUILTIN_CALL_DOMAIN)
+    sign_p521_with_domain(
+        key,
+        &TAddress::from_signer(ZSigningKey::P521(key), KemBinding::NONE).transcript(unsigned_body),
+        BUILTIN_CALL_DOMAIN,
+    )
 }
 
-pub(super) fn sign_p521_with_domain(key: &P521SigningKey, message: &[u8], domain: &[u8]) -> Result<[u8; 132]> {
-    let signature: P521Signature = key.try_multipart_sign(&[domain, message])?;
+pub(super) fn sign_p521_with_domain(key: &P521SigningKey, message: &[u8], domain: &[u8; 16]) -> Result<[u8; 132]> {
+    let signature: P521Signature = key.try_multipart_sign(&[&personalized(domain, &[message])])?;
     Ok(signature.normalize_s().to_bytes().into())
 }
 
@@ -120,9 +133,7 @@ pub(super) fn parse_p521_public_key(public_key: &[u8]) -> Result<P521VerifyingKe
 }
 
 pub(super) fn parse_p521_signature(signature: &[u8]) -> Result<P521Signature> {
-    let signature = P521Signature::from_slice(signature)?;
-    ensure!(signature == signature.normalize_s(), "Expected a low-s P-521 signature");
-    Ok(signature)
+    Ok(P521Signature::from_slice(signature)?)
 }
 
 pub(super) fn parse_ml_dsa_65_signature(signature: &[u8]) -> Result<MlDsaSignature<MlDsa65>> {
@@ -132,52 +143,58 @@ pub(super) fn parse_ml_dsa_65_signature(signature: &[u8]) -> Result<MlDsaSignatu
 pub(super) fn verify_ml_dsa_65_signature(
     public_key: &[u8],
     message: &[u8],
-    context: &[u8],
+    context: &[u8; 16],
     signature: &[u8],
 ) -> Result<()> {
-    let public_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
-        .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
-    let signature = parse_ml_dsa_65_signature(signature)?;
-    let key = VerifyingKey::decode(&public_key);
-    ensure!(key.verify_with_context(message, context, &signature), "Invalid ML-DSA-65 signature");
+    ensure!(
+        snarkvm_console_network::MLDSA65::verify(signature, public_key, &personalized(context, &[message]), &[]),
+        "Invalid ML-DSA-65 signature"
+    );
     Ok(())
 }
 
 pub(super) fn verify_p521_signature(
-    key: &P521VerifyingKey,
+    public_key: &[u8],
     message: &[u8],
-    domain: &[u8],
+    domain: &[u8; 16],
     signature: &[u8],
 ) -> Result<()> {
-    Ok(key.multipart_verify(&[domain, message], &parse_p521_signature(signature)?)?)
+    ensure!(
+        snarkvm_console_network::ECDSAP521Sha512::verify(signature, public_key, &personalized(domain, &[message])),
+        "Invalid P-521 signature"
+    );
+    Ok(())
 }
 
-/// The encryption scheme and key digest revealed by a signer.
+/// The receiving hash. Its preimage includes the encryption scheme, which is hidden from verifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct KemBinding([u8; 33]);
+pub struct KemBinding([u8; 64]);
 
 impl KemBinding {
-    /// Scheme zero is reserved for accounts that can never receive encrypted notes.
-    pub const NONE: Self = Self([0; 33]);
+    /// The public-only receiving hash with the all-zero tag.
+    pub const NONE: Self = Self([
+        33, 249, 213, 24, 134, 149, 0, 169, 77, 233, 199, 75, 107, 132, 177, 1, 217, 191, 55, 190, 133, 46, 192, 1, 41,
+        20, 96, 61, 72, 106, 120, 152, 57, 108, 74, 247, 70, 15, 177, 62, 43, 215, 12, 230, 157, 238, 109, 118, 34,
+        124, 149, 239, 217, 28, 77, 64, 68, 38, 199, 81, 100, 249, 55, 13,
+    ]);
+    pub const RECEIVE_DOMAIN: &'static [u8; 16] = b"Aleo_Id_RecvKeys";
 
-    pub fn ml_kem_768(digest: [u8; 32]) -> Self {
-        let mut bytes = [1; 33];
-        bytes[1..].copy_from_slice(&digest);
-        Self(bytes)
+    pub fn public_only(tag: [u8; 64]) -> Self {
+        Self(personalized(Self::RECEIVE_DOMAIN, &[&[0], &tag]))
     }
 
-    pub const fn as_bytes(&self) -> &[u8; 33] {
+    pub fn ml_kem_768(digest: [u8; 64]) -> Self {
+        Self(digest)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }
 }
 
 impl FromBytes for KemBinding {
-    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
-        let bytes = <[u8; 33]>::read_le(&mut reader)?;
-        if bytes[0] != 1 && bytes != [0; 33] {
-            return Err(IoError::new(ErrorKind::InvalidData, "Invalid KEM binding"));
-        }
-        Ok(Self(bytes))
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        Ok(Self(<[u8; 64]>::read_le(reader)?))
     }
 }
 
@@ -192,6 +209,8 @@ impl ToBytes for KemBinding {
 pub struct TAddress([u8; T_ADDRESS_BYTES]);
 
 impl TAddress {
+    /// Reserved for identities without a signing key. No such identity is issued in version 1.
+    pub const KEYLESS_DOMAIN: &'static [u8; 16] = b"Aleo_Id_NoSigner";
     /// The size of the canonical binary address in bytes.
     pub const SIZE_IN_BYTES: usize = T_ADDRESS_BYTES;
     pub const TEXT_LENGTH: usize = T_ADDRESS_TEXT_LENGTH;
@@ -209,14 +228,14 @@ impl TAddress {
         unsigned_body: &[u8],
         signature: &[u8],
     ) -> Result<()> {
-        self.verify_ml_dsa_65_with_context(public_key, unsigned_body, BUILTIN_CALL_DOMAIN, signature)
+        self.verify_ml_dsa_65_with_context(public_key, &self.transcript(unsigned_body), BUILTIN_CALL_DOMAIN, signature)
     }
 
     pub(super) fn verify_ml_dsa_65_with_context(
         &self,
         public_key: &[u8],
         message: &[u8],
-        context: &[u8],
+        context: &[u8; 16],
         signature: &[u8],
     ) -> Result<()> {
         ensure!(*self == Self::from_ml_dsa_65_public_key(public_key)?, "ML-DSA-65 key does not match the t-address");
@@ -229,12 +248,15 @@ impl TAddress {
         Ok(Self::from_tagged_public_key(P521, public_key))
     }
 
-    /// Verifies a fixed-width, low-s P-521 built-in-call signature against this account address.
+    /// Verifies a fixed-width P-521 built-in-call signature against this account address.
     /// The caller supplies the canonical unsigned body, including its network and genesis binding.
     pub fn verify_p521_builtin_call(&self, public_key: &[u8], unsigned_body: &[u8], signature: &[u8]) -> Result<()> {
-        let key = parse_p521_public_key(public_key)?;
         ensure!(*self == Self::from_tagged_public_key(P521, public_key), "P-521 key does not match the t-address");
-        verify_p521_signature(&key, unsigned_body, BUILTIN_CALL_DOMAIN, signature)
+        verify_p521_signature(public_key, &self.transcript(unsigned_body), BUILTIN_CALL_DOMAIN, signature)
+    }
+
+    fn transcript(&self, message: &[u8]) -> Vec<u8> {
+        [self.as_bytes().as_slice(), message].concat()
     }
 
     fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
@@ -242,18 +264,13 @@ impl TAddress {
     }
 
     pub(super) fn spend_hash(scheme: u8, key: &[u8]) -> [u8; 64] {
-        Blake2b512::new()
-            .chain_update(b"aleo_spend_public_key")
-            .chain_update([scheme])
-            .chain_update(key)
-            .finalize()
-            .into()
+        personalized(b"Aleo_Id_SpendKey", &[&[scheme], key])
     }
 
     pub fn from_spend(spend: &[u8; 64], kem: KemBinding) -> Self {
-        let digest =
-            Blake2b512::new().chain_update(b"aleo_identity").chain_update(spend).chain_update(kem.0).finalize();
+        let digest = personalized(b"Aleo_Id_Identity", &[spend, &kem.0]);
         let mut bytes = [0; T_ADDRESS_BYTES];
+        bytes[0] = ID_VERSION;
         bytes[1..].copy_from_slice(&digest);
         Self(bytes)
     }
@@ -276,7 +293,7 @@ impl TryFrom<[u8; T_ADDRESS_BYTES]> for TAddress {
     type Error = Error;
 
     fn try_from(bytes: [u8; T_ADDRESS_BYTES]) -> Result<Self> {
-        ensure!(bytes[0] == 0, "Unsupported identity version: {}", bytes[0]);
+        ensure!(bytes[0] == ID_VERSION, "Unsupported identity version: {}", bytes[0]);
         Ok(Self(bytes))
     }
 }
@@ -349,9 +366,9 @@ pub struct IdentitySignature(Box<[u8]>);
 
 impl IdentitySignature {
     const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("signid");
-    pub const ML_DSA_SIZE: usize = 1 + 1952 + 33 + 3309;
-    pub const P521_SIZE: usize = 1 + 67 + 33 + 132;
-    const PROGRAM_DOMAIN: &[u8] = b"aleo/sign.verify/v1";
+    pub const ML_DSA_SIZE: usize = 1 + 1952 + 64 + 3309;
+    pub const P521_SIZE: usize = 1 + 67 + 64 + 132;
+    const PROGRAM_DOMAIN: &[u8; 16] = b"Aleo_Sig_Program";
 
     pub fn sign_program(key: ZSigningKey<'_>, kem: KemBinding, message: &[u8]) -> Result<Self> {
         Self::sign(key, kem, Self::PROGRAM_DOMAIN, message)
@@ -359,23 +376,19 @@ impl IdentitySignature {
 
     /// Signs a chain-scoped program upgrade including its ownership transition.
     pub fn sign_deployment(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
-        Self::sign(key, kem, b"aleo/deployment/v1", body)
+        Self::sign(key, kem, b"Aleo_Sig_ProgOwn", body)
     }
 
     pub fn verify_deployment(&self, body: &[u8]) -> bool {
-        self.verify(b"aleo/deployment/v1", body).is_ok()
+        self.verify(b"Aleo_Sig_ProgOwn", body).is_ok()
     }
 
     pub fn sign_builtin(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
         Self::sign(key, kem, BUILTIN_CALL_DOMAIN, body)
     }
 
-    pub(super) fn sign(key: ZSigningKey<'_>, kem: KemBinding, domain: &[u8], message: &[u8]) -> Result<Self> {
-        let message = if domain == BUILTIN_CALL_DOMAIN {
-            message.to_vec()
-        } else {
-            [kem.as_bytes().as_slice(), message].concat()
-        };
+    pub(super) fn sign(key: ZSigningKey<'_>, kem: KemBinding, domain: &[u8; 16], message: &[u8]) -> Result<Self> {
+        let message = TAddress::from_signer(key, kem).transcript(message);
         let bytes = match key {
             ZSigningKey::P521(k) => {
                 let sig = sign_p521_with_domain(k, &message, domain)?;
@@ -399,8 +412,17 @@ impl IdentitySignature {
 
     fn parts(&self) -> (&[u8], KemBinding, &[u8]) {
         let (key, tail) = self.0[1..].split_at(if self.is_ml_dsa_65() { 1952 } else { 67 });
-        let (kem, sig) = tail.split_first_chunk::<33>().expect("Identity signatures have a fixed-size KEM binding");
+        let (kem, sig) = tail.split_first_chunk::<64>().expect("Identity signatures have a fixed-size KEM binding");
         (key, KemBinding(*kem), sig)
+    }
+
+    /// Vote fields include the ARC-53 domain in their member names.
+    pub fn sign_vote(key: ZSigningKey<'_>, kem: KemBinding, fields: &[u8]) -> Result<Self> {
+        Self::sign(key, kem, b"Aleo_Sig_VoteMsg", fields)
+    }
+
+    pub fn verify_vote(&self, identity: TAddress, fields: &[u8]) -> bool {
+        self.identity() == identity && self.verify(b"Aleo_Sig_VoteMsg", fields).is_ok()
     }
 
     pub fn kem_binding(&self) -> KemBinding {
@@ -421,17 +443,13 @@ impl IdentitySignature {
         self.verify(BUILTIN_CALL_DOMAIN, body)
     }
 
-    pub(super) fn verify(&self, domain: &[u8], message: &[u8]) -> Result<()> {
-        let (key, kem, sig) = self.parts();
-        let message = if domain == BUILTIN_CALL_DOMAIN {
-            message.to_vec()
-        } else {
-            [kem.as_bytes().as_slice(), message].concat()
-        };
+    pub(super) fn verify(&self, domain: &[u8; 16], message: &[u8]) -> Result<()> {
+        let (key, _, sig) = self.parts();
+        let message = self.identity().transcript(message);
         if self.is_ml_dsa_65() {
             verify_ml_dsa_65_signature(key, &message, domain, sig)
         } else {
-            verify_p521_signature(&parse_p521_public_key(key)?, &message, domain, sig)
+            verify_p521_signature(key, &message, domain, sig)
         }
     }
 
@@ -444,8 +462,7 @@ impl IdentitySignature {
         let mut bytes = vec![tag; size];
         reader.read_exact(&mut bytes[1..])?;
         let value = Self(bytes.into_boxed_slice());
-        let (key, kem, sig) = value.parts();
-        KemBinding::read_le(&kem.0[..])?;
+        let (key, _, sig) = value.parts();
         let invalid = |e| IoError::new(ErrorKind::InvalidData, e);
         if tag == P521 {
             parse_p521_public_key(key).map_err(invalid)?;

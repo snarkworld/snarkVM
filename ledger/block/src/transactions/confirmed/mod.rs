@@ -154,15 +154,13 @@ impl<N: Network> ConfirmedTransaction<N> {
     fn accepted_builtin_operation_count(transaction: &Transaction<N>) -> Result<std::ops::RangeInclusive<usize>> {
         let Transaction::Builtin(_, call) = transaction else { bail!("Expected a built-in transaction") };
         Ok(match call.body.action {
-            BuiltinAction::Transfer { .. } => 1..=3,
+            BuiltinAction::Transfer { .. } | BuiltinAction::ProtocolVote(_) => 3..=3,
             BuiltinAction::BondValidator { .. } => 5..=7,
             BuiltinAction::BondPublic { .. } => 4..=6,
             BuiltinAction::UnbondPublic { .. } => 4..=10,
             BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
             BuiltinAction::SetValidatorState { .. } => 2..=2,
-            BuiltinAction::BondLegacy { .. } => 4..=6,
-            BuiltinAction::UnbondLegacy { .. } => 4..=10,
-            BuiltinAction::ClaimLegacy { .. } => 3..=4,
+            BuiltinAction::PublicCall { .. } => 1..=1 + usize::from(N::LATEST_MAX_WRITES()),
             BuiltinAction::ZTransfer { .. } => {
                 let z = call.z_transfer().ok_or_else(|| anyhow!("Missing Z payload"))?;
                 let n = z.outputs().len();

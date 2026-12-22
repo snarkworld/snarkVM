@@ -45,6 +45,9 @@ pub struct FinalizeRegisters<N: Network> {
     nonce: Option<u64>,
     /// The tracker for the last register locator.
     last_register: Option<u64>,
+    /// The immediate caller and transaction signer are available only in public function bodies.
+    pub(crate) public_signer: Option<Plaintext<N>>,
+    pub(crate) public_caller: Option<Plaintext<N>>,
 }
 
 impl<N: Network> FinalizeRegisters<N> {
@@ -75,6 +78,8 @@ impl<N: Network> FinalizeRegisters<N> {
             registers: IndexMap::with_capacity(capacity),
             nonce,
             last_register: None,
+            public_caller: None,
+            public_signer: None,
         }
     }
 }

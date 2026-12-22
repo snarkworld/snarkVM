@@ -42,7 +42,7 @@ impl<N: Network> Stack<N> {
     ///  | Program Component | Delete |    Modify    |  Add  |
     ///  |-------------------|--------|--------------|-------|
     ///  | import            |   ❌   |      ❌      |  ✅   |
-    ///  | constructor       |   ❌   | handoff only |  ❌   |
+    ///  | constructor       |   ❌   |      ❌      |  ❌   |
     ///  | mapping           |   ❌   |      ❌      |  ✅   |
     ///  | struct            |   ❌   |      ❌      |  ✅   |
     ///  | record            |   ❌   |      ❌      |  ✅   |
@@ -70,17 +70,13 @@ impl<N: Network> Stack<N> {
                 bail!("Cannot upgrade '{program_id}' because it is missing the original import '{old_import}'");
             }
         }
-        // The VM verifies both signatures before a single-admin constructor can change hands.
         // Note: Programs without constructors are not allowed to be upgraded.
         match (old_program.constructor(), new_program.constructor()) {
             (_, None) => bail!("A program cannot be upgraded to a program without a constructor"),
             (None, _) => bail!("A program without a constructor cannot be upgraded"),
             (Some(old_constructor), Some(new_constructor)) => {
                 ensure!(
-                    old_constructor == new_constructor
-                        || (N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-                            && matches!(Self::single_admin(old_program), Some(Literal::Address(_)))
-                            && matches!(Self::single_admin(new_program), Some(Literal::Transparent(_)))),
+                    old_constructor == new_constructor,
                     "Cannot upgrade '{program_id}' because the constructor does not match"
                 );
             }

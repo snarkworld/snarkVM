@@ -13,16 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod blake2b;
+
 use std::any::Any;
 
 use circuit::{
     Aleo,
     Inject,
     Mode,
-    environment::prelude::{Ternary as _, ToField as _, Zero as _},
+    environment::prelude::{FromBits as _, Ternary as _, ToField as _, Zero as _},
 };
 use console::{
-    account::{ZOpening, ZRecord},
+    account::{KemBinding, ZOpening, ZRecord, ZViewKey},
     collections::merkle_tree::MerklePath,
     types::{Field, U64},
 };
@@ -31,7 +33,7 @@ use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use super::*;
 
 pub const DEPTH: u8 = 32;
-const NAME: &str = "credits_t.aleo/z_transfer";
+const NAME: &str = "credits.aleo/z_transfer";
 const VERSION: VarunaVersion = VarunaVersion::V3;
 type Keys<N> = (ProvingKey<N>, VerifyingKey<N>);
 type Path<N> = MerklePath<N, DEPTH>;
@@ -81,13 +83,14 @@ impl<N: Network> ZInput<N> {
 }
 
 /// Public inputs are reconstructed from the checked signer, public flows and encrypted records.
-pub struct ZStatement<N: Network>([Field<N>; 12]);
+pub struct ZStatement<N: Network>([Field<N>; 15]);
 
 struct Witness<N: Network> {
     path: Path<N>,
     amount: u64,
     blind: Field<N>,
-    serial_key: Field<N>,
+    serial_key: [u8; 64],
+    ek: [u8; 1184],
     outputs: [(Field<N>, u64, Field<N>); 2],
 }
 
@@ -97,7 +100,8 @@ impl<N: Network> Witness<N> {
             path: Path::try_from((U64::zero(), vec![Field::zero(); DEPTH as usize]))?,
             amount: 0,
             blind: Field::zero(),
-            serial_key: Field::zero(),
+            serial_key: [0; 64],
+            ek: [0; 1184],
             outputs: [(Field::zero(), 0, Field::zero()); 2],
         })
     }
@@ -111,17 +115,21 @@ impl<N: Network> ZStatement<N> {
     pub fn new(
         root: Field<N>,
         nullifier: Field<N>,
-        serial_commitment: Field<N>,
+        binding: KemBinding,
         owner: Field<N>,
         deposit: u64,
         withdrawal: u64,
         outputs: &[ZRecord<N>],
     ) -> Result<Self> {
         ensure!(outputs.len() <= 2, "Too many Z outputs");
-        let mut values = [Field::zero(); 12];
+        let mut values = [Field::zero(); 15];
         values[..5].copy_from_slice(&[root, nullifier, owner, Field::from_u64(deposit), Field::from_u64(withdrawal)]);
-        values[5] = serial_commitment;
-        for (slot, record) in values[6..].chunks_exact_mut(3).zip(outputs) {
+        if deposit == 0 {
+            for (field, chunk) in values[5..9].iter_mut().zip_eq(binding.as_bytes().chunks_exact(16)) {
+                *field = Field::from_u128(u128::from_le_bytes(chunk.try_into()?));
+            }
+        }
+        for (slot, record) in values[9..].chunks_exact_mut(3).zip(outputs) {
             ensure!(!record.commitment.is_zero(), "Empty Z commitment");
             slot.copy_from_slice(&[record.commitment, record.encrypted, record.context()?]);
         }
@@ -144,13 +152,24 @@ impl<N: Network> ZStatement<N> {
             let absent = root.is_zero();
             A::assert_eq(value.is_zero(), absent.clone())?;
             A::assert(valid | &absent)?;
-            let secret = private(witness.serial_key);
-            let commitment = A::hash_psd4(&[domain(ZOpening::<N>::KEY_DOMAIN), secret.clone()]);
-            A::assert_eq(&public[5], circuit::Field::ternary(&absent, &circuit::Field::zero(), &commitment))?;
-            let nullifier = A::hash_psd4(&[domain(ZOpening::<N>::SERIAL_DOMAIN), cm, secret]);
+            let private_bits = |bytes: &[u8]| {
+                bytes.to_bits_le().into_iter().map(|bit| circuit::Boolean::<A>::new(Mode::Private, bit)).collect_vec()
+            };
+            let secret = private_bits(&witness.serial_key);
+            let mut receiving = 1u8.to_bits_le().into_iter().map(circuit::Boolean::<A>::constant).collect_vec();
+            receiving.extend(blake2b::hash(ZViewKey::SERIAL_DOMAIN, &secret));
+            receiving.extend(private_bits(&witness.ek));
+            let digest = blake2b::hash(KemBinding::RECEIVE_DOMAIN, &receiving);
+            for (limb, bits) in public[5..9].iter().zip_eq(digest.chunks_exact(128)) {
+                let expected = circuit::Field::<A>::from_bits_le(bits);
+                A::assert_eq(limb, circuit::Field::ternary(&absent, &circuit::Field::zero(), &expected))?;
+            }
+            let mut inputs = vec![domain(ZOpening::<N>::SERIAL_DOMAIN), cm];
+            inputs.extend(secret.chunks_exact(128).map(circuit::Field::<A>::from_bits_le));
+            let nullifier = A::hash_psd4(&inputs);
             A::assert_eq(serial, circuit::Field::ternary(&absent, &circuit::Field::zero(), &nullifier))?;
             let mut total = withdrawal.clone();
-            for (slot, (owner, x, blind)) in public[6..].chunks_exact(3).zip_eq(witness.outputs) {
+            for (slot, (owner, x, blind)) in public[9..].chunks_exact(3).zip_eq(witness.outputs) {
                 let value = amount(x);
                 let blind = private(blind);
                 let active = !slot[0].is_zero();
@@ -194,7 +213,7 @@ impl<N: Network> ZStatement<N> {
         };
         cast::<OnceLock<Result<Keys<N>>>>(cache)?
             .get_or_init(|| {
-                let sample = Self([Field::zero(); 12]).assignment(&Witness::empty()?)?;
+                let sample = Self([Field::zero(); 15]).assignment(&Witness::empty()?)?;
                 UniversalSRS::load()?.to_circuit_key(NAME, &sample)
             })
             .as_ref()
@@ -212,7 +231,8 @@ impl<N: Network> ZStatement<N> {
         if let Some(input) = input {
             witness.amount = input.opening.amount;
             witness.blind = input.opening.blind;
-            witness.serial_key = input.opening.serial_key()?;
+            witness.serial_key = *input.opening.serial_key()?;
+            witness.ek = *input.opening.ek;
             witness.path = input.path.clone();
         }
         for (slot, opening) in witness.outputs.iter_mut().zip(outputs) {
@@ -237,7 +257,7 @@ impl<N: Network> ZStatement<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use console::account::{MlDsa65SigningKey, ZAddress, ZViewKey};
+    use console::account::{MlDsa65SigningKey, ZAddress};
 
     #[test]
     fn test_z_constraints() -> Result<()> {
@@ -252,9 +272,9 @@ mod tests {
         let opening = output.open(Default::default(), &address, &view)?;
         let zero = Field::zero();
         let mut witness = Witness::<N>::empty()?;
-        let setup = ZStatement([zero; 12]).assignment(&witness)?;
+        let setup = ZStatement([zero; 15]).assignment(&witness)?;
         witness.outputs[0] = (opening.owner, opening.amount, opening.blind);
-        let mut statement = ZStatement::new(zero, zero, zero, zero, u64::MAX, 0, &[output])?;
+        let mut statement = ZStatement::new(zero, zero, KemBinding::NONE, zero, u64::MAX, 0, &[output])?;
         let deposit = statement.assignment(&witness)?;
         assert_eq!(setup.num_constraints(), deposit.num_constraints());
         assert_eq!(setup.num_public(), deposit.num_public());
@@ -266,11 +286,12 @@ mod tests {
         witness.path = input.path;
         witness.amount = input.opening.amount;
         witness.blind = input.opening.blind;
-        witness.serial_key = input.opening.serial_key()?;
+        witness.serial_key = *input.opening.serial_key()?;
+        witness.ek = *input.opening.ek;
         let mut statement = ZStatement::new(
             input.root,
             input.opening.nullifier()?,
-            input.opening.serial_commitment()?,
+            input.opening.binding,
             input.opening.owner,
             0,
             u64::MAX,
@@ -278,12 +299,18 @@ mod tests {
         )?;
         let withdrawal = statement.assignment(&witness)?;
         assert_eq!(setup.num_constraints(), withdrawal.num_constraints());
-        witness.serial_key += Field::one();
+        witness.serial_key[63] ^= 1;
         assert!(statement.assignment(&witness).is_err());
-        witness.serial_key -= Field::one();
+        witness.serial_key[63] ^= 1;
+        witness.ek[1183] ^= 1;
+        assert!(statement.assignment(&witness).is_err());
+        witness.ek[1183] ^= 1;
         statement.0[5] += Field::one();
         assert!(statement.assignment(&witness).is_err());
         statement.0[5] -= Field::one();
+        statement.0[6] += Field::one();
+        assert!(statement.assignment(&witness).is_err());
+        statement.0[6] -= Field::one();
         statement.0[4] -= Field::one();
         assert!(statement.assignment(&witness).is_err());
         Ok(())

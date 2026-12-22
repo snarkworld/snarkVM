@@ -3932,19 +3932,17 @@ fn test_store_open_error_advice() {
 fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, p521_builtin_public_key};
     use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
-    use snarkvm_synthesizer::{
-        CREDITS_T_PROGRAM_ID,
-        program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait},
-    };
+    use snarkvm_synthesizer::program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait};
 
     const CREDIT: u64 = 1_000_000;
     let rng = &mut TestRng::fixed(521);
-    let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
+    let crate::test_helpers::TestEnv { ledger, private_key, address, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
     let genesis = ledger.latest_block();
     let replay_storage = StorageMode::new_test(None);
     let replay = CurrentLedger::load(genesis.clone(), replay_storage.clone())?;
     let activation = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing dev activation height")?;
-    let credits_t = ProgramID::from_str(CREDITS_T_PROGRAM_ID)?;
+    let credits = ProgramID::credits();
     let account = Identifier::from_str("account")?;
     let legacy_signer = BuiltinAddress::Legacy(address);
     let legacy_recipient = Address::try_from(&PrivateKey::new(rng)?)?;
@@ -4044,8 +4042,8 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     assert!(pre_activation.transactions().is_empty());
     assert_eq!(pre_activation.aborted_transaction_ids(), &[p521_in_tx.id()]);
     verify_and_apply(&prepare(vec![], rng)?, rng)?;
-    assert!(ledger.get_program(credits_t).is_err());
-    assert!(!ledger.vm.finalize_store().contains_mapping_confirmed(&credits_t, &account)?);
+    let schema = ledger.get_program(credits)?;
+    assert!(ledger.vm.finalize_store().contains_mapping_confirmed(&credits, &account)?);
 
     let legacy_key = Plaintext::from(Literal::Address(address));
     let legacy_balance = balance(&ledger, ProgramID::credits(), &legacy_key)?;
@@ -4061,22 +4059,27 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         .into_iter()
         .filter(|op| matches!(op, FinalizeOperation::InitializeMapping(_)))
         .collect::<Vec<_>>();
-    let schema = ledger.get_program(credits_t)?;
-    let expected_mappings = ["bonded", "unbonding", "committee", "delegated", "withdraw", "metadata", "pool"];
-    assert_eq!(schema.mappings().keys().map(ToString::to_string).collect::<Vec<_>>(), expected_mappings);
-    assert!(!ledger.vm.process().contains_program(&credits_t));
-    let expected_initializers = schema
-        .mappings()
-        .keys()
-        .map(|mapping| {
-            assert!(ledger.vm.finalize_store().contains_mapping_confirmed(&credits_t, mapping)?);
-            let mut preimage = credits_t.to_bits_le();
-            preimage.push(false);
-            mapping.write_bits_le(&mut preimage);
-            Ok(FinalizeOperation::InitializeMapping(CurrentNetwork::hash_bhp1024(&preimage)?))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    assert_eq!(initializers, expected_initializers);
+    assert!(initializers.is_empty());
+    assert_eq!(ledger.get_program(credits)?, schema);
+    for name in [
+        "account",
+        "bonded",
+        "unbonding",
+        "committee",
+        "delegated",
+        "withdraw",
+        "metadata",
+        "z_notes",
+        "z_spent",
+        "z_roots",
+        "z_frontier",
+        "z_metadata",
+    ] {
+        let mapping = name.parse()?;
+        let enabled = !name.starts_with("z_") || CurrentNetwork::CREDITS_Z_ACTIVATION_HEIGHT.is_some();
+        assert_eq!(schema.mappings().contains_key(&mapping), enabled);
+        assert_eq!(ledger.vm.finalize_store().contains_mapping_confirmed(&credits, &mapping)?, enabled);
+    }
     for transparent in [p521_first_address, pq_first_address] {
         assert_eq!(balance(&ledger, ProgramID::credits(), &transparent_key(transparent)?)?, 100 * CREDIT);
     }
@@ -4118,22 +4121,23 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     )?)?;
 
     assert!(ledger.check_transaction_basic(&p521_in_tx, None, rng).is_err());
+    // A payment earlier in the same candidate block cannot fund a confirmed fee balance.
+    assert!(ledger.check_transaction_basic(&p521_out, None, rng).is_err());
+    assert!(ledger.check_transaction_basic(&pq_out, None, rng).is_err());
+    let funding = prepare(vec![p521_transfer.clone(), pq_transfer.clone()], rng)?;
+    assert_eq!(funding.height(), activation + 1);
+    assert_eq!(funding.transactions().num_accepted(), 2);
+    verify_and_apply(&funding, rng)?;
+    ledger.check_transaction_basic(&p521_out, None, rng)?;
+    ledger.check_transaction_basic(&pq_out, None, rng)?;
     let next_block = prepare(
-        vec![
-            p521_transfer.clone(),
-            pq_transfer.clone(),
-            p521_out.clone(),
-            pq_out.clone(),
-            self_transfer.clone(),
-            rejected.clone(),
-            unpayable.clone(),
-        ],
+        vec![p521_out.clone(), pq_out.clone(), self_transfer.clone(), rejected.clone(), unpayable.clone()],
         rng,
     )?;
-    assert_eq!(next_block.height(), activation + 1);
+    assert_eq!(next_block.height(), activation + 2);
     assert_eq!(next_block.aborted_transaction_ids(), &[unpayable.id()]);
-    assert_eq!(next_block.transactions().len(), 6);
-    assert_eq!(next_block.transactions().get(&self_transfer.id()).context("Missing self-transfer")?.num_finalize(), 1);
+    assert_eq!(next_block.transactions().len(), 4);
+    assert_eq!(next_block.transactions().get(&self_transfer.id()).context("Missing self-transfer")?.num_finalize(), 3);
     let rejected_confirmed = next_block.transactions().get(&rejected.id()).context("Missing rejection")?;
     assert!(rejected_confirmed.is_rejected());
     assert_eq!(rejected_confirmed.num_finalize(), 1);
@@ -4146,7 +4150,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     assert!(ledger.check_transaction_basic(&rejected, None, rng).is_err());
 
     let mut expired_body = body(p521_first_account, payout, CREDIT, 10)?;
-    expired_body.expires_at = activation + 2;
+    expired_body.expires_at = activation + 3;
     let expired = Transaction::from_builtin(SignedBuiltin::sign_p521(expired_body, &p521_first)?)?;
     assert!(ledger.check_transaction_basic(&expired, None, rng).is_err());
     let mut wrong_chain_body = body(p521_first_account, payout, CREDIT, 11)?;
@@ -4200,12 +4204,59 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     assert!(many_builtins.transactions().iter().all(|transaction| !transaction.is_rejected()));
     verify_and_apply(&many_builtins, rng)?;
 
+    // The proof switch uses the same committed roster on replay. Public credits stay available.
+    use console::account::{ValidatorIdentity, ValidatorSignature};
+    use snarkvm_ledger_block::{ProofSwitchVote, ProofSystem, ProtocolVote};
+    let vote = |action, nonce, salt, rng: &mut TestRng| -> Result<_> {
+        let vote = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action,
+            nonce,
+            expires: activation + 10,
+        };
+        let fields = vote.to_fields::<CurrentNetwork>()?;
+        let entries = validators
+            .iter()
+            .map(|key| -> Result<_> {
+                Ok((
+                    ValidatorIdentity::Legacy(Address::try_from(key)?),
+                    ValidatorSignature::Legacy(key.sign(&fields, rng)?),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut request = body(legacy_signer, payout, 0, salt)?;
+        request.action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries)?));
+        request.base_fee = request.minimum_base_fee()?;
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(request, &private_key, rng)?)
+    };
+    let disable = prepare(vec![vote(1, 0, 166, rng)?], rng)?;
+    assert_eq!(disable.transactions().num_accepted(), 1);
+    verify_and_apply(&disable, rng)?;
+    for chain in [&ledger, &replay] {
+        assert!(!chain.vm.are_proofs_disabled_at(disable.height())?);
+        assert!(chain.vm.are_proofs_disabled_at(disable.height() + 1)?);
+    }
+    let payment = Transaction::from_builtin(SignedBuiltin::sign_p521(
+        body(p521_first_account, p521_second_account, CREDIT, 167)?,
+        &p521_first,
+    )?)?;
+    let stale = vote(1, 0, 168, rng)?;
+    let enable = prepare(vec![payment.clone(), stale.clone(), vote(2, 1, 169, rng)?], rng)?;
+    assert_eq!(enable.transactions().num_accepted(), 2);
+    assert!(enable.transactions().get(&payment.id()).context("Missing payment")?.is_accepted());
+    assert!(enable.transactions().get(&stale.id()).context("Missing stale vote")?.is_rejected());
+    verify_and_apply(&enable, rng)?;
+    for chain in [&ledger, &replay] {
+        assert!(!chain.vm.are_proofs_disabled_at(enable.height() + 1)?);
+    }
+
     #[cfg(feature = "rocks")]
     {
         drop(replay);
         let reopened = CurrentLedger::load(genesis, replay_storage)?;
         assert_eq!(reopened.latest_state_root(), ledger.latest_state_root());
-        assert_eq!(reopened.get_program(credits_t)?, schema);
+        assert_eq!(reopened.get_program(credits)?, schema);
         assert_eq!(reopened.get_confirmed_transaction(rejected.id())?, *rejected_confirmed);
         assert_eq!(
             balance(&reopened, ProgramID::credits(), &transparent_key(pq_second_address)?)?,
@@ -4217,8 +4268,207 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 
 #[cfg(feature = "dev-network")]
 #[test]
+#[ignore = "slow"]
+fn test_validator_registration_and_replay() -> Result<()> {
+    use console::account::{KemBinding, MlDsa65SigningKey, TAddress, ZSigningKey};
+    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+    let rng = &mut TestRng::fixed(4055);
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.latest_block();
+    let replay = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None))?;
+    let restart_store = crate::test_helpers::CurrentConsensusStore::open(StorageMode::new_test(None))?;
+    let restart_vm = VM::from(restart_store.clone())?;
+    restart_vm.add_next_block(&genesis)?;
+    let height = CurrentNetwork::ONE_WAY_TRANSFER_HEIGHT.context("Missing transfer cutoff")?;
+    let advance = |transactions, rng: &mut TestRng| -> Result<_> {
+        let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
+            &private_key,
+            vec![],
+            vec![],
+            transactions,
+            ledger.latest_timestamp() + CurrentNetwork::BLOCK_TIME as i64,
+            rng,
+        )?;
+        ledger.advance_to_next_block(&block)?;
+        restart_vm.add_next_block(&block)?;
+        replay.advance_to_next_block(&Block::from_bytes_le(&block.to_bytes_le()?)?)?;
+        assert_eq!(ledger.latest_state_root(), replay.latest_state_root());
+        Ok(block)
+    };
+    while ledger.latest_height() < height - 2 {
+        advance(vec![], rng)?;
+    }
+    // The genesis validators use their own addresses for withdrawals.
+    let old = &validators[1];
+    let address = Address::try_from(old)?;
+    let key = MlDsa65SigningKey::from_seed(&[71; 32]);
+    let payout = MlDsa65SigningKey::from_seed(&[72; 32]);
+    let receiving = ZSigningKey::MlDsa65(&key).address(&console::account::ZViewKey::generate(rng))?;
+    let validator = receiving.identity();
+    let withdrawal = TAddress::from_signer(ZSigningKey::MlDsa65(&payout), KemBinding::NONE);
+    let before = ledger.latest_committee()?;
+    assert!(before.get_stake(address) > 0);
+    advance(vec![], rng)?;
+
+    // A deployed token and native credits have independent authorization paths.
+    let program: Program<CurrentNetwork> = format!(
+        "
+        program public_asset.aleo;
+        mapping balances:
+            key as address.public;
+            value as u128.public;
+        function transfer_public:
+            input r0 as address.public;
+            input r1 as u128.public;
+            async transfer_public r0 r1 self.caller into r2;
+            output r2 as public_asset.aleo/transfer_public.future;
+        finalize transfer_public:
+            input r0 as address.public;
+            input r1 as u128.public;
+            input r2 as address.public;
+            get balances[r2] into r3;
+            sub r3 r1 into r4;
+            set r4 into balances[r2];
+            get.or_use balances[r0] 0u128 into r5;
+            add r5 r1 into r6;
+            set r6 into balances[r0];
+        constructor:
+            assert.eq edition 0u16;
+            set 100u128 into balances[{address}];
+    "
+    )
+    .parse()?;
+    let deployment = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
+    assert_eq!(advance(vec![deployment], rng)?.transactions().num_accepted(), 1);
+    let sign = |action,
+                public: Option<snarkvm_ledger_block::PublicCall<CurrentNetwork>>,
+                legacy,
+                salt,
+                rng: &mut TestRng|
+     -> Result<_> {
+        let mut body = BuiltinBody {
+            network: CurrentNetwork::ID,
+            genesis: genesis.hash(),
+            state_root: ledger.latest_state_root(),
+            expires_at: height + 32,
+            base_fee: 0,
+            priority_fee: 0,
+            salt: [salt; 32],
+            signer: if legacy { BuiltinAddress::Legacy(address) } else { BuiltinAddress::Transparent(validator) },
+            action,
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        let signed = if legacy {
+            SignedBuiltin::sign_legacy(body, old, rng)?
+        } else {
+            SignedBuiltin::sign_identity(body, ZSigningKey::MlDsa65(&key), receiving.kem_binding())?
+        };
+        Transaction::from_builtin(if let Some(call) = public { signed.with_public_call(call)? } else { signed })
+    };
+    let fund = sign(
+        BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(validator), amount: 10_000_000 },
+        None,
+        true,
+        1,
+        rng,
+    )?;
+    let transfer = |recipient, amount, legacy, salt, rng: &mut TestRng| -> Result<_> {
+        let call = snarkvm_ledger_block::PublicCall::new(*program.id(), 0, "transfer_public".parse()?, vec![
+            Plaintext::from(Literal::Transparent(recipient)),
+            format!("{amount}u128").parse()?,
+        ])?;
+        let sender = if legacy { BuiltinAddress::Legacy(address) } else { BuiltinAddress::Transparent(validator) };
+        let action = ledger.vm.public_call_action(&call, sender, ledger.latest_height() + 1)?;
+        let underpriced = sign(call.action(1)?, Some(call.clone()), legacy, salt, rng)?;
+        assert!(ledger.check_transaction_basic(&underpriced, None, rng).is_err());
+        let tx = sign(action, Some(call), legacy, salt, rng)?;
+        ledger.check_transaction_basic(&tx, None, rng)?;
+        Ok(tx)
+    };
+    if CurrentNetwork::PUBLIC_CALL_HEIGHT.is_none() {
+        for (recipient, legacy) in [(validator, true), (withdrawal, false)] {
+            let err = transfer(recipient, 80, legacy, 2, rng).expect_err("General public calls are inactive");
+            assert!(err.to_string().contains("Public calls are inactive"), "{err}");
+        }
+        assert_eq!(advance(vec![fund], rng)?.transactions().num_accepted(), 1);
+        let pay = |recipient, amount, salt, rng: &mut TestRng| {
+            sign(BuiltinAction::Transfer { recipient, amount }, None, false, salt, rng)
+        };
+        let old_destination = pay(BuiltinAddress::Legacy(address), 1, 3, rng)?;
+        assert!(ledger.check_transaction_basic(&old_destination, None, rng).is_err());
+        let onward = pay(BuiltinAddress::Transparent(withdrawal), 1_000_000, 4, rng)?;
+        let overspend = pay(BuiltinAddress::Transparent(withdrawal), 10_000_000, 5, rng)?;
+        let fees = *onward.base_fee_amount()? + *overspend.base_fee_amount()?;
+        let block = advance(vec![onward.clone(), overspend.clone()], rng)?;
+        assert!(block.transactions().get(&onward.id()).context("Missing payment")?.is_accepted());
+        assert!(block.transactions().get(&overspend.id()).context("Missing overspend")?.is_rejected());
+        for chain in [&ledger, &replay] {
+            let store = chain.vm.finalize_store();
+            for (who, amount) in [(validator, 9_000_000 - fees), (withdrawal, 1_000_000)] {
+                let key = Plaintext::from(Literal::Transparent(who));
+                assert_eq!(
+                    store.get_value_confirmed(ProgramID::credits(), "account".parse()?, &key)?,
+                    Some(format!("{amount}u64").parse()?)
+                );
+                assert!(store.get_value_confirmed(*program.id(), "balances".parse()?, &key)?.is_none());
+            }
+            assert_eq!(
+                store.get_value_confirmed(
+                    *program.id(),
+                    "balances".parse()?,
+                    &Plaintext::from(Literal::Address(address))
+                )?,
+                Some("100u128".parse()?)
+            );
+        }
+    }
+    let stake = sign(
+        BuiltinAction::Transfer {
+            recipient: BuiltinAddress::Transparent(validator),
+            amount: MIN_VALIDATOR_STAKE + 1_000_000,
+        },
+        None,
+        true,
+        6,
+        rng,
+    )?;
+    assert_eq!(advance(vec![stake], rng)?.transactions().num_accepted(), 1);
+    let bond = sign(
+        BuiltinAction::BondValidator {
+            withdrawal: BuiltinAddress::Transparent(withdrawal),
+            amount: MIN_VALIDATOR_STAKE,
+            commission: 5,
+        },
+        None,
+        false,
+        7,
+        rng,
+    )?;
+    let registration = bond.clone();
+    let member = console::account::ValidatorIdentity::Transparent(validator);
+    assert!(ledger.vm.transaction_store().get_transaction(&registration.id())?.is_none());
+    assert_eq!(advance(vec![bond], rng)?.transactions().num_accepted(), 1);
+    advance(vec![], rng)?;
+    for chain in [&ledger, &replay] {
+        let committee = chain.latest_committee()?;
+        assert_eq!(committee.num_members(), before.num_members() + 1);
+        assert!(committee.get_stake(address) >= before.get_stake(address));
+        assert!(committee.get_stake(member) >= MIN_VALIDATOR_STAKE);
+        assert_eq!(chain.get_bonded_amount(&member)?, committee.get_stake(member));
+        assert_eq!(chain.vm.transaction_store().get_transaction(&registration.id())?.as_ref(), Some(&registration));
+    }
+    drop(restart_vm);
+    let reopened = VM::from(restart_store)?;
+    assert_eq!(reopened.transaction_store().get_transaction(&registration.id())?, Some(registration));
+    Ok(())
+}
+
+#[cfg(feature = "dev-network")]
+#[test]
 fn test_identity_program_activation_and_replay() -> Result<()> {
-    use console::account::{IdentitySignature, MlDsa65SigningKey, ZSigningKey, ZViewKey};
+    use console::account::{MlDsa65SigningKey, ZSigningKey, ZViewKey};
+    use snarkvm_synthesizer::program::StackTrait;
 
     let rng = &mut TestRng::fixed(4054);
     let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
@@ -4229,7 +4479,6 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
     let destination = signer.address(&ZViewKey::generate(rng))?;
     let owner = destination.identity();
     let message = Value::<CurrentNetwork>::from_str("37u64")?;
-    let signature = IdentitySignature::sign_program(signer, destination.kem_binding(), &message.to_bytes_le()?)?;
     let program = Program::<CurrentNetwork>::from_str(&format!(
         "
         program delivery_test.aleo;
@@ -4245,10 +4494,7 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
 
         constructor:
             assert.eq edition 0u16;
-            lt {address} {owner} into r0;
-            assert.eq r0 true;
-            sign.verify {signature} {owner} {message} into r1;
-            assert.eq r1 true;
+            assert.eq {owner} {owner};
             set {message} into balances[{owner}];
         "
     ))?;
@@ -4272,7 +4518,7 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
     }
     let tx = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
     let error = ledger.vm.check_transaction(&tx, None, rng).expect_err("Identity deployment before activation");
-    assert!(error.to_string().contains("Identity literals and address ordering are inactive"), "{error}");
+    assert!(error.to_string().contains("Identity literals are inactive"), "{error}");
     advance(vec![], rng)?;
     assert!(ledger.vm.check_transaction(&tx, None, rng).is_err());
     let tx = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
@@ -4289,7 +4535,7 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
         assert_eq!(value.as_ref(), Some(&message));
     }
 
-    // A handoff changes the constructor guard, preserving the program ID and its callable interface.
+    // The signed administrator changes while the constructor remains byte-for-byte identical.
     let edition = |admin: String, extra: &str| {
         Program::<CurrentNetwork>::from_str(&format!(
             "program identity_admin.aleo;
@@ -4303,8 +4549,8 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
         ))
     };
     let initial = edition(address.to_string(), "")?;
-    let first = edition(owner.to_string(), "function first:")?;
-    let second = edition(owner.to_string(), "function first: function second:")?;
+    let first = edition(address.to_string(), "function first:")?;
+    let second = edition(address.to_string(), "function first: function second:")?;
     let accept = |tx: Transaction<CurrentNetwork>, rng: &mut TestRng| -> Result<()> {
         ledger.vm.check_transaction(&tx, None, rng)?;
         assert_eq!(tx, Transaction::from_bytes_le(&tx.to_bytes_le()?)?);
@@ -4319,13 +4565,41 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
     };
     assert!(upgrade(Some(&wrong), signer, &first, rng).is_err());
     assert!(upgrade(None, signer, &first, rng).is_err());
+    assert!(ledger.vm.transfer_program_owner(&private_key, &wrong, owner, &first, rng).is_err());
+    let changed = edition(owner.to_string(), "function first:")?;
+    assert!(upgrade(Some(&private_key), signer, &changed, rng).is_err());
+    let transfer = ledger.vm.transfer_program_owner(&private_key, &private_key, owner, &first, rng)?;
+    ledger.vm.check_transaction(&transfer, None, rng)?;
+    if CurrentNetwork::IDENTITY_SIGNATURE_HEIGHT.is_none() {
+        assert!(upgrade(Some(&private_key), signer, &first, rng).is_err());
+        let deployment = transfer.deployment().context("Missing handoff deployment")?;
+        let mut bytes = deployment.to_bytes_le()?;
+        let tag = bytes.len() - 66;
+        assert_eq!(bytes[tag], 1);
+        bytes[tag] = 0;
+        assert!(snarkvm_ledger_block::Deployment::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+        let mut bytes = transfer.owner().context("Missing handoff owner")?.to_bytes_le()?;
+        let tag = bytes.len() - 66;
+        assert_eq!((bytes[33], bytes[tag]), (0, 1));
+        for offset in [33, tag] {
+            bytes[offset] ^= 1;
+            assert!(console::program::ProgramOwner::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+            bytes[offset] ^= 1;
+        }
+        accept(transfer, rng)?;
+        for chain in [&ledger, &replay] {
+            assert_eq!(chain.vm.process().get_stack(initial.id())?.program_owner(), &Some(Literal::Transparent(owner)));
+        }
+        let stale = ledger.vm.deploy(&private_key, &second, None, 0, None, rng)?;
+        assert!(ledger.vm.check_transaction(&stale, None, rng).is_err());
+        return Ok(());
+    }
     let handoff = upgrade(Some(&private_key), signer, &first, rng)?;
     let d = handoff.deployment().context("Missing deployment")?;
     assert_eq!(d.identity_owner(), Some(owner));
-    let fork = console::program::ProgramOwner::authorize_identity(
-        Some(&private_key),
-        signer,
-        destination.kem_binding(),
+    let fork = console::program::ProgramOwner::transfer(
+        &private_key,
+        owner,
         ledger.latest_hash(),
         d.to_deployment_id()?,
         rng,
@@ -4345,6 +4619,8 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
         let stored = chain.get_unconfirmed_transaction(&id)?;
         assert_eq!(stored.owner().context("Missing owner")?.identity_owner(), Some(owner));
         assert_eq!(chain.get_program(*initial.id())?, second);
+        assert_eq!(initial.constructor(), second.constructor());
+        assert_eq!(chain.vm.process().get_stack(initial.id())?.program_owner(), &Some(Literal::Transparent(owner)));
     }
     Ok(())
 }
@@ -4354,14 +4630,17 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
 fn test_z_pool_settlement_and_replay() -> Result<()> {
     use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, ZSigningKey, ZViewKey};
     use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin, ZInput, ZTransfer};
-    use snarkvm_synthesizer::{CREDITS_T_PROGRAM_ID, program::FinalizeGlobalState};
+    use snarkvm_synthesizer::program::FinalizeGlobalState;
     type N = CurrentNetwork;
     let rng = &mut TestRng::fixed(841);
     let crate::test_helpers::TestEnv { ledger, private_key, address, .. } = crate::test_helpers::sample_test_env(rng);
     let genesis = ledger.latest_block();
     let replay = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None))?;
-    let activation = N::CREDITS_Z_ACTIVATION_HEIGHT.context("Missing Z activation")?;
-    let program = ProgramID::from_str(CREDITS_T_PROGRAM_ID)?;
+    let Some(activation) = N::CREDITS_Z_ACTIVATION_HEIGHT else {
+        assert!(!Program::<N>::credits()?.mappings().contains_key(&Identifier::from_str("z_notes")?));
+        return Ok(());
+    };
+    let program = ProgramID::credits();
     let alice = MlDsa65SigningKey::from_seed(&[53; 32]);
     let bob = P521SigningKey::from_slice(&[5; 65])?;
     let a = ZSigningKey::MlDsa65(&alice);
@@ -4374,7 +4653,6 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
     let bt = bz.identity();
     let t_key = |addr: TAddress| -> Result<Plaintext<N>> { addr.to_string().parse() };
     let value = |store: &CurrentLedger, mapping: &str, key: &Plaintext<N>| -> Result<u64> {
-        let program = if mapping == "account" { ProgramID::credits() } else { program };
         match store.vm.finalize_store().get_value_confirmed(program, mapping.parse()?, key)? {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(v), _))) => Ok(*v),
             None => Ok(0),
@@ -4517,7 +4795,9 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
     assert_eq!(pool(&ledger)?, 10_000_000);
     assert_eq!(value(&ledger, "account", &t_key(at)?)?, 40_000_000 - fee(&shield)?);
     let mut history = vec![input.commitment];
-    let opening = input.open(genesis.hash(), &az, &av)?;
+    assert!(ledger.open_z_output(shield.id(), 1, &az, &av).is_err());
+    assert!(ledger.open_z_output(shield.id(), 0, &az, &bv).is_err());
+    let opening = ledger.open_z_output(shield.id(), 0, &az, &av)?;
     let note = ZInput::from_history(opening, &history)?;
     let payee = request.address_input(&bt.to_string())?;
     assert!(
@@ -4548,8 +4828,10 @@ fn test_z_pool_settlement_and_replay() -> Result<()> {
         assert!(format!("{err:#}").contains("Z input already spent"), "{err:#}");
     }
     assert!(outputs[0].open(genesis.hash(), &az, &av).is_err());
-    let paid = outputs[0].open(genesis.hash(), &bz, &bv)?;
-    let change = outputs[1].open(genesis.hash(), &az, &av)?;
+    assert!(ledger.open_z_output(competing.id(), 0, &az, &av).is_err());
+    assert!(ledger.open_z_output(pay.id(), 0, &az, &av).is_err());
+    let paid = ledger.open_z_output(pay.id(), 0, &bz, &bv)?;
+    let change = replay.open_z_output(pay.id(), 1, &az, &av)?;
     assert_eq!((paid.amount, change.amount), (4_000_000, 6_000_000));
     history.extend(outputs.iter().map(|r| r.commitment));
     let bob_note = ZInput::from_history(paid, &history)?;

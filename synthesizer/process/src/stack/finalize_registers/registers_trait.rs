@@ -85,10 +85,12 @@ impl<N: Network> FinalizeRegisters<N> {
                     program_id.to_address()?,
                 )))));
             }
-            // If the operand is the signer, throw an error.
-            Operand::Signer => bail!("Forbidden operation: Cannot use 'self.signer' in 'finalize'"),
-            // If the operand is the caller, throw an error.
-            Operand::Caller => bail!("Forbidden operation: Cannot use 'self.caller' in 'finalize'"),
+            Operand::Signer | Operand::Caller => {
+                let caller = if matches!(operand, Operand::Signer) { &self.public_signer } else { &self.public_caller }
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Caller and signer are unavailable in finalize"))?;
+                return Ok(Loaded::Owned(Value::Plaintext(caller.clone())));
+            }
             // If the operand is the block height, load the block height.
             Operand::BlockHeight => {
                 return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::U32(U32::new(

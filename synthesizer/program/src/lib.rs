@@ -336,6 +336,33 @@ impl<N: Network> ProgramCore<N> {
     /// Initializes the credits program.
     #[inline]
     pub fn credits() -> Result<Self> {
+        if N::CREDITS_Z_ACTIVATION_HEIGHT.is_some() {
+            return Self::from_str(concat!(
+                include_str!("./resources/credits.aleo"),
+                r"
+mapping z_notes:
+    key as field.public;
+    value as u64.public;
+
+mapping z_frontier:
+    key as u8.public;
+    value as field.public;
+
+mapping z_roots:
+    key as field.public;
+    value as u64.public;
+
+mapping z_spent:
+    key as field.public;
+    value as boolean.public;
+
+// The count is stored at 0u8 and the shielded pool balance at 1u8.
+mapping z_metadata:
+    key as u8.public;
+    value as u64.public;
+"
+            ));
+        }
         Self::from_str(include_str!("./resources/credits.aleo"))
     }
 

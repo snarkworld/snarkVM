@@ -26,7 +26,7 @@ impl<N: Network> Subdag<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 1 && !(version == 2 && N::CREDITS_T_STAKING_HEIGHT.is_some()) {
             return Err(error(format!("Invalid subdag version ({version})")));
         }
 
@@ -38,6 +38,7 @@ impl<N: Network> Subdag<N> {
         }
         // Read the round certificates.
         let mut subdag = BTreeMap::new();
+        let mut typed = false;
         // The writer emits rounds in `BTreeMap` order, so an encoding whose rounds
         // are not strictly ascending is a second encoding of the same subdag: the
         // map would sort and deduplicate it back into the canonical one.
@@ -61,6 +62,7 @@ impl<N: Network> Subdag<N> {
             let mut certificates = IndexSet::with_capacity(num_certificates as usize);
             for _ in 0..num_certificates {
                 let cert = BatchCertificate::read_le_with_cache(&mut reader, unchecked, cache)?;
+                typed |= cert.genesis_hash().is_some();
                 certificates.insert(cert);
             }
             // Ensure no certificate was repeated within the round.
@@ -71,6 +73,9 @@ impl<N: Network> Subdag<N> {
             subdag.insert(round, certificates);
         }
 
+        if typed != (version == 2) {
+            return Err(error("Noncanonical subdag version"));
+        }
         // Return the subdag.
         if unchecked {
             let subdag = Self::from_unchecked(subdag);
@@ -97,7 +102,8 @@ impl<N: Network> ToBytes for Subdag<N> {
     /// Writes the subdag to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        let typed = self.subdag.values().flatten().any(|c| c.genesis_hash().is_some());
+        (if typed { 2u8 } else { 1u8 }).write_le(&mut writer)?;
         // Write the number of rounds.
         u32::try_from(self.subdag.len()).map_err(error)?.write_le(&mut writer)?;
         // Write the round certificates.
@@ -134,9 +140,12 @@ mod tests {
         let rng = &mut TestRng::fixed(66);
         let mut scalar = [0; 66];
         scalar[65] = 12;
-        let author = ValidatorSigningKey::P521(Box::new(P521SigningKey::from_slice(&scalar)?));
+        let author = ValidatorSigningKey::P521(
+            Box::new(P521SigningKey::from_slice(&scalar)?),
+            console::account::KemBinding::ml_kem_768([13; 64]),
+        );
         let endorser = ValidatorSigningKey::Legacy(PrivateKey::<N>::try_from(Field::from_u64(13))?);
-        let genesis = Field::<N>::from_u64(14).into();
+        let genesis: <N as Network>::BlockHash = Field::<N>::from_u64(14).into();
         let header = BatchHeader::new_with_signer(
             &author,
             genesis,
@@ -147,12 +156,23 @@ mod tests {
             [Field::from_u64(17)].into_iter().collect(),
             rng,
         )?;
+        let mut header_bytes = header.to_bytes_le()?;
+        let author_offset = 1 + genesis.to_bytes_le()?.len() + Field::<N>::size_in_bytes();
+        assert_eq!(header_bytes[author_offset], 1);
+        for invalid in [0, 2, 128] {
+            header_bytes[author_offset] = invalid;
+            assert!(BatchHeader::<N>::from_bytes_le_unchecked(&header_bytes).is_err());
+        }
         let vote = header.sign_endorsement(&endorser, genesis, rng)?;
         let certificate = BatchCertificate::from_with_signatures(header, genesis, [vote])?;
         let certificates: IndexSet<_> = [certificate].into_iter().collect();
 
         let subdag = Subdag::from(BTreeMap::from([(10, certificates.clone())]))?;
         let bytes = subdag.to_bytes_le()?;
+        assert_eq!(bytes[0], 2);
+        let mut alternate = bytes.clone();
+        alternate[0] = 1;
+        assert!(Subdag::<N>::from_bytes_le(&alternate).is_err());
         assert_eq!(Subdag::<N>::from_bytes_le(&bytes)?, subdag);
         assert_eq!(Subdag::<N>::from_bytes_le_unchecked(&bytes)?, subdag);
 

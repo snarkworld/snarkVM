@@ -97,6 +97,7 @@ use snarkvm_algorithms::{
     srs::{UniversalProver, UniversalVerifier},
 };
 use snarkvm_console_algorithms::{BHP512, BHP1024, Poseidon2, Poseidon4, Poseidon8};
+pub use snarkvm_console_algorithms::{ECDSAP521Sha512, MLDSA65};
 use snarkvm_console_collections::merkle_tree::{MerklePath, MerkleTree};
 use snarkvm_console_types::{Field, Group, GroupWindowTable, Scalar};
 use snarkvm_curves::PairingEngine;
@@ -171,8 +172,12 @@ pub trait Network:
     /// The activation height of native transparent credits on disposable development chains.
     const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(120) } else { None };
 
-    /// The first height accepting shielded notes on a fresh development chain.
-    const CREDITS_Z_ACTIVATION_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(128) } else { None };
+    /// Private settlement and proofless application calls have no activation in the credits release.
+    const CREDITS_Z_ACTIVATION_HEIGHT: Option<u32> = None;
+    const PUBLIC_CALL_HEIGHT: Option<u32> = None;
+
+    /// Program signatures and identity-signed deployments require a separate consensus activation.
+    const IDENTITY_SIGNATURE_HEIGHT: Option<u32> = None;
 
     /// The first height at which transparent staking calls can settle on a development chain.
     const CREDITS_T_STAKING_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(240) } else { None };
@@ -180,6 +185,9 @@ pub trait Network:
     /// The first height at which legacy accounts can delegate to registered transparent validators.
     const CREDITS_T_LEGACY_DELEGATION_HEIGHT: Option<u32> =
         if cfg!(feature = "dev-network") { Some(1_200) } else { None };
+
+    /// The first development block that disables payments from new identities to legacy addresses.
+    const ONE_WAY_TRANSFER_HEIGHT: Option<u32> = if cfg!(feature = "dev-network") { Some(1_800) } else { None };
 
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits

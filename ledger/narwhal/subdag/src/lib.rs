@@ -23,7 +23,7 @@ mod serialize;
 mod string;
 
 use console::{
-    account::{Address, ComputeKeyCache},
+    account::{ComputeKeyCache, ValidatorIdentity},
     prelude::*,
     program::SUBDAG_CERTIFICATES_DEPTH,
     types::Field,
@@ -349,7 +349,7 @@ impl<N: Network> Subdag<N> {
     }
 
     /// Returns the address of the leader.
-    pub fn leader_address(&self) -> Address<N> {
+    pub fn leader_address(&self) -> ValidatorIdentity<N> {
         // Retrieve the leader address from the leader certificate.
         self.leader_certificate().author()
     }

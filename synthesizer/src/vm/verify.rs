@@ -1072,6 +1072,35 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "slow"]
+    fn test_signed_fee_activation_and_replay() -> Result<()> {
+        use crate::vm::test_helpers::{self, CurrentNetwork};
+        let Some(height) = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT else { return Ok(()) };
+        let rng = &mut TestRng::fixed(5301);
+        let mut vm = test_helpers::sample_vm_at_height(height - 1, rng);
+        let payer = test_helpers::sample_genesis_private_key();
+        let id = Field::from_u64(53);
+        let auth = vm.authorize_fee_public(&payer, 100_000, 2, id, rng)?;
+        let signed = test_helpers::sign_fee_authorization(&vm, auth.replicate(), rng)?;
+        let proven = test_helpers::prove_fee_authorization(&vm, auth, rng)?;
+        assert_eq!(signed.transition(), proven.transition());
+        assert!(signed.signature().is_some());
+        assert!(proven.proof().is_some());
+        assert!(vm.check_fee_internal(&signed, id, false).is_err());
+        vm.check_fee_internal(&proven, id, false)?;
+        test_helpers::advance_vm_to_height(&mut vm, payer, height, rng);
+        for fee in [signed, proven] {
+            let replay = Fee::from_bytes_le(&fee.to_bytes_le()?)?;
+            assert_eq!(fee, replay);
+            vm.check_fee_internal(&replay, id, false)?;
+            assert!(vm.check_fee_internal(&replay, id + Field::one(), false).is_err());
+        }
+        let default = vm.execute_fee_authorization(vm.authorize_fee_public(&payer, 100_000, 2, id, rng)?, None, rng)?;
+        assert!(default.signature().is_some());
+        Ok(())
+    }
+
     use console::account::ViewKey;
 
     use console::{

@@ -18,6 +18,11 @@ use console::account::{KemBinding, TAddress, ZSigningKey};
 
 use snarkvm_synthesizer_error::*;
 
+enum UpgradeAuthority<'a, N: Network> {
+    Sign(Option<&'a PrivateKey<N>>, ZSigningKey<'a>, KemBinding),
+    Transfer(&'a PrivateKey<N>, TAddress),
+}
+
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns a new deploy transaction.
     ///
@@ -48,7 +53,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         program: &Program<N>,
         rng: &mut R,
     ) -> Result<Transaction<N>, VmDeployError> {
-        self.deploy_inner(fee_payer, program, (None, 0), None, Some((previous, signer, kem)), rng)
+        self.deploy_inner(fee_payer, program, (None, 0), None, Some(UpgradeAuthority::Sign(previous, signer, kem)), rng)
+    }
+
+    /// Transfers a legacy single-administrator program to the named successor under its immutable guard.
+    pub fn transfer_program_owner<R: Rng + CryptoRng>(
+        &self,
+        fee_payer: &PrivateKey<N>,
+        current_owner: &PrivateKey<N>,
+        successor: TAddress,
+        program: &Program<N>,
+        rng: &mut R,
+    ) -> Result<Transaction<N>, VmDeployError> {
+        self.deploy_inner(
+            fee_payer,
+            program,
+            (None, 0),
+            None,
+            Some(UpgradeAuthority::Transfer(current_owner, successor)),
+            rng,
+        )
     }
 
     fn deploy_inner<R: Rng + CryptoRng>(
@@ -57,7 +81,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         program: &Program<N>,
         fee: (Option<Record<N, Plaintext<N>>>, u64),
         query: Option<&dyn QueryTrait<N>>,
-        authorization: Option<(Option<&PrivateKey<N>>, ZSigningKey<'_>, KemBinding)>,
+        authorization: Option<UpgradeAuthority<'_, N>>,
         rng: &mut R,
     ) -> Result<Transaction<N>, VmDeployError> {
         let (fee_record, priority_fee_in_microcredits) = fee;
@@ -86,16 +110,27 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let record_names: Vec<_> = deployment.program().records().keys().cloned().collect();
             deployment.remove_verifying_keys(&record_names);
         }
-        if let Some((_, key, kem)) = authorization {
+        if let Some(authority) = &authorization {
+            let successor = match authority {
+                UpgradeAuthority::Sign(_, key, kem) => TAddress::from_signer(*key, *kem),
+                UpgradeAuthority::Transfer(_, target) => *target,
+            };
             deployment.set_program_owner_raw(None);
-            deployment = deployment.with_identity_owner(Some(TAddress::from_signer(key, kem)))?;
+            deployment = deployment.with_identity_owner(Some(successor))?;
         }
         // Compute the deployment ID.
         let deployment_id = deployment.to_deployment_id()?;
         // Construct the owner.
-        let owner = if let Some((previous, key, kem)) = authorization {
+        let owner = if let Some(authority) = authorization {
             let genesis = self.block_store().get_block_hash(0)?.context("Missing genesis")?;
-            let owner = ProgramOwner::authorize_identity(previous, key, kem, genesis, deployment_id, rng)?;
+            let owner = match authority {
+                UpgradeAuthority::Sign(previous, key, kem) => {
+                    ProgramOwner::authorize_identity(previous, key, kem, genesis, deployment_id, rng)?
+                }
+                UpgradeAuthority::Transfer(previous, target) => {
+                    ProgramOwner::transfer(previous, target, genesis, deployment_id, rng)?
+                }
+            };
             self.check_upgrade_owner(&deployment, &owner, query.current_block_height()?.saturating_add(1))?;
             owner
         } else {
@@ -150,26 +185,38 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         // Amendments replace verification keys without changing the administrator.
         let admin = store.get_original_owner(id, edition)?.context("Missing current administrator")?;
-        let ProgramOwner::Identity { genesis, previous, .. } = owner else {
-            ensure!(admin.identity_owner().is_none(), "An identity administrator must sign this upgrade");
-            if Stack::single_admin(deployment.program()).is_some_and(|a| matches!(a, Literal::Transparent(_))) {
-                bail!("An identity guard requires an identity owner");
+        let (genesis, previous) = match owner {
+            ProgramOwner::Transfer { genesis, previous, .. } => (genesis, Some(*previous)),
+            ProgramOwner::Identity { genesis, previous, .. } => (genesis, previous.map(|(a, _)| a)),
+            ProgramOwner::Legacy(..) => {
+                ensure!(admin.identity_owner().is_none(), "An identity administrator must sign this upgrade");
+                if Stack::single_admin(deployment.program()).is_some_and(|a| matches!(a, Literal::Transparent(_))) {
+                    bail!("An identity guard requires an identity owner");
+                }
+                return Ok(());
             }
-            return Ok(());
         };
         ensure!(height >= activation, "Identity upgrades are inactive");
+        if matches!(owner, ProgramOwner::Identity { .. }) {
+            ensure!(
+                N::IDENTITY_SIGNATURE_HEIGHT.is_some_and(|h| height >= h),
+                "Identity-signed deployments are inactive"
+            );
+        }
         ensure!(self.block_store().get_block_hash(0)? == Some(*genesis), "Incorrect identity upgrade genesis");
         ensure!(edition.checked_add(1) == Some(deployment.edition()), "Incorrect upgrade edition");
-        ensure!(admin.legacy_address() == previous.map(|(a, _)| a), "Missing or incorrect departing administrator");
+        ensure!(admin.legacy_address() == previous, "Missing or incorrect departing administrator");
         if admin.identity_owner().is_some() {
             ensure!(admin.identity_owner() == owner.identity_owner(), "Incorrect identity administrator");
         }
         let original = self.transaction_store().get_latest_program(id)?.context("Missing prior program")?;
-        ensure!(
-            Stack::single_admin(&original) == Some(admin.address())
-                && Stack::single_admin(deployment.program()) == Some(owner.address()),
-            "Identity handoff requires matching single-admin constructors"
-        );
+        ensure!(original.constructor() == deployment.program().constructor(), "The constructor must not change");
+        let Some(Literal::Address(guard)) = Stack::single_admin(&original) else {
+            bail!("Identity upgrades require a single legacy administrator guard")
+        };
+        if let Some(departing) = previous {
+            ensure!(guard == departing, "The signing administrator does not match the guard");
+        }
         ensure!(owner.verify(deployment.to_deployment_id()?), "Invalid upgrade authorization");
         Ok(())
     }

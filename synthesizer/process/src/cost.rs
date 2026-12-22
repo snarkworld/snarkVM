@@ -779,7 +779,6 @@ fn plaintext_cost_size<N: Network>(
         PlaintextType::Literal(ty) => {
             let bytes = match ty {
                 LiteralType::Address if identities => console::account::TAddress::SIZE_IN_BYTES as u64,
-                LiteralType::Signature if identities => console::account::IdentitySignature::ML_DSA_SIZE as u64,
                 _ if extra_bits => return Ok(0),
                 _ => ty.size_in_bytes::<N>() as u64,
             };
@@ -1324,12 +1323,7 @@ pub fn cost_per_command<N: Network>(
         .saturating_mul(CAST_PER_BYTE_COST)
         .saturating_add(CAST_BASE_COST)),
         Command::Instruction(Instruction::SignVerify(sign)) => {
-            let base = if consensus_version.is_some_and(ConsensusVersion::prices_identities) {
-                ECDSA_VERIFY_P521_SHA512_BASE_COST.max(MLDSA65_VERIFY_BASE_COST)
-            } else {
-                HASH_PSD_BASE_COST
-            };
-            cost_for_hash_input(sign.operands(), HASH_PSD_PER_BYTE_COST, base)
+            cost_for_hash_input(sign.operands(), HASH_PSD_PER_BYTE_COST, HASH_PSD_BASE_COST)
         }
         Command::Instruction(Instruction::Shl(_)) => Ok(500),
         Command::Instruction(Instruction::ShlWrapped(_)) => Ok(500),
@@ -1510,7 +1504,7 @@ pub fn minimum_cost_in_microcredits_v3<N: Network>(
 /// This is used for runtime cost calculation where we iterate over concrete transitions.
 /// Note: This returns the RAW cost without applying the quotient divisor. The caller is responsible
 /// for applying the quotient after summing all costs to avoid integer division truncation errors.
-fn finalize_cost_for_single_function_raw<N: Network>(
+pub(crate) fn finalize_cost_for_single_function_raw<N: Network>(
     stack: &Stack<N>,
     function_name: &Identifier<N>,
     consensus_fee_version: ConsensusFeeVersion,
@@ -1803,6 +1797,7 @@ finalize price:
             (None, legacy_bytes, 1),
             (Some(ConsensusVersion::V22), legacy_bytes, 1),
             (Some(ConsensusVersion::V23), encoded_bytes, pedersen_bits.div_ceil(8) as u64),
+            (Some(ConsensusVersion::latest()), encoded_bytes, pedersen_bits.div_ceil(8) as u64),
         ] {
             let expected = [
                 bhp_cost(preimage_bytes),
@@ -1818,7 +1813,11 @@ finalize price:
                 pedersen_cost(pedersen_bytes + randomizer_bytes),
                 pedersen_cost(1 + randomizer_bytes),
                 pedersen_cost(1 + randomizer_bytes),
-                poseidon_cost(signer_bytes + preimage_bytes),
+                poseidon_cost(
+                    signer_bytes
+                        + preimage_bytes
+                        + if version.is_some_and(ConsensusVersion::prices_identities) { 33 } else { 0 },
+                ),
             ];
             for (command, expected_cost) in finalize.commands().iter().zip_eq(expected) {
                 assert_eq!(
@@ -1927,7 +1926,8 @@ finalize verify:
         );
         assert_eq!(plaintext_cost_size(&stack, &addresses, Some(before), true)?, 0);
         assert_eq!(size("[signature; 5u32]", before)?, 630);
-        assert_eq!(size("[signature; 5u32]", active)?, 5 * 5295);
+        assert_eq!(size("[signature; 5u32]", active)?, 630);
+        assert_eq!(plaintext_cost_size(&stack, &"signature".parse()?, Some(active), true)?, 0);
         let recipient = ProgramID::<MainnetV0>::credits().to_address()?;
         let command = Command::from_str(&format!("set 7u64 into account[{recipient}];"))?;
         let types = stack.get_finalize_types(&"transfer_public".parse()?)?;
@@ -1962,21 +1962,29 @@ finalize verify:
             (Legacy(legacy), Transfer { recipient: Transparent(ml_dsa), amount: 1 }, "transfer_public"),
             (Transparent(ml_dsa), Transfer { recipient: Transparent(p521), amount: 1 }, "transfer_public"),
             (Transparent(p521), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
-            (Transparent(ml_dsa), BondValidator { withdrawal: p521, amount: 1, commission: 0 }, "bond_validator"),
-            (Transparent(p521), BondPublic { validator: ml_dsa, withdrawal: p521, amount: 1 }, "bond_public"),
-            (Transparent(p521), UnbondPublic { staker: p521, amount: 1 }, "unbond_public"),
-            (Transparent(p521), ClaimUnbondPublic { staker: p521 }, "claim_unbond_public"),
+            (
+                Transparent(ml_dsa),
+                BondValidator { withdrawal: Transparent(p521), amount: 1, commission: 0 },
+                "bond_validator",
+            ),
+            (
+                Transparent(p521),
+                BondPublic { validator: Transparent(ml_dsa), withdrawal: Transparent(p521), amount: 1 },
+                "bond_public",
+            ),
+            (Transparent(p521), UnbondPublic { staker: Transparent(p521), amount: 1 }, "unbond_public"),
+            (Transparent(p521), ClaimUnbondPublic { staker: Transparent(p521) }, "claim_unbond_public"),
             (Transparent(ml_dsa), SetValidatorState { is_open: false }, "set_validator_state"),
         ];
         if N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some() {
             cases.extend([
                 (
                     Legacy(legacy),
-                    BondLegacy { validator: ml_dsa, withdrawal: Legacy(legacy), amount: 1 },
+                    BondPublic { validator: Transparent(ml_dsa), withdrawal: Legacy(legacy), amount: 1 },
                     "bond_public",
                 ),
-                (Transparent(p521), UnbondLegacy { staker: legacy, amount: 1 }, "unbond_public"),
-                (Legacy(legacy), ClaimLegacy { staker: legacy }, "claim_unbond_public"),
+                (Transparent(p521), UnbondPublic { staker: Legacy(legacy), amount: 1 }, "unbond_public"),
+                (Legacy(legacy), ClaimUnbondPublic { staker: Legacy(legacy) }, "claim_unbond_public"),
             ]);
         }
 
@@ -2010,27 +2018,17 @@ finalize verify:
                 mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
             }
 
-            let message_size = (b"aleo/builtin/v1".len() + body.to_bytes_le()?.len()) as u64;
-            let (base_cost, per_byte_cost) = match signer {
-                Legacy(_) => (HASH_PSD_BASE_COST, HASH_PSD_PER_BYTE_COST),
-                Transparent(address) if address == ml_dsa => (MLDSA65_VERIFY_BASE_COST, HASH_PER_BYTE_COST),
-                Transparent(_) => (ECDSA_VERIFY_P521_SHA512_BASE_COST, HASH_PER_BYTE_COST),
-            };
-            let signature_cost = (base_cost + per_byte_cost * message_size) / N::ARC_0005_COMPUTE_DISCOUNT;
-            if body.signature_cost(scheme)? != signature_cost {
-                mismatches.push(format!("{name}: signature {} != {signature_cost}", body.signature_cost(scheme)?));
-            }
-
             let signed = match signer {
                 Legacy(_) => SignedBuiltin::sign_legacy(body.clone(), &legacy_key, rng)?,
                 Transparent(address) if address == ml_dsa => SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
                 Transparent(_) => SignedBuiltin::sign_p521(body.clone(), &p521_key)?,
             };
             let transaction = Transaction::from_builtin(signed)?;
-            assert_eq!(body.storage_cost(scheme)?, transaction.to_bytes_le()?.len() as u64, "{name}");
+            let n = transaction.to_bytes_le()?.len() as u64;
+            assert_eq!(body.storage_cost(scheme)?, if n > 5000 { n * n / 5000 } else { n }, "{name}");
             assert_eq!(
                 body.minimum_base_fee_for(scheme)?,
-                body.storage_cost(scheme)? + body.finalize_cost()? + body.signature_cost(scheme)?,
+                body.storage_cost(scheme)? + body.finalize_cost()? + 1_000,
                 "{name}"
             );
             assert_eq!(

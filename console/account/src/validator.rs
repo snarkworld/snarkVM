@@ -27,6 +27,7 @@ use crate::{
     ZSigningKey,
 };
 
+use crate::{Deserialize, Deserializer, Display, Formatter, Serialize, Serializer, de};
 use snarkvm_console_network::prelude::*;
 use std::io;
 
@@ -41,15 +42,77 @@ pub enum ValidatorIdentity<N: Network> {
     Transparent(TAddress),
 }
 
-impl<N: Network> ValidatorIdentity<N> {
-    /// Returns the member index used by the committee and to deduplicate signatures.
-    pub fn committee_address(&self) -> Result<Address<N>> {
+impl<N: Network> From<Address<N>> for ValidatorIdentity<N> {
+    fn from(address: Address<N>) -> Self {
+        Self::Legacy(address)
+    }
+}
+
+impl<N: Network> ToBytes for ValidatorIdentity<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
-            Self::Legacy(address) => Ok(*address),
-            Self::Transparent(address) => {
-                let input = [b"aleo/credits_t/roster/v1".as_slice(), address.as_bytes()].concat();
-                Ok(Address::new(N::hash_to_group_bhp512(&input.to_bits_le())?))
+            Self::Legacy(address) => {
+                0u8.write_le(&mut writer)?;
+                address.write_le(writer)
             }
+            Self::Transparent(address) if N::CREDITS_T_STAKING_HEIGHT.is_some() => {
+                1u8.write_le(&mut writer)?;
+                address.write_le(writer)
+            }
+            _ => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "Transparent validator identities require dev-network"))
+            }
+        }
+    }
+}
+
+impl<N: Network> FromBytes for ValidatorIdentity<N> {
+    fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
+        let identity = Self::read_le(&mut bytes)?;
+        ensure!(bytes.is_empty(), "Trailing validator identity bytes");
+        Ok(identity)
+    }
+
+    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
+        match u8::read_le(&mut reader)? {
+            0 => Ok(Self::Legacy(Address::read_le(reader)?)),
+            1 if N::CREDITS_T_STAKING_HEIGHT.is_some() => Ok(Self::Transparent(TAddress::read_le(reader)?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported validator identity")),
+        }
+    }
+}
+
+impl<N: Network> Display for ValidatorIdentity<N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(a) => Display::fmt(a, f),
+            Self::Transparent(a) => Display::fmt(a, f),
+        }
+    }
+}
+
+impl<N: Network> Serialize for ValidatorIdentity<N> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de, N: Network> Deserialize<'de> for ValidatorIdentity<N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() == TAddress::TEXT_LENGTH && N::CREDITS_T_STAKING_HEIGHT.is_some() {
+            text.parse().map(Self::Transparent).map_err(de::Error::custom)
+        } else {
+            text.parse().map(Self::Legacy).map_err(de::Error::custom)
+        }
+    }
+}
+
+impl<N: Network> ValidatorIdentity<N> {
+    pub fn legacy(self) -> Result<Address<N>> {
+        match self {
+            Self::Legacy(address) => Ok(address),
+            Self::Transparent(_) => bail!("Expected a legacy validator"),
         }
     }
 }
@@ -57,8 +120,8 @@ impl<N: Network> ValidatorIdentity<N> {
 /// The private key used to authorize a validator's consensus messages.
 pub enum ValidatorSigningKey<N: Network> {
     Legacy(PrivateKey<N>),
-    P521(Box<P521SigningKey>),
-    MlDsa65(Box<MlDsa65SigningKey>),
+    P521(Box<P521SigningKey>, KemBinding),
+    MlDsa65(Box<MlDsa65SigningKey>, KemBinding),
 }
 
 /// An authorization for one consensus message.
@@ -68,59 +131,31 @@ pub enum ValidatorSignature<N: Network> {
     Transparent(IdentitySignature),
 }
 
-/// The chain and role of a consensus message, as determined by the verifier.
+/// The role determines the personalization of a validator signature.
 pub enum ValidatorSigningContext<'a, N: Network> {
-    /// The author signs the complete canonical unsigned batch contents.
-    BatchAuthor {
-        genesis: N::BlockHash,
-        committee_id: Field<N>,
-        round: u64,
-        batch_id: Field<N>,
-        batch_preimage: &'a [u8],
-    },
-    /// The voter endorses the complete canonical unsigned batch contents.
-    BatchEndorsement {
-        genesis: N::BlockHash,
-        committee_id: Field<N>,
-        round: u64,
-        batch_id: Field<N>,
-        batch_preimage: &'a [u8],
-    },
-    /// The binding identifies the authenticated transport session.
-    PeerAuth { genesis: N::BlockHash, binding: &'a [u8] },
+    BatchAuthor { batch_id: Field<N> },
+    BatchEndorsement { batch_id: Field<N> },
+    PeerAuth { binding: &'a [u8] },
+    P2pPeer { binding: &'a [u8] },
 }
 
 impl<N: Network> ValidatorSigningContext<'_, N> {
-    fn domain(&self) -> &'static [u8] {
+    fn domain(&self) -> &'static [u8; 16] {
         match self {
-            Self::BatchAuthor { .. } => b"aleo/validator/batch-author/v1",
-            Self::BatchEndorsement { .. } => b"aleo/validator/batch-endorsement/v1",
-            Self::PeerAuth { .. } => b"aleo/validator/peer-auth/v1",
+            Self::BatchAuthor { .. } => b"Aleo_Sig_Propose",
+            Self::BatchEndorsement { .. } => b"Aleo_Sig_Endorse",
+            Self::PeerAuth { .. } => b"Aleo_Sig_BftPeer",
+            Self::P2pPeer { .. } => b"Aleo_Sig_P2pPeer",
         }
     }
 
     fn transparent_message(&self) -> Result<Vec<u8>> {
         ensure!(N::CREDITS_T_STAKING_HEIGHT.is_some(), "Transparent validator signing requires dev-network");
 
-        let mut message = Vec::new();
-        N::ID.write_le(&mut message)?;
         match self {
-            Self::BatchAuthor { genesis, committee_id, round, batch_id, batch_preimage }
-            | Self::BatchEndorsement { genesis, committee_id, round, batch_id, batch_preimage } => {
-                ensure!(!batch_preimage.is_empty(), "Missing canonical unsigned batch");
-                genesis.write_le(&mut message)?;
-                committee_id.write_le(&mut message)?;
-                round.write_le(&mut message)?;
-                batch_id.write_le(&mut message)?;
-                u32::try_from(batch_preimage.len())?.write_le(&mut message)?;
-                message.extend_from_slice(batch_preimage);
-            }
-            Self::PeerAuth { genesis, binding } => {
-                genesis.write_le(&mut message)?;
-                message.extend_from_slice(binding);
-            }
+            Self::BatchAuthor { batch_id } | Self::BatchEndorsement { batch_id } => batch_id.to_bytes_le(),
+            Self::PeerAuth { binding } | Self::P2pPeer { binding } => Ok(binding.to_vec()),
         }
-        Ok(message)
     }
 }
 
@@ -129,11 +164,9 @@ impl<N: Network> ValidatorSigningKey<N> {
     pub fn identity(&self) -> Result<ValidatorIdentity<N>> {
         Ok(match self {
             Self::Legacy(key) => ValidatorIdentity::Legacy(Address::try_from(key)?),
-            Self::P521(key) => {
-                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::P521(key), KemBinding::NONE))
-            }
-            Self::MlDsa65(key) => {
-                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::MlDsa65(key), KemBinding::NONE))
+            Self::P521(key, kem) => ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::P521(key), *kem)),
+            Self::MlDsa65(key, kem) => {
+                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::MlDsa65(key), *kem))
             }
         })
     }
@@ -144,32 +177,22 @@ impl<N: Network> ValidatorSigningKey<N> {
         context: &ValidatorSigningContext<'_, N>,
         rng: &mut R,
     ) -> Result<ValidatorSignature<N>> {
-        self.sign_with_kem(context, KemBinding::NONE, rng)
-    }
-
-    /// Includes the validator's public encryption commitment in the signed transcript.
-    pub fn sign_with_kem<R: Rng + CryptoRng>(
-        &self,
-        context: &ValidatorSigningContext<'_, N>,
-        kem: KemBinding,
-        rng: &mut R,
-    ) -> Result<ValidatorSignature<N>> {
-        ensure!(!matches!(self, Self::Legacy(_)) || kem == KemBinding::NONE, "Legacy validator with KEM binding");
         Ok(match self {
             Self::Legacy(key) => ValidatorSignature::Legacy(match context {
                 ValidatorSigningContext::BatchAuthor { batch_id, .. }
                 | ValidatorSigningContext::BatchEndorsement { batch_id, .. } => key.sign(&[*batch_id], rng)?,
-                ValidatorSigningContext::PeerAuth { binding, .. } => key.sign_bytes(binding, rng)?,
+                ValidatorSigningContext::PeerAuth { binding, .. }
+                | ValidatorSigningContext::P2pPeer { binding, .. } => key.sign_bytes(binding, rng)?,
             }),
-            Self::P521(key) => ValidatorSignature::Transparent(IdentitySignature::sign(
+            Self::P521(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign(
                 ZSigningKey::P521(key),
-                kem,
+                *kem,
                 context.domain(),
                 &context.transparent_message()?,
             )?),
-            Self::MlDsa65(key) => ValidatorSignature::Transparent(IdentitySignature::sign(
+            Self::MlDsa65(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign(
                 ZSigningKey::MlDsa65(key),
-                kem,
+                *kem,
                 context.domain(),
                 &context.transparent_message()?,
             )?),
@@ -195,7 +218,8 @@ impl<N: Network> ValidatorSignature<N> {
                     | ValidatorSigningContext::BatchEndorsement { batch_id, .. } => signature
                         .verify_and_recover_signer(&[*batch_id])
                         .ok_or_else(|| anyhow!("Invalid legacy batch signature"))?,
-                    ValidatorSigningContext::PeerAuth { binding, .. } => {
+                    ValidatorSigningContext::PeerAuth { binding, .. }
+                    | ValidatorSigningContext::P2pPeer { binding, .. } => {
                         let address = signature.to_address();
                         ensure!(signature.verify_bytes(&address, binding), "Invalid legacy peer signature");
                         address

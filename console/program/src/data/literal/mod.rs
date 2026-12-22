@@ -113,16 +113,4 @@ impl<N: Network> Literal<N> {
     pub fn is_identity_literal(&self) -> bool {
         matches!(self, Self::Transparent(_) | Self::IdentitySignature(_))
     }
-
-    /// Legacy addresses sort by their x-coordinate. Newer versions sort by canonical bytes.
-    pub fn compare_address(&self, other: &Self) -> Result<std::cmp::Ordering> {
-        use std::cmp::Ordering;
-        Ok(match (self, other) {
-            (Self::Address(a), Self::Address(b)) => a.to_x_coordinate().cmp(&b.to_x_coordinate()),
-            (Self::Address(_), Self::Transparent(_)) => Ordering::Less,
-            (Self::Transparent(_), Self::Address(_)) => Ordering::Greater,
-            (Self::Transparent(a), Self::Transparent(b)) => a.cmp(b),
-            _ => bail!("Expected two addresses"),
-        })
-    }
 }

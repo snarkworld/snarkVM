@@ -91,7 +91,7 @@ impl<'de, N: Network> Deserialize<'de> for BatchHeader<N> {
                     )
                 } else {
                     Self::from(
-                        author,
+                        author.legacy().map_err(de::Error::custom)?,
                         round,
                         timestamp,
                         committee_id,

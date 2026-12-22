@@ -195,6 +195,7 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
         };
         let mut certificates = IndexSet::new();
         for author in authors {
+            let author = author.legacy()?;
             let key = keys.get(&author).ok_or_else(|| anyhow!("No key for committee member {author}"))?;
             let transmission_ids = match round == anchor_round {
                 true => transmissions.keys().copied().collect(),
@@ -304,6 +305,9 @@ mod tests {
             .iter()
             .map(|private_key| Address::try_from(private_key).expect("Failed to derive an address"))
             .collect::<Vec<_>>();
-        assert_eq!(addresses, committee.members().keys().copied().collect::<Vec<_>>());
+        assert_eq!(
+            addresses,
+            committee.members().keys().map(|key| key.legacy().expect("Legacy committee")).collect::<Vec<_>>()
+        );
     }
 }

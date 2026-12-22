@@ -125,26 +125,26 @@ fn z_payment_interop() -> Result<()> {
         process::{Command, Stdio},
     };
 
-    // The peer reconstructs the address from the ACVP signing key and a fixed test-only FIPS 203 seed.
+    // The peer reconstructs the long address from the independent hashes and a fixed FIPS 203 seed.
     let script = r#"
         const c = require('node:crypto');
         const assert = require('node:assert/strict');
         const input = require('node:fs').readFileSync(0);
         const ml = input.subarray(0,1952);
-        const address = input.subarray(1952,3298);
-        const bytes = input.subarray(3298);
+        const address = input.subarray(1952,3330);
+        const bytes = input.subarray(3330);
         const secret = c.createPrivateKey({
             key: Buffer.concat([Buffer.from('3054020100300b060960864801650304040204428040','hex'),Buffer.alloc(64,3)]),
             format: 'der', type: 'pkcs8'
         });
         const pub = c.createPublicKey(secret);
         const view = pub.export({format:'der',type:'spki'}).subarray(-1184);
-        const spend = c.createHash('blake2b512').update('aleo_spend_public_key').update(Buffer.from([1])).update(ml).digest();
-        const nk = address.subarray(130,162);
-        const ekHash = c.createHash('sha3-256').update(view).digest();
-        const hash = c.createHash('sha3-256').update('aleo_receive').update(ekHash).update(nk).digest();
-        const idHash = c.createHash('blake2b512').update('aleo_identity').update(spend).update(Buffer.from([1])).update(hash).digest();
-        assert.deepEqual(address,Buffer.concat([Buffer.from([0]),idHash,spend,Buffer.from([1]),nk,view]));
+        // Independent personalized BLAKE2b vectors for the ACVP key and this ML-KEM seed.
+        const spend = Buffer.from('d3f4586506bf447a5237b39cf786d5e8c4b262ae0e81f23fb9f8504c1422b3e1f6e191c0d596607ee488581d32f8284eb3861d5d26f2564ad14b095a005a2710','hex');
+        const nk = Buffer.from('a4778d7b70e1d9ccadeff738c8f2f31dd73de2c3899214e953f06b8e1b613de29b4dda569173e3f9da641463d13b4b0c8a528b64489898ca4f553c0846824f53','hex');
+        const idHash = Buffer.from('95c76eeced3983fc5103d16adf6bd3f9feb6f7d82aae07a134e465db419e5d1bed03440d959c9293e894727d9a0a4ad5d73016127e6eacae96b64851b8f69633','hex');
+        assert.equal(c.createHash('sha256').update(ml).digest('hex'),'2e1ce7bf4fa9e8fe95222ee73e72656b3fda0c15b5f0fc0f5906f4a20254c9e7');
+        assert.deepEqual(address,Buffer.concat([Buffer.from([1]),idHash,spend,Buffer.from([1]),nk,view]));
         const chain = Buffer.concat([Buffer.from([1,0]),Buffer.alloc(32)]);
         const aad = (header,kem) => Buffer.concat([Buffer.from('aleo/z/output/v0'),chain,header,Buffer.alloc(2),address,kem]);
         assert.equal(bytes.length,35+1088+12+8+16);
@@ -237,6 +237,14 @@ fn ledger_record_requires_the_exact_recipient_and_chain() -> Result<()> {
     assert!(record.open(genesis, &other, &view).is_err());
     assert!(record.open(genesis, &owner, &rotated).is_err());
     assert!(record.open(genesis, &ZSigningKey::MlDsa65(&key).address(&rotated)?, &rotated).is_err());
+    let seed = view.to_seed()?;
+    let shared = ZViewKey::from_seed(&seed).with_serial_key([5; 64]);
+    let alternate = ZSigningKey::MlDsa65(&key).address(&shared)?;
+    assert_eq!(alternate.view_public_key(), owner.view_public_key());
+    assert!(record.open(genesis, &owner, &shared).is_err());
+    let (delivery, _) = ZRecord::<N>::seal(genesis, &alternate, 12, rng)?;
+    assert!(delivery.open(genesis, &alternate, &view).is_err());
+    assert_eq!(delivery.open(genesis, &alternate, &shared)?.amount, 12);
     let mut changed = record.clone();
     changed.kem[0] ^= 1;
     assert!(changed.open(genesis, &owner, &view).is_err());

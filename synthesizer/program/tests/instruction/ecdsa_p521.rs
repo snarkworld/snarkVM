@@ -114,7 +114,10 @@ fn test_ecdsa_p521_sha512_verifies_t_address_transcript() -> Result<()> {
     let public_key = p521_builtin_public_key(&key);
     let body = b"123400";
     let signature = sign_p521_builtin_call(&key, body)?;
-    let transcript = [b"aleo/builtin/v1".as_slice(), body].concat();
+    // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
+    let transcript = hex::decode(
+        "eb50a735b3c65217a44276315509620804016875617445e98136689158e4a1a489588b32884f0d65225ca605707522d8699f30dcd46516842b7ef2372caf8ba0",
+    )?;
     let message_type = format!("[u8; {}u32]", transcript.len());
 
     assert!(finalize(&message_type, &signature, &public_key, byte_array(&transcript))?);

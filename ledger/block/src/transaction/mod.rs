@@ -194,13 +194,26 @@ impl<N: Network> Transaction<N> {
     }
 
     pub(crate) fn requires_strict_receipt(&self) -> bool {
-        self.builtin().is_some_and(|signed| signed.body.action.is_legacy_delegation() || signed.z_transfer().is_some())
+        self.builtin().is_some()
     }
 
     /// Returns the signed intent if the transaction is a built-in transaction.
     pub fn builtin(&self) -> Option<&SignedBuiltin<N>> {
         match self {
             Self::Builtin(_, signed) => Some(signed),
+            _ => None,
+        }
+    }
+
+    /// Returns the protocol vote if the transaction is a `protocol_vote` built-in transaction. Otherwise, returns
+    /// `None`.
+    #[inline]
+    pub fn protocol_vote(&self) -> Option<&ProtocolVote<N>> {
+        match self {
+            Self::Builtin(_, signed) => match &signed.body.action {
+                BuiltinAction::ProtocolVote(vote) => Some(vote),
+                _ => None,
+            },
             _ => None,
         }
     }

@@ -162,31 +162,6 @@ impl<N: Network, O: Operation<N, Literal<N>, LiteralType, NUM_OPERANDS>, const N
         _store: Option<&dyn FinalizeStoreTrait<N>>,
         registers: &mut impl FinalizeRegistersState<N>,
     ) -> Result<()> {
-        if let Opcode::Literal(op @ ("lt" | "lte" | "gt" | "gte")) = O::OPCODE
-            && let [left, right] = self.operands.as_slice()
-            && N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-        {
-            let a = registers.load_literal(stack, left)?;
-            if a.to_type() == LiteralType::Address {
-                ensure!(
-                    N::CREDITS_T_ACTIVATION_HEIGHT.is_some_and(|h| registers.state().block_height() >= h),
-                    "Address ordering is inactive"
-                );
-                let order = a.compare_address(&registers.load_literal(stack, right)?)?;
-                let result = match op {
-                    "lt" => order.is_lt(),
-                    "lte" => order.is_le(),
-                    "gt" => order.is_gt(),
-                    "gte" => order.is_ge(),
-                    _ => unreachable!(),
-                };
-                return registers.store_literal(
-                    stack,
-                    &self.destination,
-                    Literal::Boolean(console::types::Boolean::new(result)),
-                );
-            }
-        }
         self.evaluate(stack, registers)
     }
 

@@ -126,7 +126,20 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
                     // If the program has a constructor, execute it and extend the finalize operations.
                     // This must happen after the mappings are initialized as the constructor may depend on them.
                     if deployment.program().contains_constructor() {
+                        // A verified successor exercises only the immutable single-admin guard.
+                        // All program reads outside that guard see the registered identity.
+                        if deployment.identity_owner().is_some() {
+                            let Some(guard @ Literal::Address(_)) = Stack::single_admin(stack.program()) else {
+                                indexed_finalize_bail!(
+                                    Some((*program_id, deployment.edition())),
+                                    None,
+                                    "Expected a single-admin guard"
+                                )
+                            };
+                            stack.set_program_owner(Some(guard));
+                        }
                         let operations = finalize_constructor(state, store, &stack, N::TransitionID::default())?;
+                        stack.set_program_owner(deployment.owner_literal());
                         finalize_operations.extend(operations);
                         timing_event!("Execute the constructor");
                     }
@@ -511,6 +524,21 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
         );
     }
 
+    finalize_future(state, store, stack, future, Some(*transition.id()), call_graph, dynamic_future_to_future)
+}
+
+/// Evaluates an authenticated static or dynamic future and its ordered awaits.
+pub(crate) fn finalize_future<N: Network>(
+    state: FinalizeGlobalState,
+    store: &dyn FinalizeStoreTrait<N>,
+    stack: &Arc<Stack<N>>,
+    future: &Future<N>,
+    root_id: Option<N::TransitionID>,
+    call_graph: HashMap<N::TransitionID, Vec<N::TransitionID>>,
+    dynamic_future_to_future: HashMap<(Field<N>, Field<N>, Field<N>, Field<N>), &Future<N>>,
+) -> Result<(Vec<FinalizeOperation<N>>, TotalAwaits), IndexedFinalizeError<N, Command<N>>> {
+    let program_id = future.program_id();
+    let function_name = future.function_name();
     // Initialize a list for finalize operations.
     let mut finalize_operations = Vec::new();
 
@@ -524,7 +552,7 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
     let is_dynamic = false;
 
     // Initialize the top-level finalize state.
-    states.push(initialize_finalize_state(state, future, stack, *transition.id(), nonce, is_dynamic).into_indexed(
+    states.push(initialize_finalize_state(state, future, stack, root_id, nonce, is_dynamic).into_indexed(
         Some((*program_id, *stack.program_edition())),
         Some(*function_name),
         None::<(usize, Command<N>)>,
@@ -594,17 +622,14 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
                         Some((counter, command.clone())),
                     )?;
                     let transition_id = if (ConsensusVersion::V1..=ConsensusVersion::V2).contains(&consensus_version) {
-                        // Get the current transition ID. The finalize path always initializes
-                        // registers with `Some(transition_id)`; only the view path uses `None`,
-                        // and `await` is forbidden on the view path, so this is unreachable
-                        // there. Treat `None` as a logic error.
+                        // Historical transitions resolve their children through the call graph.
                         let transition_id = registers
                             .transition_id()
                             .ok_or_else(|| anyhow!("Cannot resolve a child transition ID without a transition ID"))?;
                         // Get the child transition ID.
                         match call_graph.get(transition_id) {
                             Some(transitions) => match transitions.get(call_counter) {
-                                Some(transition_id) => *transition_id,
+                                Some(transition_id) => Some(*transition_id),
                                 None => indexed_finalize_bail!(
                                     Some((finalize_program_id, finalize_edition)),
                                     Some(finalize_resource),
@@ -622,7 +647,7 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
                             ),
                         }
                     } else {
-                        *transition.id()
+                        root_id
                     };
 
                     // Increment the nonce.
@@ -726,7 +751,7 @@ fn initialize_finalize_state<N: Network>(
     state: FinalizeGlobalState,
     future: &Future<N>,
     stack: &Arc<Stack<N>>,
-    transition_id: N::TransitionID,
+    transition_id: Option<N::TransitionID>,
     nonce: u64,
     is_dynamic: bool,
 ) -> Result<FinalizeState<N>> {
@@ -747,7 +772,7 @@ fn initialize_finalize_state<N: Network>(
     // Initialize the registers.
     let mut registers = FinalizeRegisters::new(
         state,
-        Some(transition_id),
+        transition_id,
         *future.function_name(),
         stack.get_finalize_types(future.function_name())?.clone(),
         Some(nonce),
@@ -881,7 +906,7 @@ fn setup_await<N: Network>(
     await_: &Await<N>,
     stack: &Arc<Stack<N>>,
     registers: &FinalizeRegisters<N>,
-    transition_id: N::TransitionID,
+    transition_id: Option<N::TransitionID>,
     nonce: u64,
     dynamic_future_to_future: &HashMap<(Field<N>, Field<N>, Field<N>, Field<N>), &Future<N>>,
 ) -> Result<FinalizeState<N>> {

@@ -83,7 +83,14 @@ impl<N: Network> FromBytes for Deployment<N> {
             }
         };
 
-        let signer = (version == DeploymentVersion::V4).then(|| TAddress::read_le(&mut reader)).transpose()?;
+        let signer = if version == DeploymentVersion::V4 {
+            if u8::read_le(&mut reader)? != 1 {
+                return Err(error("Expected a new identity for the deployment owner"));
+            }
+            Some(TAddress::read_le(&mut reader)?)
+        } else {
+            None
+        };
         Self::new(edition, program, verifying_keys, program_checksum, program_owner)
             .and_then(|d| d.with_identity_owner(signer))
             .map_err(|err| error(format!("{err}")))
@@ -132,6 +139,7 @@ impl<N: Network> ToBytes for Deployment<N> {
             owner.write_le(&mut writer)?;
         }
         if let Some(signer) = &self.identity_owner {
+            1u8.write_le(&mut writer)?;
             signer.write_le(&mut writer)?;
         }
         Ok(())

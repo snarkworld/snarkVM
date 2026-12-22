@@ -1,125 +1,48 @@
 # snarkVM-t-address
 
-This fork of snarkVM adds transparent Aleo accounts, public transfers, staking and a prototype shielded credits pool on a development network. Validators sign with ECDSA P-521 or ML-DSA-65 alongside legacy Schnorr validators during migration. [snarkVM baseline](https://github.com/aleo-labs-protocol/snarkVM/commit/e6917e83ec0ad652bf98eb6ddbac30f3f4478c6a)
+This development branch prototypes the first short-address release in [snarkVM issue 4055](https://github.com/aleo-labs-protocol/snarkVM/issues/4055). It shares the existing `credits.aleo` mappings across legacy addresses and new identities. Start a fresh development ledger with matching snarkOS sources. Prototype ledgers from earlier address formats are incompatible.
 
-At devnet block 1,200, existing Aleo wallets can delegate to a registered t-address validator. Each delegator chooses a legacy, P-521 or ML-DSA-65 withdrawal address. The four-validator rehearsal for the SHA-256 prototype exercised all six combinations and checked replay from genesis through block 1,679.
+## Validator migration on a development ledger
 
-## One identity for public balances and private delivery
+| Height | Development behavior |
+| --- | --- |
+| 120 | Signed public credit payments, identity pricing and protocol votes |
+| 240 | Native staking for new identities |
+| 1,200 | Legacy delegators can use the native staking actions |
+| From 1,800 | Public payments allow legacy to legacy, legacy to new, and new to new |
 
-This development prototype explores the identity design in [proposal 4055](https://github.com/aleo-labs-protocol/snarkVM/issues/4055) for the [address migration problem](https://github.com/aleo-labs-protocol/snarkVM/issues/4054). Use a **fresh development ledger**. Previous prototype addresses, signatures, balances and notes are incompatible. Existing 63-character Aleo addresses and their Schnorr signatures keep their encodings.
+`bond_validator` (3), `bond_public` (4), `unbond_public` (5), `claim_unbond_public` (6) and `set_validator_state` (7) run the existing credits finalize scopes. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
 
-A wallet generates a signing key and an independent ML-KEM-768 view key. It gives the 115-character short address to a public payer. A private payer needs the 2,165-character long address. Both use Aleo's extended-length Bech32m and start with the same 109 characters, including `aleo1`. Each has its own checksum. Parse the long address with `ZAddress` and call `identity()` to get the short address. Truncating the text does not work.
+Changing validator keys creates a new validator. Unbond the old stake, wait for maturity and claim the funds. Transfer the credits to the new identity and submit a fresh `bond_validator`. Each delegator must also unbond, wait, claim and delegate again. Commission and voting weight do not carry over. Operators should stagger exits so the remaining validators can still reach quorum.
 
-The prototype uses these version and domain choices. All tags are one byte.
+## Identity and signing
+
+A short identity is version 1 followed by a 64-byte BLAKE2b digest. Its text form is a 115-character `aleo1` Bech32m string. An old address remains 63 characters. Both have type `address`. In a built-in or a versioned address container, kind 0 precedes the 32 legacy bytes and kind 1 precedes the 65 identity bytes. Legacy-only containers keep their old encoding. Literal variant 18 carries a short identity. A mapping key uses address type ID 0 with a 520-bit body.
+
+The wallet derives the identity using BLAKE2b-512 with the indicated personalization at each step. The signing scheme is 1 for ML-DSA-65 and 2 for compressed P-521. A public-only identity uses KEM scheme 0, a 64-byte tag (zero by default) and no encryption key. A receiving identity uses scheme 1 and commits to the full ML-KEM-768 encapsulation key. Back up the tag or receiving information along with the signing key. A different tag or key changes the address.
 
 ```text
-spend_hash = BLAKE2b-512("aleo_spend_public_key" || signing_scheme || signing_public_key)
-nk_pub = Poseidon4(serial_key_domain, nk)
-kem_binding = 0x01 || SHA3-256("aleo_receive" || SHA3-256(ML-KEM-768 public key) || nk_pub)
-short = 0x00 || BLAKE2b-512("aleo_identity" || spend_hash || kem_binding)
-long  = short || spend_hash || 0x01 || nk_pub || ML-KEM-768 public key
+nk_pub     = Aleo_Id_NkCommit(nk)                  for scheme 1
+spend_hash = Aleo_Id_SpendKey(sig_scheme || signing_public_key)
+recv_hash  = Aleo_Id_RecvKeys(kem_scheme || nk_pub || ek)
+short      = 0x01 || Aleo_Id_Identity(spend_hash || recv_hash)
 ```
 
-The wallet derives the serial-number secret `nk` from the 64-byte view seed with a separate BLAKE2b domain. Keep that seed private. It lets the holder read notes and track spends. Signing still requires the spending key. This format omits the optional address diversification salt. Two long forms reveal whether they share a spending key or a receiving key.
+A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. A built-in transaction ID covers the body and stays the same for either signature.
 
-Devices without encryption support use `KemBinding::NONE` (33 zero bytes). The constructors below select this public-only identity. Use `ZSigningKey::address` for a receiving account. Changing the KEM binding changes the identity, even with the same signing key. A signing device needs only the binding and its signing key.
+Every identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
 
-| Account scheme | Tag | Public-key encoding | Constructor |
-| --- | --- | --- | --- |
-| ML-DSA-65 | `0x01` | 1,952-byte FIPS 204 public key | `TAddress::from_ml_dsa_65_public_key` |
-| ECDSA P-521 | `0x02` | 67-byte compressed SEC1 point | `TAddress::from_p521_public_key` |
+Use a different validator key on each network. A proposal signs the batch ID under `Aleo_Sig_Propose` and an endorsement signs the same bytes under `Aleo_Sig_Endorse`. These digests do not include a network identifier. A validator signs the handshake transcript under `Aleo_Sig_BftPeer` and the two peer nonces under `Aleo_Sig_P2pPeer`. The transport signs the metadata and the validator proof.
 
-For public-only P-521 account authorization, pass the canonical unsigned body to `sign_p521_builtin_call` or `TAddress::verify_p521_builtin_call`. Both hash the ASCII prefix `aleo/builtin/v1` followed by the body with SHA-512. The signer returns 132 bytes, with `r` and low-`s` as 66-byte big-endian integers. The verifier checks the supplied public key against the claimed account and rejects high-`s` signatures. P-521 is a classical account scheme.
+A `protocol_vote` entry for a short identity contains its tagged address and the full signature. Forty ML-DSA-65 entries use 215,680 bytes before the transaction framing. The development implementation uses `Aleo_Sig_VoteMsg` with the little-endian bytes of the ARC-53 vote fields. Issue 4055 leaves the final encoding of that message open. Built-in transactions include the network in the signed body. Their authorization repeats the signer and includes the full signature.
 
-Run the address conformance tests from the repository root.
+## Programs and private value
 
-```sh
-cargo test --locked -p snarkvm-console-account --test t_address
-```
+Finalize code can store, compare, hash and commit to short addresses, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
 
-The fixture contains the public key from ML-DSA-65 group 2, case 26. Its expected address is `aleo1qrtg6qw4dlnmejzh7xs79qwgl8mlrtxhm0kn84kkxwsl08pjyeuj9rtjef8xwp93wth55wp6cx8v5r5ktfcq8y7qt9zcmy4nynfxcgzt0zygdn`. [NIST ACVP fixture](https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/expectedResults.json)
+A legacy administrator of a program guarded solely by an exact `assert.eq program_owner` can transfer its role through `VM::transfer_program_owner`. The successor cannot sign another upgrade in this release. Plan upgrades before transferring control. Application roles, balances and records do not follow the owner automatically.
 
-The P-521 fixture uses the SEC 2 generator as its public key. Its expected address is `aleo1qpyp8ntg4a6zxtgv3pyfmf7cj052trnwyqtasz8w4j2wscs78pr0p96mglpdx93kxguf6ea69f9mdg4sz96qzqkax93nduyclvejhs5v2rs0vg`. The test checks an independently generated RFC 6979 signature over the account-call transcript.
-
-## Using address and signature in Aleo instructions
-
-In a development build, `address` in finalize scopes, constructors, views and mappings accepts either a legacy address or the short identity. Only a wallet handles the long form. The VM stores both account types under `credits.aleo/account`. Programs keep their existing identifiers and addresses. There is no alias table or automatic migration.
-
-* Legacy typed literals keep their tags and bytes. Tags 18 and 19 encode a short address and an identity signature. Two short addresses compare by their 65 bytes. Legacy addresses compare by their x-coordinate and precede all short identities. Use `lt`, `lte`, `gt` or `gte` directly. Field and group casts and fixed-width serialization reject new values.
-* `sign.verify` checks the legacy Schnorr signature or reconstructs the signer's identity from `scheme || signing_public_key || kem_binding || signature`. A mismatched identity fails. For new program signatures use `IdentitySignature::sign_program` on `Value::to_bytes_le()`. The signed message includes the KEM binding and the domain is `aleo/sign.verify/v1`. Built-in transactions and validator messages have separate domains.
-* The development schedule activates these values and V26 pricing at block 120 and the shielded pool at 128. Default builds leave both disabled. Finalize estimates use the maximum address and signature sizes of 65 and 5,295 bytes, including in arrays and nested structs. This also affects programs using legacy values. A mapping write from `address` to `u64` costs 17,300 microcredits before the compute discount, up from 14,000. Requote fees for the activation block. Native calls charge for the actual signed size and scheme. Use `minimum_base_fee_for` with the signing scheme for an exact quote.
-* Proved functions and closures still use legacy addresses, Schnorr signers and legacy record owners. No deployed programs are re-keyed. Use the signed native calls for transfers. There is no general proofless entry into arbitrary finalize scopes. The Leo compiler, a stored FullAddress type, bridge messages and application-specific role migrations are separate work.
-
-```sh
-cargo test --locked -p snarkvm-synthesizer --features dev-network --lib test_identity_instructions
-```
-
-## Moving an existing account
-
-The old and new accounts have separate balances. For private credits, first call `credits.aleo/transfer_private_to_public` with the legacy record and a legacy recipient. Once that spend settles, sign a native `transfer_in` to the new short address. The new signer can then shield funds to the long address, leaving enough public credits to pay fees. Both public steps are visible. There is no automatic forwarding of records, allowances, staking positions or roles.
-
-A program whose entire constructor is `assert.eq program_owner <legacy address>;` can change administrator in one upgrade. Replace the address in that guard with the short identity and pass the upgraded program, the current administrator's private key and the successor's signer and KEM binding to `VM::deploy_with_identity_owner`. The fee payer is a separate legacy account and may be the departing administrator. Both parties sign the same chain-specific handoff. The deployment ID covers the updated program, edition and new owner. The VM checks the prior administrator against the last deployed edition. A verification-key amendment preserves the administrator.
-
-Later upgrades pass `None` for the former administrator and require the successor's signature. The program ID, program address and existing mapping keys stay in place. Other constructor policies require their own migration design.
-
-## Z-addresses for private payments
-
-The long form is 1,346 bytes. Bytes 0–64 hold the short identity, 65–128 the spend hash, 129 the KEM tag, 130–161 the serial-key commitment and 162–1345 the public encryption key. Parsing checks the key encoding and recomputes the identity. The long form exceeds the standard Bech32m length limit. Use the full parser and verify the destination with the recipient.
-
-A wallet calls `DeliveryRequest::new` with its own long form for change. `address_input` puts the short identity in the typed input and adds the receiving keys from a supplied long form to a local table. Use `add_destination` for a known payee read from state. `ZTransfer::prove_request` resolves the output identities and sends change to the signer. A missing entry or public-only recipient fails before proving. The table stays off chain. This API serves the native Z pool. Arbitrary Varuna record casts still accept legacy owners only.
-
-Authenticate the entire Z-address before sending. A checksum cannot establish ownership. Keep the independent 64-byte view seed with the wallet backup. Rotating the view key changes the destination. Earlier payments still require the earlier view key.
-
-### Sending and receiving credits
-
-1. Generate an independent `ZViewKey`. Use `ZSigningKey::address` to combine its public key with a signing identity. A recipient needs the view key to read payments and the signing key to spend. Fund the signer's T account for fees before spending.
-2. Use `ZTransfer::shield` to create one encrypted note from public credits. For every Z transaction call `ZTransfer::sign` with the chain genesis, a canonical state root, expiry, priority fee, fresh salt, signing key and the signer’s KEM binding. Wrap the result with `Transaction::from_builtin` and submit it. Wait for an accepted receipt.
-3. Scan accepted `z_transfer` outputs in block, transaction and output order. Call `ZRecord::open` with the genesis, destination and view key. Keep the opening private. Use `ZInput::from_history` with all accepted commitments through a confirmed transaction to build an inclusion path. Check `z_spent` for the opening's nullifier.
-4. Call `ZTransfer::pay` to spend one note. The wallet sends the requested amount and returns any remainder to a Z-address with the same identity as the input. A full spend has a single output. Use `ZTransfer::unshield` to withdraw one whole note to the signing T account.
-
-### What validators check
-
-The native `z_transfer` call uses tag 11. The signed body commits to the length and digest of the payload, including its proof and encrypted outputs. The T signature authenticates the transaction and fixes the spending identity for an input. The signer pays the fee from the public T balance. Each transaction pays its serialized size in microcredits plus the signature verification cost, a provisional 100,000 microcredit finalize charge and the priority fee.
-
-A hiding Varuna proof checks inclusion under a known root, derives a unique nullifier for the input and checks that the input plus public deposit equals the outputs plus public withdrawal. The circuit constrains each private amount to a positive 64-bit integer for an active note. Each output carries an ML-KEM-768 ciphertext, a Poseidon commitment to the owner, amount and secret blind, and a masked amount. The proof checks the mask using the same blind and a hash of the ciphertext.
-
-The VM maintains a 32-level append-only commitment tree in `credits_t.aleo`. The mappings `z_notes`, `z_frontier` and `z_roots` track indices, partial subtrees and accepted anchors. The `z_metadata` mapping holds the note count at `0u8` and pool balance at `1u8`. The VM rejects confirmed duplicate commitments and spent nullifiers at admission. It checks again during finalization. If two transactions race to spend one note in a block, the second action rolls back and pays only its fee.
-
-### Privacy and limits
-
-The T signer, fee, deposit and withdrawal amounts, output count and nullifier are public. The proof hides the input position, output owners and payment split. Public withdrawals and small pools can still reveal these relationships. Spending publishes the hash of the encryption key and the serial-key commitment. Validators check both against the authenticated identity. The circuit checks the commitment against a private serial key and derives the nullifier from that key and the note commitment. The sender cannot derive it from the original opening alone. Reusing receiving keys can link spends. Z outputs carry no sender ciphertext.
-
-The wallet derives the blind using BLAKE2b-512 over a domain, network, genesis, full Z-address and fresh ML-KEM shared secret. The recipient checks the opening against the commitment. The circuit does not verify ML-KEM encapsulation or that the blind belongs to the intended recipient. A malformed delivery can lock funds permanently. Use disposable devnet funds only. Varuna is the existing Aleo prover and provides no post-quantum proof guarantee.
-
-### Verification
-
-The local ledger test rejects a program before activation, requotes its deployment fee and accepts it at block 120. Its constructor compared a legacy address to a short identity, verified an ML-DSA-65 signature with `sign.verify` and stored a balance under the short identity. A second ledger replayed the serialized blocks from genesis and matched the state roots and balance. The public transfer and shielded settlement tests also passed on this format. The earlier four-validator rehearsal used the previous address encoding.
-
-Run the [ledger replay test](ledger/src/tests.rs) and [proof binding test](ledger/block/src/transaction/builtin/z_transfer.rs) with the development schedule.
-
-```sh
-RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network --lib -- \
-  test_identity_program_activation_and_replay test_z_pool_settlement_and_replay
-RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger-block --features snarkvm-console/dev-network --lib test_z_proof_binding
-```
-
-### Offline wallet envelopes
-
-`ZPayment` is a separate AES-GCM format for wallet interoperability tests. These envelopes carry no ledger value. Only an accepted transaction creates a spendable on-chain note.
-
-1. Generate a `ZViewKey` independently of the signing key. Use `ZSigningKey::address` locally or construct a `ZAddress` from the two public keys and the serial-key commitment. Share only the address.
-2. Call `ZPayment::<N>::seal` with the genesis hash, destinations and positive microcredit amounts. Each output uses a fresh ML-KEM-768 shared secret for one AES-256-GCM encryption. The authenticated data binds the network, genesis, header, output position, complete address and KEM ciphertext. There is no sender ciphertext.
-3. Check the delivery against an independently authenticated payment ID with `ZPayment::decode`. Use `open` with the destination and view key to read the amount. Anyone can create a new delivery, so successful decryption alone cannot establish that funds were received on-chain.
-4. Use `ZNote::spend` with the matching signing key to prepare a payment and return any change to the original Z-address. `verify_spend` checks the signature over the input payment ID, output index and new payment ID. Keep the detached authorization private because it contains the signer's public key.
-
-The wallet envelope is an experimental format. Its 35-byte header contains a version byte, a little-endian 16-bit output count and 32 random bytes. Each 1,124-byte output contains the KEM ciphertext, a 12-byte nonce, the encrypted 8-byte amount and a 16-byte authentication tag.
-
-The [wallet tests](console/account/tests/z_payment.rs) show both signing schemes, a payment with change and a follow-up spend. The second command runs bidirectional interoperability checks with Node.js 24.7 or later.
-
-```sh
-cargo test --locked -p snarkvm-console-account --test z_address --test z_payment
-cargo test --locked -p snarkvm-console-account --test z_payment -- --ignored z_payment_interop
-```
+General proofless calls, new program signatures and Z settlement have no activation height. Long addresses, key tables and encrypted wallet notes are experimental. The development network cannot accept a private record for a new identity. A legacy owner can unshield credits to a legacy account and pay a short identity publicly. This reveals the amount. It does not move USDCx or provide a private destination.
 
 ## ARC-0051 proof of concept
 
@@ -136,16 +59,15 @@ RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-synthesizer --features de
 
 ## Public transfers on a development ledger
 
-A legacy account signs `transfer_in` with its Aleo key and pays the fee from its public balance. A transparent account signs `transfer` or `transfer_out` with ML-DSA-65 or P-521 and pays from its transparent balance. ML-DSA-65 uses the pure FIPS 204 signing interface with the context `aleo/builtin/v1` and the canonical unsigned body as its message.
+Use `transfer_public` (11) for each supported direction. Each signature covers the unsigned body including the chain, root, expiry, fee and salt. A rejected action pays its fee. An aborted transaction makes no writes. The base fee includes 1,000 microcredits, storage and discounted compute. For a transaction of n bytes, storage costs n up to 5,000 bytes and floor(n² / 5,000) above that threshold. Address pricing uses 65 bytes after activation, including legacy values.
 
-The `dev-network` build initializes the native staking mappings in `credits_t.aleo` at height 120. The minimum base fee is the sum of three costs. Storage costs one microcredit for each byte of the signed transaction. The finalize cost is that of the `credits.aleo` function with the same state changes, for example `transfer_public` for a transfer. The signature cost is the price of the finalize opcode for the signer's scheme: `sign.verify`, `mldsa65.verify` or `ecdsa.verify.p521.sha512`. The finalize cost counts toward the transaction and block spend limits. Built-in transactions have no per-block count limit; they share the batch transmission limit with executions. The payer authorizes the amount, base fee, priority fee, network, genesis, state root, expiry and salt together. The transaction ID commits to this intent. A confirmed action failure keeps only the fee debit. Both confirmed outcomes keep the same intent ID. A failed admission can be resubmitted. If the ledger records an ID as aborted, the node's existing duplicate rules require a fresh salt and signature for another attempt.
+`protocol_vote` (12) submits a stake-weighted vote on the proof system. The committee comes from committed state. Votes in a block share that committee and read the nonce and switch state in transaction order. A successful disable starts with the next block.
 
-Run the canonical wire fixture and the local ledger test from this checkout. The ledger test exercises the activation boundary, both account schemes, replay and fee accounting. [100-credit transfer fixture](ledger/block/tests/fixtures/builtin_transfer_in_v1.json)
+[Public transfer fixture](ledger/block/tests/fixtures/builtin_transfer_public_v1.json)
 
 ```sh
-cargo test --locked -p snarkvm-ledger-block --test builtin_transfer
-RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network,rocks \
-  --lib test_builtin_public_transfers_on_local_ledger
+cargo test --locked -p snarkvm-ledger-block -p snarkvm-ledger --features snarkvm-ledger/dev-network --test builtin_transfer
+RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network --lib test_builtin_public_transfers_on_local_ledger
 ```
 
 A companion snarkOS build must use the same VM revision and typed mapping keys. Query public balances using `credits.aleo/account` and either the 63-character address or the 115-character short form. Wallets must retain the KEM binding to sign as a receiving account. The public-only signing helpers derive a different identity from the same signing key.

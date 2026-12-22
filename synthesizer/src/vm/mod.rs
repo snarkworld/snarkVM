@@ -18,11 +18,12 @@ pub use helpers::*;
 
 mod authorize;
 mod builtin;
-pub use builtin::CREDITS_T_PROGRAM_ID;
 mod deploy;
 mod deployment_freeze;
 mod execute;
 mod finalize;
+use finalize::BlockControls;
+mod proof_switch;
 mod verify;
 
 #[cfg(test)]
@@ -141,6 +142,10 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The block transaction cap. Shared, because the sequential worker speculates on its own clone of the VM.
     #[cfg(any(test, feature = "test-helpers"))]
     maximum_confirmed_transactions: Arc<std::sync::atomic::AtomicUsize>,
+    /// The number of committees that proof switch tallies have built from committed state. Shared,
+    /// because the sequential worker speculates on its own clone of the VM.
+    #[cfg(test)]
+    protocol_vote_committee_builds: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -161,17 +166,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_store = store.transaction_store();
         // Retrieve the block store.
         let block_store = store.block_store();
-
-        if let Some(program) = Self::credits_t_program_at(block_store.current_block_height())? {
-            for mapping in program.mappings().values() {
-                ensure!(
-                    store.finalize_store().contains_mapping_confirmed(program.id(), mapping.name())?,
-                    "Missing activated mapping '{}/{}' in the ledger",
-                    program.id(),
-                    mapping.name()
-                );
-            }
-        }
 
         let process = {
             // Determine the latest block height.
@@ -250,6 +244,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             sequential_ops_thread_id: Default::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
+            #[cfg(test)]
+            protocol_vote_committee_builds: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -387,8 +383,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let bonded_balances = committee
             .members()
             .iter()
-            .map(|(address, (amount, _, _))| (*address, (*address, *address, *amount)))
-            .collect();
+            .map(|(address, (amount, _, _))| {
+                let address = address.legacy()?;
+                Ok((address, (address, address, *amount)))
+            })
+            .collect::<Result<_>>()?;
 
         // Return the genesis block.
         self.genesis_quorum(private_key, committee, public_balances, bonded_balances, rng)
@@ -533,6 +532,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             || block.transactions().iter().any(|tx| tx.is_builtin()))
         .then(|| block.finalize_root());
 
+        // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
+        if self.are_proofs_disabled_at(block.height())? {
+            Self::ensure_no_proof_is_confirmed(block.height(), block.transactions())?;
+        }
+
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
         self.block_store().pause_atomic_writes()?;
@@ -625,7 +629,7 @@ pub(crate) mod test_helpers {
         program::{DynamicRecord, Entry, InputID, Request, Signature, Value, ValueType, compute_function_id},
         types::{Field, Scalar, U16},
     };
-    use snarkvm_ledger_block::{Block, Header, Input, Metadata, Transition};
+    use snarkvm_ledger_block::{Block, FeeAuthorization, Header, Input, Metadata, Transition};
     use snarkvm_ledger_store::StorageMode;
     use snarkvm_ledger_test_helpers::{large_transaction_program, small_transaction_program};
     use snarkvm_synthesizer_process::{execution_cost_for_authorization, execution_cost_for_call};
@@ -678,6 +682,40 @@ pub(crate) mod test_helpers {
             let block = sample_next_block(vm, &genesis_private_key, &[], rng).unwrap();
             vm.add_next_block(&block).unwrap();
         }
+    }
+
+    /// Returns the fee of the given `fee_public` authorization, authorized by the signature of its request, at the
+    /// tip of the VM and at any consensus version.
+    pub(crate) fn sign_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let request = authorization.peek_next()?;
+        prepare_fee_trace(vm, authorization, rng)?.sign_fee(&request)
+    }
+
+    /// Returns the fee of the given fee authorization, authorized by a proof, at the tip of the VM and at any
+    /// consensus version.
+    pub(crate) fn prove_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height())?;
+        prepare_fee_trace(vm, authorization, rng)?
+            .prove_fee::<AleoV0, _>(console::network::varuna_version_from_consensus(consensus_version), rng)
+    }
+
+    /// Executes the given fee authorization and prepares its trace at the tip of the VM.
+    fn prepare_fee_trace(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Trace<CurrentNetwork>> {
+        let (_, mut trace) = vm.process().execute::<AleoV0, _>(authorization, rng)?;
+        trace.prepare(&Query::VM(vm.block_store().clone()))?;
+        Ok(trace)
     }
 
     /// The seed of the RNG that builds the chain of `sample_vm_past_v8`.
@@ -3005,7 +3043,7 @@ finalize transfer_public_to_private:
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee = Fee::from(transition, global_state_root, Some(proof)).unwrap();
+        let fee = Fee::from(transition, global_state_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();

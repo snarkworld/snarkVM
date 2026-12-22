@@ -233,6 +233,36 @@ impl<N: Network> Restrictions<N> {
         self.functions.get(&Locator::new(*program_id, *function_name)).is_some_and(|range| range.contains(block_height))
     }
 
+    /// Nested arguments are unavailable at quote time. Any active restriction excludes the callee.
+    pub(crate) fn restricts_nested_call(&self, program: ProgramID<N>, function: Identifier<N>, height: u32) -> bool {
+        self.is_program_restricted(&program, height)
+            || self.is_function_restricted(&program, &function, height)
+            || self.arguments.get(&Locator::new(program, function)).is_some_and(|entries| {
+                entries.values().any(|arguments| arguments.values().any(|range| range.contains(height)))
+            })
+    }
+
+    /// Public calls have no transition outputs to inspect. An active output restriction disables the entry point.
+    pub(crate) fn restricts_public_call(
+        &self,
+        program: ProgramID<N>,
+        function: Identifier<N>,
+        inputs: &[Plaintext<N>],
+        height: u32,
+    ) -> bool {
+        self.is_program_restricted(&program, height)
+            || self.is_function_restricted(&program, &function, height)
+            || self.arguments.get(&Locator::new(program, function)).is_some_and(|entries| {
+                entries.iter().any(|(location, arguments)| {
+                    if !location.is_input() {
+                        return arguments.values().any(|range| range.contains(height));
+                    }
+                    matches!(inputs.get(usize::from(location.index())), Some(Plaintext::Literal(literal, _))
+                    if arguments.get(literal).is_some_and(|range| range.contains(height)))
+                })
+            })
+    }
+
     /// Returns `true` if the given `(program ID, function ID, argument)` triple is restricted from being executed.
     pub fn is_argument_restricted(&self, transition: &Transition<N>, block_height: u32) -> bool {
         self.arguments.get(&Locator::new(*transition.program_id(), *transition.function_name())).is_some_and(
@@ -425,6 +455,10 @@ mod tests {
             indexmap!( ArgumentLocator::new(true, index) => indexmap!( literal.clone() => range )),
         );
 
+        let inputs = [Plaintext::from(literal.clone())];
+        assert!(restrictions.restricts_public_call(program_id, function_id, &inputs, 10));
+        assert!(!restrictions.restricts_public_call(program_id, function_id, &inputs, 20));
+        assert!(!restrictions.restricts_public_call(program_id, function_id, &["41i8".parse().expect("valid i8")], 10));
         let input = Input::Public(rng.random(), Some(literal.into()));
         let transition =
             Transition::new(program_id, function_id, vec![input], vec![], rng.random(), rng.random(), rng.random())

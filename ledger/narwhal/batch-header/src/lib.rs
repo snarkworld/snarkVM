@@ -52,7 +52,7 @@ pub struct BatchHeader<N: Network> {
     /// committee ID, and previous batch certificate IDs.
     batch_id: Field<N>,
     /// The author of the batch.
-    author: Address<N>,
+    author: ValidatorIdentity<N>,
     /// The round number.
     round: u64,
     /// The timestamp.
@@ -65,8 +65,8 @@ pub struct BatchHeader<N: Network> {
     previous_certificate_ids: IndexSet<Field<N>>,
     /// The signature of the batch ID from the creator.
     signature: ValidatorSignature<N>,
-    /// The genesis hash and exact origin of a transparent author.
-    transparent_author: Option<(N::BlockHash, TAddress)>,
+    /// The genesis hash signed by a transparent author.
+    genesis: Option<N::BlockHash>,
 }
 
 impl<N: Network> BatchHeader<N> {
@@ -214,7 +214,7 @@ impl<N: Network> BatchHeader<N> {
     ) -> Self {
         // Return the batch header.
         Self {
-            author,
+            author: ValidatorIdentity::Legacy(author),
             batch_id,
             round,
             timestamp,
@@ -222,7 +222,7 @@ impl<N: Network> BatchHeader<N> {
             transmission_ids,
             previous_certificate_ids,
             signature: ValidatorSignature::Legacy(signature),
-            transparent_author: None,
+            genesis: None,
         }
     }
 }
@@ -274,11 +274,7 @@ impl<N: Network> BatchHeader<N> {
         }
 
         Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
-        let identity = key.identity()?;
-        let ValidatorIdentity::Transparent(origin) = identity else {
-            bail!("Invalid transparent batch author");
-        };
-        let author = identity.committee_address()?;
+        let author = key.identity()?;
         let batch_preimage = Self::encode_batch_contents(
             author,
             round,
@@ -288,16 +284,7 @@ impl<N: Network> BatchHeader<N> {
             &previous_certificate_ids,
         )?;
         let batch_id = N::hash_bhp1024(&batch_preimage.to_bits_le())?;
-        let signature = key.sign(
-            &ValidatorSigningContext::BatchAuthor {
-                genesis,
-                committee_id,
-                round,
-                batch_id,
-                batch_preimage: &batch_preimage,
-            },
-            rng,
-        )?;
+        let signature = key.sign(&ValidatorSigningContext::BatchAuthor { batch_id }, rng)?;
         Ok(Self {
             author,
             batch_id,
@@ -307,13 +294,13 @@ impl<N: Network> BatchHeader<N> {
             transmission_ids,
             previous_certificate_ids,
             signature,
-            transparent_author: Some((genesis, origin)),
+            genesis: Some(genesis),
         })
     }
 
     /// Creates and verifies a transparent batch header from its signed data.
     fn from_transparent(
-        author: Address<N>,
+        author: ValidatorIdentity<N>,
         genesis: N::BlockHash,
         round: u64,
         timestamp: i64,
@@ -334,17 +321,8 @@ impl<N: Network> BatchHeader<N> {
             &previous_certificate_ids,
         )?;
         let batch_id = N::hash_bhp1024(&batch_preimage.to_bits_le())?;
-        let identity = signature.verify(&ValidatorSigningContext::BatchAuthor {
-            genesis,
-            committee_id,
-            round,
-            batch_id,
-            batch_preimage: &batch_preimage,
-        })?;
-        ensure!(identity.committee_address()? == author, "Batch author does not match its signing key");
-        let ValidatorIdentity::Transparent(origin) = identity else {
-            bail!("Invalid transparent batch author");
-        };
+        let identity = signature.verify(&ValidatorSigningContext::BatchAuthor { batch_id })?;
+        ensure!(identity == author, "Batch author does not match its signing key");
         Ok(Self {
             author,
             batch_id,
@@ -354,7 +332,7 @@ impl<N: Network> BatchHeader<N> {
             transmission_ids,
             previous_certificate_ids,
             signature,
-            transparent_author: Some((genesis, origin)),
+            genesis: Some(genesis),
         })
     }
 
@@ -366,11 +344,7 @@ impl<N: Network> BatchHeader<N> {
         rng: &mut R,
     ) -> Result<ValidatorSignature<N>> {
         self.check_genesis(genesis)?;
-        if let ValidatorSigningKey::Legacy(key) = key {
-            return Ok(ValidatorSignature::Legacy(key.sign(&[self.batch_id], rng)?));
-        }
-        let batch_preimage = self.unsigned_batch_bytes()?;
-        key.sign(&self.endorsement_context(genesis, &batch_preimage), rng)
+        key.sign(&ValidatorSigningContext::BatchEndorsement { batch_id: self.batch_id }, rng)
     }
 
     /// Verifies an endorsement and returns its exact validator identity.
@@ -380,42 +354,14 @@ impl<N: Network> BatchHeader<N> {
         genesis: N::BlockHash,
     ) -> Result<ValidatorIdentity<N>> {
         self.check_genesis(genesis)?;
-        if let Some(signature) = signature.as_legacy() {
-            return signature
-                .verify_and_recover_signer(&[self.batch_id])
-                .map(ValidatorIdentity::Legacy)
-                .ok_or_else(|| anyhow!("Invalid batch certificate signature"));
-        }
-        let batch_preimage = self.unsigned_batch_bytes()?;
-        signature.verify(&self.endorsement_context(genesis, &batch_preimage))
-    }
-
-    /// Returns the signing context for a canonical batch preimage.
-    fn endorsement_context<'a>(
-        &self,
-        genesis: N::BlockHash,
-        batch_preimage: &'a [u8],
-    ) -> ValidatorSigningContext<'a, N> {
-        ValidatorSigningContext::BatchEndorsement {
-            genesis,
-            committee_id: self.committee_id,
-            round: self.round,
-            batch_id: self.batch_id,
-            batch_preimage,
-        }
+        signature.verify(&ValidatorSigningContext::BatchEndorsement { batch_id: self.batch_id })
     }
 
     /// Verifies the author of a batch against the supplied genesis.
     pub fn verify_author(&self, genesis: N::BlockHash) -> Result<()> {
         self.check_genesis(genesis)?;
-        if let Some(signature) = self.signature() {
-            ensure!(self.to_id()? == self.batch_id, "Invalid batch ID");
-            ensure!(
-                signature.verify_and_recover_signer(&[self.batch_id]) == Some(self.author),
-                "Invalid signature for the batch header"
-            );
-        }
-        Ok(())
+        ensure!(self.to_id()? == self.batch_id, "Invalid batch ID");
+        self.signature.verify_for(&self.author, &ValidatorSigningContext::BatchAuthor { batch_id: self.batch_id })
     }
 
     /// Checks that this batch's author belongs to the supplied chain.
@@ -432,7 +378,7 @@ impl<N: Network> BatchHeader<N> {
     }
 
     /// Returns the author.
-    pub const fn author(&self) -> Address<N> {
+    pub const fn author(&self) -> ValidatorIdentity<N> {
         self.author
     }
 
@@ -473,20 +419,20 @@ impl<N: Network> BatchHeader<N> {
 
     /// Returns the exact transparent origin of the author, if present.
     pub fn author_origin(&self) -> Option<&TAddress> {
-        self.transparent_author.as_ref().map(|(_, origin)| origin)
+        match &self.author {
+            ValidatorIdentity::Transparent(origin) => Some(origin),
+            _ => None,
+        }
     }
 
     /// Returns the author's typed identity.
     pub fn author_identity(&self) -> ValidatorIdentity<N> {
-        match self.author_origin() {
-            Some(origin) => ValidatorIdentity::Transparent(*origin),
-            None => ValidatorIdentity::Legacy(self.author),
-        }
+        self.author
     }
 
-    /// Returns the genesis hash bound by a transparent author.
+    /// Returns the genesis hash carried by the versioned batch header.
     pub fn genesis_hash(&self) -> Option<N::BlockHash> {
-        self.transparent_author.map(|(genesis, _)| genesis)
+        self.genesis
     }
 }
 

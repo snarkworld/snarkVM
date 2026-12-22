@@ -53,7 +53,7 @@ impl<N: Network> Literal<N> {
             18 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && literal.len() == TAddress::SIZE_IN_BYTES * 8 => {
                 Literal::Transparent(TAddress::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?)
             }
-            19 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && literal.len().is_multiple_of(8) => {
+            19 if N::IDENTITY_SIGNATURE_HEIGHT.is_some() && literal.len().is_multiple_of(8) => {
                 Literal::IdentitySignature(IdentitySignature::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?)
             }
             18.. => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
@@ -98,7 +98,7 @@ impl<N: Network> Literal<N> {
             18 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && literal.len() == TAddress::SIZE_IN_BYTES * 8 => {
                 Literal::Transparent(TAddress::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?)
             }
-            19 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() && literal.len().is_multiple_of(8) => {
+            19 if N::IDENTITY_SIGNATURE_HEIGHT.is_some() && literal.len().is_multiple_of(8) => {
                 Literal::IdentitySignature(IdentitySignature::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?)
             }
             18.. => bail!("Failed to initialize literal variant {variant} from bits (BE)"),

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use console::account::{ValidatorIdentity, ZAddress, ZOpening, ZViewKey};
 
 // Getters for `Ledger`.
 impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
@@ -254,6 +255,28 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().get_transaction(transaction_id)
     }
 
+    /// Opens a delivery locally from an accepted Z transaction, including notes already spent.
+    /// The view key must stay on the wallet host.
+    pub fn open_z_output(
+        &self,
+        id: N::TransactionID,
+        index: usize,
+        recipient: &ZAddress,
+        view: &ZViewKey,
+    ) -> Result<ZOpening<N>> {
+        let ConfirmedTransaction::AcceptedBuiltin(_, transaction, _) = self.get_confirmed_transaction(id)? else {
+            bail!("Expected an accepted Z transaction")
+        };
+        ensure!(transaction.id() == id && transaction.to_root()? == *id, "Unexpected transaction commitment");
+        let signed = transaction.builtin().context("Expected a native call")?;
+        let genesis = self.genesis_block.hash();
+        ensure!(signed.body.genesis == genesis, "Incorrect delivery chain");
+        let record = signed.z_transfer().and_then(|z| z.outputs().get(index)).context("Missing Z output")?;
+        signed.verify()?;
+        signed.verify_z_proof()?;
+        record.open(genesis, recipient, view)
+    }
+
     /// Returns the confirmed transaction for the given transaction ID.
     pub fn get_confirmed_transaction(&self, transaction_id: N::TransactionID) -> Result<ConfirmedTransaction<N>> {
         match self.try_get_confirmed_transaction(&transaction_id)? {
@@ -285,9 +308,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest edition for the given `program ID`.
     pub fn get_latest_edition_for_program(&self, program_id: &ProgramID<N>) -> Result<u16> {
-        if self.credits_t_program(program_id)?.is_some() {
-            return Ok(0);
-        }
         match self.vm.block_store().get_latest_edition_for_program(program_id)? {
             Some(edition) => Ok(edition),
             None => bail!("Missing latest edition for program ID {program_id}"),
@@ -296,9 +316,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest program for the given `program ID`.
     pub fn get_program(&self, program_id: ProgramID<N>) -> Result<Program<N>> {
-        if let Some(program) = self.credits_t_program(&program_id)? {
-            return Ok(program);
-        }
         match self.vm.block_store().get_latest_program(&program_id)? {
             Some(program) => Ok(program),
             None => bail!("Missing program for ID {program_id}"),
@@ -316,21 +333,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the program for the given `program ID` and `edition`,
     /// or `None` if no program of this ID and edition exists.
     pub fn try_get_program_for_edition(&self, program_id: &ProgramID<N>, edition: u16) -> Result<Option<Program<N>>> {
-        if edition == 0
-            && let Some(program) = self.credits_t_program(program_id)?
-        {
-            return Ok(Some(program));
-        }
         self.vm.block_store().get_program_for_edition(program_id, edition)
-    }
-
-    fn credits_t_program(&self, program_id: &ProgramID<N>) -> Result<Option<Program<N>>> {
-        if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-            && program_id == &ProgramID::from_str(snarkvm_synthesizer::CREDITS_T_PROGRAM_ID)?
-        {
-            return VM::<N, C>::credits_t_program_at(self.latest_height());
-        }
-        Ok(None)
     }
 
     /// Returns the block solutions for the given block height.
@@ -385,47 +388,31 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().get_batch_certificate(certificate_id)
     }
 
-    /// Returns the delegators for the given validator.
+    /// Returns the delegators for a legacy validator.
     pub fn get_delegators_for_validator(&self, validator: &Address<N>) -> Result<Vec<Address<N>>> {
-        // Construct the credits.aleo program ID.
-        let credits_program_id = ProgramID::from_str("credits.aleo")?;
-        // Construct the bonded mapping name.
-        let bonded_mapping = Identifier::from_str("bonded")?;
-        // Construct the bonded mapping key name.
-        let bonded_mapping_key = Identifier::from_str("validator")?;
-        // Get the credits.aleo bonded mapping.
-        let bonded = self.vm.finalize_store().get_mapping_confirmed(credits_program_id, bonded_mapping)?;
-        // Select the delegators for the given validator.
-        cfg_into_iter!(bonded)
-            .filter_map(|(bonded_address, bond_state)| {
-                let Plaintext::Literal(Literal::Address(bonded_address), _) = bonded_address else {
-                    return Some(Err(anyhow!("Invalid delegator in finalize storage.")));
-                };
-                let Value::Plaintext(Plaintext::Struct(bond_state, _)) = bond_state else {
-                    return Some(Err(anyhow!("Invalid bond_state in finalize storage.")));
-                };
-                let Some(mapping_validator) = bond_state.get(&bonded_mapping_key) else {
-                    return Some(Err(anyhow!("Invalid bond_state validator in finalize storage.")));
-                };
-                let Plaintext::Literal(Literal::Address(mapping_validator), _) = mapping_validator else {
-                    return Some(Err(anyhow!("Invalid validator in finalize storage.")));
-                };
-                // Select bonded addresses which:
-                // 1. are bonded to the right validator.
-                // 2. are not themselves the validator.
-                (mapping_validator == validator && bonded_address != *validator).then_some(Ok(bonded_address))
-            })
-            .collect::<Result<_>>()
+        self.get_delegators_for_identity((*validator).into())?.into_iter().map(ValidatorIdentity::legacy).collect()
+    }
+
+    /// Returns both kinds of delegator, excluding the validator's own bond.
+    pub fn get_delegators_for_identity(&self, validator: ValidatorIdentity<N>) -> Result<Vec<ValidatorIdentity<N>>> {
+        let bonds = self.vm.finalize_store().get_mapping_confirmed(ProgramID::credits(), "bonded".parse()?)?;
+        Ok(snarkvm_synthesizer::vm::bonded_map_into_stakers(bonds)?
+            .into_iter()
+            .filter_map(|(owner, (target, _))| (target == validator && owner != validator).then_some(owner))
+            .collect())
     }
 
     /// Returns the amount of microcredits that the given address has bonded.
-    pub fn get_bonded_amount(&self, address: &Address<N>) -> Result<u64> {
+    pub fn get_bonded_amount(&self, address: &(impl Copy + Into<ValidatorIdentity<N>>)) -> Result<u64> {
         // Construct the credits.aleo program ID.
         let credits_program_id = ProgramID::from_str("credits.aleo")?;
         // Construct the bonded mapping name.
         let bonded_mapping = Identifier::from_str("bonded")?;
         // Construct the bonded mapping key name.
-        let bonded_mapping_key = Plaintext::from(Literal::Address(*address));
+        let bonded_mapping_key = match (*address).into() {
+            ValidatorIdentity::Legacy(address) => Plaintext::from(Literal::Address(address)),
+            ValidatorIdentity::Transparent(address) => Plaintext::from(Literal::Transparent(address)),
+        };
         // Construct the bond_state microcredits key.
         let microcredits_key = Identifier::from_str("microcredits")?;
         // Get the bond state for the given staker.

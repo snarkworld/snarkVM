@@ -13,10 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{
-    builtin::{BuiltinOutcome, CREDITS_T_PROGRAM_ID},
-    *,
-};
+use super::{builtin::BuiltinOutcome, *};
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
@@ -124,9 +121,29 @@ type ComputeSpend = u64;
 enum ShouldAbortResult {
     Abort(AbortReason),
     Finalize(ComputeSpend),
-    /// The transaction is a deployment frozen by the deployment freeze, and it passed the
-    /// fee-only checks. It is rejected with its fee charged, without being verified.
-    RejectFrozen,
+    /// The transaction is a deployment while deployments are frozen, or an execution while proofs
+    /// are disabled (see [`BlockControls`]), and it passed the fee-only checks. It is rejected with
+    /// its fee charged, without being verified.
+    RejectUnverified,
+}
+
+/// The controls in force in a block that reject a transaction without verifying it. They are read
+/// once per block, from committed state.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BlockControls {
+    /// Every deployment is frozen: the deployment freeze is in force, or proofs are disabled.
+    pub(crate) deployments_frozen: bool,
+    /// Proofs are disabled: the `varuna` proof system is disabled. Every deployment and every
+    /// execution rests on it, because it is the only proof system.
+    pub(crate) proofs_disabled: bool,
+}
+
+impl BlockControls {
+    /// Returns `true` if the transaction is rejected with its fee charged, without being verified:
+    /// a deployment while deployments are frozen, or an execution while proofs are disabled.
+    fn rejects_unverified<N: Network>(&self, transaction: &Transaction<N>) -> bool {
+        (self.deployments_frozen && transaction.is_deploy()) || (self.proofs_disabled && transaction.is_execute())
+    }
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -167,14 +184,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Determine if the vm is currently processing the genesis block.
         let is_genesis =
             self.block_store().find_block_height_from_state_root(self.block_store().current_state_root())?.is_none();
-        // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = !is_genesis && self.is_deployment_frozen_at(state.block_height())?;
+        // Read the controls once for this block, and pass them to every check. The genesis block has none.
+        let controls = match is_genesis {
+            true => BlockControls::default(),
+            false => self.block_controls_at(state.block_height())?,
+        };
         // If the transactions are not part of the genesis block, ensure each transaction is well-formed and unique. Abort any transactions that are not.
         let (verified_transactions, verification_aborted_transactions) = match is_genesis {
             // If the current state root does not exist in the block store, then the genesis block has not been introduced yet.
             true => (candidate_transactions, vec![]),
             // Verify transactions for all non-genesis cases.
-            false => self.prepare_for_speculate(&candidate_transactions, state, deployments_frozen, rng)?,
+            false => self.prepare_for_speculate(&candidate_transactions, state, controls, rng)?,
         };
 
         // Performs a **dry-run** over the list of ratifications, solutions, and transactions.
@@ -186,7 +206,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 candidate_ratifications,
                 candidate_solutions.clone(),
                 verified_transactions.into_iter().cloned().collect(),
-                deployments_frozen,
+                controls,
             )?;
 
         // Get the aborted transaction ids.
@@ -255,13 +275,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<Vec<FinalizeOperation<N>>> {
         let timer = timing_span!("VM::check_speculate").entered();
 
-        // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = self.is_deployment_frozen_at(state.block_height())?;
+        // Read the controls once for this block, and pass them to every check.
+        let controls = self.block_controls_at(state.block_height())?;
         // While deployments are frozen, a block may not accept a deployment. This is checked before
         // `check_transactions`, so that a frozen deployment is never verified.
         // A frozen deployment that is rejected needs no new check here: `check_transactions` verifies only
         // its fee and rejected ID, and `atomic_speculate` below must reproduce the rejection.
-        if deployments_frozen
+        if controls.deployments_frozen
             && let Some(transaction) =
                 transactions.iter().find(|transaction| matches!(transaction, ConfirmedTransaction::AcceptedDeploy(..)))
         {
@@ -270,6 +290,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 state.block_height(),
                 transaction.id()
             );
+        }
+        // While proofs are disabled, a block may not accept an execution, and every rejected deployment
+        // or execution must carry a signed fee. Both are checked before `check_transactions`, so that no
+        // execution proof and no fee proof is verified. The rejections themselves are reproduced by
+        // `atomic_speculate` below.
+        if controls.proofs_disabled {
+            Self::ensure_no_proof_is_confirmed(state.block_height(), transactions)?;
         }
 
         // Retrieve the transactions and their rejected IDs.
@@ -297,7 +324,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 candidate_ratifications,
                 solutions.clone(),
                 candidate_transactions,
-                deployments_frozen,
+                controls,
             )?;
 
         // Ensure the ratifications after speculation match.
@@ -448,7 +475,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ratifications: Vec<Ratify<N>>,
         solutions: Solutions<N>,
         transactions: Vec<Transaction<N>>,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> Result<(
         Ratifications<N>,
         Vec<ConfirmedTransaction<N>>,
@@ -462,7 +489,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ratifications,
             solutions,
             transactions,
-            deployments_frozen,
+            controls,
         );
         let Some(SequentialOperationResult::AtomicSpeculate(ret)) = self.run_sequential_operation(sequential_op) else {
             bail!("Already shutting down");
@@ -487,7 +514,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ratifications: Vec<Ratify<N>>,
         solutions: Solutions<N>,
         transactions: Vec<Transaction<N>>,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> Result<(
         Ratifications<N>,
         Vec<ConfirmedTransaction<N>>,
@@ -566,9 +593,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(e) => return Err(format!("Failed to initialize the deployment freeze mappings - {e}")),
             }
 
-            ratified_finalize_operations
-                .extend(self.initialize_credits_t_mappings(state.block_height()).map_err(|e| e.to_string())?);
-
             /* Perform the atomic finalize over the transactions. */
 
             // Acquire a guard on the contents of the process.
@@ -606,6 +630,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let maximum_confirmed_transactions =
                 self.maximum_confirmed_transactions.load(std::sync::atomic::Ordering::Relaxed);
 
+            // The committee that the tallies of the block's protocol votes share.
+            let mut vote_committee = None;
+
             // Finalize the transactions.
             'outer: for transaction in transactions {
                 // Ensure the number of confirmed transactions does not exceed the maximum.
@@ -617,18 +644,37 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
+                // An aborted built-in does not consume the block's compute budget.
+                if let Transaction::Builtin(id, signed) = &transaction {
+                    let failure = if Self::ensure_builtin_active(signed, state.block_height()).is_err() {
+                        Some("Built-in action is inactive at this height")
+                    } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())?
+                        || builtin_ids.contains(id)
+                    {
+                        Some("Duplicate built-in transaction ID")
+                    } else if !self.can_pay_builtin_fee(signed).map_err(|e| e.to_string())? {
+                        Some("Insufficient public fee balance")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = failure {
+                        aborted.push((transaction, reason.to_string()));
+                        continue 'outer;
+                    }
+                }
                 // Determine whether to skip this transaction.
-                let is_frozen_deployment = match self.should_abort_transaction(
+                let is_unverified = match self.should_abort_transaction(
                     &transaction,
                     &candidate_transaction_details,
                     transaction_spend_limit,
                     None,
                     consensus_version,
-                    deployments_frozen,
+                    controls,
                 ) {
-                    // A frozen deployment is rejected below, ahead of `finalize_deployment`.
-                    // It runs no finalize logic besides its fee, so it adds no compute spend.
-                    ShouldAbortResult::RejectFrozen => true,
+                    // A frozen deployment is rejected below, ahead of `finalize_deployment`, and an
+                    // execution while proofs are disabled ahead of `finalize_execution`. Each runs no
+                    // finalize logic besides its fee, so it adds no compute spend.
+                    ShouldAbortResult::RejectUnverified => true,
                     ShouldAbortResult::Abort(abort_reason) => {
                         // Store the aborted transaction.
                         aborted.push((transaction.clone(), abort_reason));
@@ -698,7 +744,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             };
 
                         // Determine whether the deployment is rejected without running `finalize_deployment`.
-                        let rejected_reason = if is_frozen_deployment {
+                        let rejected_reason = if is_unverified {
                             // A frozen deployment is rejected with its fee charged. It is never verified,
                             // and `finalize_deployment` does not run.
                             // The rejection reason of a frozen deployment is `VM` with its program ID and
@@ -747,20 +793,35 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // The finalize operation here involves calling 'update_key_value',
                     // and update the respective leaves of the finalize tree.
                     Transaction::Execute(_, _, execution, fee) => {
-                        // Determine if the transaction is safe for execution, and proceed to execute it.
-                        match self
-                            .prepare_for_execution(state, store, execution)
-                            .and_then(|_| process.finalize_execution(state, store, execution, fee.as_ref()))
-                        {
+                        // While proofs are disabled, the execution is rejected with its fee charged. It is
+                        // never verified, and `finalize_execution` does not run. Otherwise, determine if
+                        // the transaction is safe for execution, and proceed to execute it.
+                        let finalized = match is_unverified {
+                            true => match self.disabled_execution_rejection_reason(execution) {
+                                Ok(rejected_reason) => Err(rejected_reason),
+                                Err(error) => {
+                                    // Note: On failure, skip this transaction, and continue speculation.
+                                    aborted.push((transaction.clone(), error.to_string()));
+                                    // Continue to the next transaction.
+                                    continue 'outer;
+                                }
+                            },
+                            false => self
+                                .prepare_for_execution(state, store, execution)
+                                .and_then(|_| process.finalize_execution(state, store, execution, fee.as_ref()))
+                                .map_err(|error| {
+                                    trace!("Failed to finalize execute tx {} - {error}", transaction.id());
+                                    RejectedReason::from_indexed_finalize_error(error)
+                                }),
+                        };
+                        match finalized {
                             // Construct the accepted execute transaction.
                             Ok(finalize) => {
                                 ConfirmedTransaction::accepted_execute(counter, transaction.clone(), finalize)
                                     .map_err(|e| e.to_string())
                             }
                             // Construct the rejected execute transaction.
-                            Err(error) => {
-                                trace!("Failed to finalize execute tx {} - {error}", transaction.id());
-                                let rejected_reason = RejectedReason::from_indexed_finalize_error(error);
+                            Err(rejected_reason) => {
                                 match fee {
                                     // Finalize the fee, to ensure it is valid.
                                     Some(fee) => {
@@ -823,22 +884,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                     }
                     Transaction::Builtin(id, signed) => {
-                        let failure =
-                            if N::CREDITS_T_ACTIVATION_HEIGHT.is_none_or(|height| state.block_height() < height) {
-                                Some("Native transparent credits are inactive")
-                            } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())?
-                                || builtin_ids.contains(id)
-                            {
-                                Some("Duplicate built-in transaction ID")
-                            } else {
-                                None
-                            };
-                        if let Some(reason) = failure {
-                            aborted.push((transaction, reason.to_string()));
-                            continue 'outer;
-                        }
                         let confirmed = match self
-                            .finalize_builtin(signed, state.block_height())
+                            .finalize_builtin_with_committee(signed, state, &mut vote_committee)
                             .map_err(|e| e.to_string())?
                         {
                             BuiltinOutcome::UnpayableFee => {
@@ -868,7 +915,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Ok(confirmed_transaction) => {
                         // Track the accepted transaction details. A frozen deployment is recorded from the
                         // deploy transaction, because its confirmed transaction holds only the fee.
-                        if is_frozen_deployment {
+                        if is_unverified && transaction.is_deploy() {
                             candidate_transaction_details.record_frozen_deployment(&transaction);
                         } else {
                             candidate_transaction_details.record_transaction(confirmed_transaction.transaction());
@@ -1010,9 +1057,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(e) => return Err(format!("Failed to initialize the deployment freeze mappings - {e}")),
             }
 
-            ratified_finalize_operations
-                .extend(self.initialize_credits_t_mappings(state.block_height()).map_err(|e| e.to_string())?);
-
             /* Perform the atomic finalize over the transactions. */
 
             // Acquire a guard on the contents of the process.
@@ -1026,6 +1070,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             defer! {
                 process.revert_stacks();
             }
+
+            // The committee that the tallies of the block's protocol votes share.
+            let mut vote_committee = None;
 
             // Finalize the transactions.
             for (index, transaction) in transactions.iter().enumerate() {
@@ -1188,13 +1235,19 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Ok(())
                     }
                     ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
-                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_builtin_with_committee(signed, state, &mut vote_committee)
+                            .map_err(|e| e.to_string())?
+                        {
                             BuiltinOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
                         }
                     }
                     ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
-                        match self.finalize_builtin(signed, state.block_height()).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_builtin_with_committee(signed, state, &mut vote_committee)
+                            .map_err(|e| e.to_string())?
+                        {
                             BuiltinOutcome::Rejected(operation)
                                 if std::slice::from_ref(&operation) == finalize.as_slice() =>
                             {
@@ -1282,9 +1335,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// - Note: If a transaction is a deployment for a program following its deployment or redeployment in this block,
     ///   it is not aborted. Instead, it will be rejected and its fee will be consumed.
-    /// - Note: If `deployments_frozen` is set (the deployment freeze is in force in this block), a deployment that
-    ///   passes the per-block rules and the fee-only checks returns `RejectFrozen`, and one that fails them is aborted.
+    /// - Note: If `controls.deployments_frozen` is set (the deployment freeze is in force in this block), a deployment
+    ///   that passes the per-block rules and the fee-only checks returns `RejectUnverified`, and one that fails them is
+    ///   aborted.
     ///   This happens before the compute-spend check, which would price the deployment and so build its stack.
+    /// - Note: If `controls.proofs_disabled` is set (the `varuna` proof system is disabled in this block), an execution
+    ///   that passes the per-block rules and the fee-only checks returns `RejectUnverified`, and one that fails them is
+    ///   aborted.
+    ///   A frozen deployment must then carry a signed fee, as nothing else can be charged without a proof.
     fn should_abort_transaction(
         &self,
         transaction: &Transaction<N>,
@@ -1292,7 +1350,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction_spend_limit: u64,
         block_synthesis_limit: Option<u64>,
         consensus_version: ConsensusVersion,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> ShouldAbortResult {
         // Ensure that the transaction is not a fee transaction.
         if let Transaction::Fee(..) = transaction {
@@ -1461,12 +1519,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         // If the deployment freeze is in force, a deployment gets only the fee-only checks, and is then rejected.
-        if deployments_frozen && transaction.is_deploy() {
-            return match self.check_frozen_deployment_cheap(transaction, consensus_version) {
-                Ok(()) => ShouldAbortResult::RejectFrozen,
+        if controls.deployments_frozen && transaction.is_deploy() {
+            return match self.check_frozen_deployment_cheap(transaction, consensus_version, controls.proofs_disabled) {
+                Ok(()) => ShouldAbortResult::RejectUnverified,
                 Err(error) => {
                     ShouldAbortResult::Abort(format!("Frozen deployment failed the fee-only checks - {error}"))
                 }
+            };
+        }
+
+        // If the proof switch is in force, an execution gets only the fee-only checks, and is then rejected.
+        if controls.proofs_disabled && transaction.is_execute() {
+            return match self.check_disabled_execution_cheap(transaction, consensus_version) {
+                Ok(()) => ShouldAbortResult::RejectUnverified,
+                Err(error) => ShouldAbortResult::Abort(format!(
+                    "Execution failed the fee-only checks while proofs are disabled - {error}"
+                )),
             };
         }
 
@@ -1516,7 +1584,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         transactions: &[&'a Transaction<N>],
         state: FinalizeGlobalState,
-        deployments_frozen: bool,
+        controls: BlockControls,
         rng: &mut R,
     ) -> Result<(Vec<&'a Transaction<N>>, Vec<(&'a Transaction<N>, String)>)> {
         // Construct the list of transactions that need to verified.
@@ -1540,20 +1608,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 transaction_spend_limit,
                 state.block_synthesis_limit(),
                 consensus_version,
-                deployments_frozen,
+                controls,
             ) {
                 ShouldAbortResult::Abort(abort_reason) => {
                     // Store the aborted transaction.
                     aborted_transactions.push((*transaction, abort_reason));
                 }
                 // A frozen deployment is tracked as `atomic_speculate` tracks it, so the per-block rules agree.
-                ShouldAbortResult::RejectFrozen => {
+                ShouldAbortResult::RejectUnverified if transaction.is_deploy() => {
                     // Track the frozen deployment details.
                     candidate_transaction_details.record_frozen_deployment(transaction);
                     // Mark the transaction ready to verify.
                     transactions_to_verify.push(transaction);
                 }
-                ShouldAbortResult::Finalize(_) => {
+                // An execution while proofs are disabled is tracked as any execution is.
+                ShouldAbortResult::RejectUnverified | ShouldAbortResult::Finalize(_) => {
                     // Track the accepted transaction details.
                     candidate_transaction_details.record_transaction(transaction);
                     // Mark the transaction ready to verify.
@@ -1562,14 +1631,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // A frozen deployment gets only the fee check: `Process::verify_deployment` never runs on it.
-        // While deployments are frozen, every deployment that reaches this point is frozen.
-        let is_frozen_deployment = |transaction: &Transaction<N>| deployments_frozen && transaction.is_deploy();
-
         // Separate the transactions into deploys and executions.
         // Frozen deployments are as cheap to check as a fee, so they are batched with the executions.
         let (deployments, executions): (Vec<&Transaction<N>>, Vec<&Transaction<N>>) =
-            transactions_to_verify.into_iter().partition(|tx| tx.is_deploy() && !deployments_frozen);
+            transactions_to_verify.into_iter().partition(|tx| tx.is_deploy() && !controls.deployments_frozen);
         // Chunk the deploys and executions into groups for parallel verification.
         let deployments_for_verification = deployments.chunks(Self::MAX_PARALLEL_DEPLOY_VERIFICATIONS);
         let executions_for_verification = executions.chunks(Self::MAX_PARALLEL_EXECUTE_VERIFICATIONS);
@@ -1580,13 +1645,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             // Verify the transactions and collect the error message if there is one.
             let (valid, invalid): (Vec<_>, Vec<_>) =
                 cfg_into_iter!(transactions).zip(rngs).partition_map(|(transaction, mut rng)| {
-                    // Verify the fee of a frozen deployment.
-                    if is_frozen_deployment(transaction) {
-                        return match self.check_frozen_deployment_fee(transaction) {
+                    // A frozen deployment, or an execution while proofs are disabled, gets only the fee
+                    // check: `Process::verify_deployment` and `Process::verify_execution` never run on it.
+                    if controls.rejects_unverified(transaction) {
+                        return match self.check_unverified_fee(transaction) {
                             Ok(()) => Either::Left(*transaction),
-                            Err(e) => {
+                            Err(e) if transaction.is_deploy() => {
                                 Either::Right((*transaction, format!("Frozen deployment failed the fee check - {e}")))
                             }
+                            Err(e) => Either::Right((
+                                *transaction,
+                                format!("Execution failed the fee check while proofs are disabled - {e}"),
+                            )),
                         };
                     }
                     // Verify the transaction.
@@ -1654,16 +1724,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let is_bond_public = |transition: &snarkvm_ledger_block::Transition<N>| {
             transition.program_id() == &program_id && transition.function_name() == &bond_public
         };
-        let transparent_committee_size = if N::CREDITS_T_STAKING_HEIGHT
-            .is_some_and(|height| state.block_height() >= height)
+        if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|height| state.block_height() >= height)
             && (!bond_validator_addresses.is_empty() || execution.transitions().any(is_bond_public))
         {
-            let mixed_legacy_delegation =
-                N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|height| state.block_height() >= height);
-            let transparent = TransparentStakes::read(store, mixed_legacy_delegation)?;
+            let validator_key: Identifier<N> = "validator".parse()?;
             let program_edition = self.process().get_latest_edition_for_program(&program_id);
-            let bonded_mapping = Identifier::from_str("bonded")?;
-            let mut new_delegators = HashSet::new();
             for transition in execution.transitions() {
                 let address_count = match (transition.is_bond_validator(), is_bond_public(transition)) {
                     (true, _) => 1,
@@ -1681,65 +1746,30 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     );
                 };
                 for (index, argument) in arguments.iter().enumerate() {
-                    let Argument::Plaintext(key @ Plaintext::Literal(Literal::Address(address), _)) = argument else {
+                    let Argument::Plaintext(Plaintext::Literal(Literal::Address(address), _)) = argument else {
                         indexed_finalize_bail!(
                             Some((program_id, program_edition)),
                             Some(*transition.function_name()),
                             "Invalid legacy staking address"
                         );
                     };
-                    if transparent.aliases.contains_key(address) {
-                        indexed_finalize_bail!(
-                            Some((program_id, program_edition)),
-                            Some(*transition.function_name()),
-                            "Legacy staking address '{address}' collides with a transparent staking identity"
-                        );
-                    }
-                    if index == 0 && mixed_legacy_delegation && mixed_legacy_stake_exists(store, *address)? {
+                    if index == 0
+                        && let Some(Value::Plaintext(Plaintext::Struct(fields, _))) = store.get_value_speculative(
+                            program_id,
+                            "bonded".parse()?,
+                            &Plaintext::from(Literal::Address(*address)),
+                        )?
+                        && matches!(fields.get(&validator_key), Some(Plaintext::Literal(Literal::Transparent(_), _)))
+                    {
                         indexed_finalize_bail!(
                             Some((program_id, program_edition)),
                             Some(*transition.function_name()),
                             "Legacy staking address '{address}' already has a native staking position"
                         );
                     }
-                    if index == 0
-                        && address_count == 2
-                        && store.get_value_speculative(program_id, bonded_mapping, key)?.is_none()
-                    {
-                        new_delegators.insert(*address);
-                    }
                 }
             }
-            if !new_delegators.is_empty() {
-                let metadata_mapping = Identifier::from_str("metadata")?;
-                let count = |program, key| -> Result<usize> {
-                    match store.get_value_speculative(program, metadata_mapping, &key)? {
-                        Some(Value::Plaintext(Plaintext::Literal(Literal::U32(count), _))) => Ok(*count as usize),
-                        None => Ok(0),
-                        _ => bail!("Invalid delegator count for '{program}'"),
-                    }
-                };
-                let transparent_count = count(
-                    CREDITS_T_PROGRAM_ID.parse()?,
-                    Plaintext::from(Literal::U8(U8::new(TRANSPARENT_DELEGATOR_COUNT_KEY))),
-                )?;
-                if transparent_count > 0
-                    && count(program_id, LEGACY_DELEGATOR_COUNT_KEY.parse()?)?
-                        .saturating_add(transparent_count)
-                        .saturating_add(new_delegators.len())
-                        > MAX_DELEGATORS as usize
-                {
-                    indexed_finalize_bail!(
-                        Some((program_id, program_edition)),
-                        Some(bond_public),
-                        "Call to '{program_id}/bond_public' exceeds the delegator limit"
-                    );
-                }
-            }
-            transparent.members.len()
-        } else {
-            0
-        };
+        }
 
         // Check if we need to reject the execution if the number of new validators exceeds the maximum committee size.
         match bond_validator_addresses.is_empty() {
@@ -1750,7 +1780,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     .into_iter()
                     .map(|(key, _)| match key {
                         // Extract the address from the key.
-                        Plaintext::Literal(Literal::Address(address), _) => Ok(address),
+                        Plaintext::Literal(Literal::Address(address), _) => {
+                            Ok(console::account::ValidatorIdentity::Legacy(address))
+                        }
+                        Plaintext::Literal(Literal::Transparent(address), _)
+                            if N::CREDITS_T_STAKING_HEIGHT.is_some_and(|start| state.block_height() >= start) =>
+                        {
+                            Ok(console::account::ValidatorIdentity::Transparent(address))
+                        }
                         _ => Err(anyhow!("Invalid committee key (missing address) - {key}")),
                     })
                     .collect::<Result<HashSet<_>>>()
@@ -1762,13 +1799,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Retrieve the latest edition for error context.
                 let program_edition = self.process().get_latest_edition_for_program(&program_id);
                 // Get the number of new validators being bonded to.
-                let num_new_validators =
-                    bond_validator_addresses.into_iter().filter(|address| !committee_members.contains(address)).count();
+                let num_new_validators = bond_validator_addresses
+                    .into_iter()
+                    .filter(|address| {
+                        !committee_members.contains(&console::account::ValidatorIdentity::Legacy(*address))
+                    })
+                    .count();
                 // Compute the next committee size.
-                let next_committee_size = committee_members
-                    .len()
-                    .saturating_add(num_new_validators)
-                    .saturating_add(transparent_committee_size);
+                let next_committee_size = committee_members.len().saturating_add(num_new_validators);
                 // Determine the maximum committee size to use.
                 let max_committee_size = consensus_config_value!(N, MAX_CERTIFICATES, state.block_height())
                     .ok_or(anyhow!("Failed to retrieve the maximum committee size"))?;
@@ -1894,7 +1932,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Check that `committee` is consistent with `stake_per_validator`.
                     for (validator_address, amount) in &stake_per_validator {
                         // Retrieve the expected validator stake from the committee.
-                        let Some((expected_amount, _, _)) = committee.members().get(*validator_address) else {
+                        let Some((expected_amount, _, _)) =
+                            committee.members().get(&console::account::ValidatorIdentity::Legacy(**validator_address))
+                        else {
                             bail!(
                                 "Ratify::Genesis(..) found a validator in the bonded balances that is not in the committee"
                             )
@@ -1918,7 +1958,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             IndexMap::with_capacity(bonded_balances.len()),
                         ),
                         |(mut stakers, mut withdrawal_addresses), (staker, (validator, withdrawal_address, amount))| {
-                            stakers.insert(*staker, (*validator, *amount));
+                            stakers.insert((*staker).into(), ((*validator).into(), *amount));
                             withdrawal_addresses.insert(*staker, *withdrawal_address);
                             (stakers, withdrawal_addresses)
                         },
@@ -1953,7 +1993,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         store.update_key_value(
                             program_id,
                             metadata_mapping,
-                            Plaintext::from_str("aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3ljyzc")?,
+                            Plaintext::from_str(COMMITTEE_COUNT_KEY)?,
                             Value::from_str(&format!("{}u32", committee.num_members()))?,
                         )?,
                     ]);
@@ -1964,7 +2004,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         store.update_key_value(
                             program_id,
                             metadata_mapping,
-                            Plaintext::from_str(LEGACY_DELEGATOR_COUNT_KEY)?,
+                            Plaintext::from_str(DELEGATOR_COUNT_KEY)?,
                             Value::from_str(&format!(
                                 "{}u32",
                                 bonded_balances.len().saturating_sub(committee.num_members())
@@ -2040,45 +2080,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let current_delegator_map = store.get_mapping_speculative(program_id, delegated_mapping)?;
                     // Retrieve the bonded mapping from storage.
                     let current_bonded_map = store.get_mapping_speculative(program_id, bonded_mapping)?;
-                    let mixed_legacy_delegation =
-                        N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|height| state.block_height() >= height);
-                    let transparent = N::CREDITS_T_STAKING_HEIGHT
-                        .filter(|height| state.block_height() >= *height)
-                        .map(|_| TransparentStakes::read(store, mixed_legacy_delegation))
-                        .transpose()?;
-                    if let Some(transparent) = &transparent {
-                        transparent.ensure_disjoint(
-                            current_committee_map
-                                .iter()
-                                .chain(&current_delegator_map)
-                                .chain(&current_bonded_map)
-                                .filter_map(|(key, _)| match key {
-                                    Plaintext::Literal(Literal::Address(address), _) => Some(address),
-                                    _ => None,
-                                }),
-                        )?;
+                    let (current_committee, current_stakers) = StakingMappings {
+                        committee: current_committee_map,
+                        delegated: current_delegator_map,
+                        bonded: current_bonded_map,
                     }
-                    let active_transparent =
-                        transparent.as_ref().filter(|stakes| stakes.has_reward_state(mixed_legacy_delegation));
-                    // Convert the bonded map into stakers.
-                    let legacy_stakers = bonded_map_into_stakers(current_bonded_map)?;
-                    let (current_committee, current_stakers) = match active_transparent {
-                        Some(transparent) => (
-                            transparent.union_committee(
-                                state.block_round(),
-                                legacy_committee_members(&current_committee_map, &current_delegator_map)?,
-                            )?,
-                            transparent.union_stakers(legacy_stakers)?,
-                        ),
-                        None => (
-                            committee_and_delegated_maps_into_committee(
-                                state.block_round(),
-                                current_committee_map,
-                                current_delegator_map,
-                            )?,
-                            legacy_stakers,
-                        ),
-                    };
+                    .into_stakes(
+                        state.block_round(),
+                        N::CREDITS_T_STAKING_HEIGHT.is_some_and(|start| state.block_height() >= start),
+                        N::CREDITS_T_LEGACY_DELEGATION_HEIGHT.is_some_and(|start| state.block_height() >= start),
+                    )?;
 
                     // Ensure the committee matches the bonded mapping.
                     ensure_stakers_matches(&current_committee, &current_stakers)?;
@@ -2093,22 +2104,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let next_committee = to_next_committee(&current_committee, state.block_round(), &next_delegated)?;
 
                     // Construct the next committee map, the next bonded map, and the next delegated map.
-                    let (legacy_maps, transparent_maps) = match active_transparent {
-                        Some(transparent) => {
-                            let (legacy, transparent) = split_mixed_staking_mappings(
-                                &next_committee,
-                                &next_stakers,
-                                &next_delegated,
-                                &transparent.aliases,
-                            )?;
-                            (legacy, Some(transparent))
-                        }
-                        None => {
-                            let (committee, bonded, delegated) =
-                                to_next_committee_bonded_delegated_map(&next_committee, &next_stakers, &next_delegated);
-                            (StakingMappings { committee, bonded, delegated }, None)
-                        }
-                    };
+                    let (committee, bonded, delegated) =
+                        to_next_committee_bonded_delegated_map(&next_committee, &next_stakers, &next_delegated);
+                    let next_maps = StakingMappings { committee, bonded, delegated };
 
                     // Insert the next committee into storage.
                     store.committee_store().insert(state.block_height(), next_committee)?;
@@ -2120,8 +2118,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         let height = state.block_height();
                         let written = (|| -> Result<()> {
                             let history = History::new(N::ID, store.storage_mode());
-                            history.store_mapping(height, MappingName::Delegated, &legacy_maps.delegated)?;
-                            history.store_mapping(height, MappingName::Bonded, &legacy_maps.bonded)?;
+                            history.store_mapping(height, MappingName::Delegated, &next_maps.delegated)?;
+                            history.store_mapping(height, MappingName::Bonded, &next_maps.bonded)?;
                             let metadata_mapping = Identifier::from_str("metadata")?;
                             let metadata_map = store.get_mapping_speculative(program_id, metadata_mapping)?;
                             history.store_mapping(height, MappingName::Metadata, &metadata_map)?;
@@ -2131,25 +2129,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             let withdraw_mapping = Identifier::from_str("withdraw")?;
                             let withdraw_map = store.get_mapping_speculative(program_id, withdraw_mapping)?;
                             history.store_mapping(height, MappingName::Withdraw, &withdraw_map)?;
-                            let mut rewards = staking_rewards_historical_mapping(&current_stakers, &next_stakers);
-                            if let Some(transparent) = active_transparent {
-                                rewards.retain(|address, _| !transparent.aliases.contains_key(address));
-                            }
-                            if mixed_legacy_delegation && let Some(transparent) = active_transparent {
-                                let rewards = rewards
-                                    .into_iter()
-                                    .map(|(staker, (validator, reward))| {
-                                        let validator = match transparent.aliases.get(&validator) {
-                                            Some(address) => address.to_string(),
-                                            None => validator.to_string(),
-                                        };
-                                        (staker, (validator, reward))
-                                    })
-                                    .collect::<IndexMap<_, _>>();
-                                history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
-                            } else {
-                                history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
-                            }
+                            let rewards = staking_rewards_historical_mapping(&current_stakers, &next_stakers);
+                            history.store_mapping(height, MappingName::StakingRewards, &rewards)?;
                             Ok(())
                         })();
                         if let Err(error) = written {
@@ -2160,21 +2141,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Store the finalize operations for updating the committee and bonded mapping.
                     finalize_operations.extend(&[
                         // Replace the committee mapping in storage.
-                        store.replace_mapping(program_id, committee_mapping, legacy_maps.committee)?,
+                        store.replace_mapping(program_id, committee_mapping, next_maps.committee)?,
                         // Replace the delegated mapping in storage.
-                        store.replace_mapping(program_id, delegated_mapping, legacy_maps.delegated)?,
+                        store.replace_mapping(program_id, delegated_mapping, next_maps.delegated)?,
                         // Replace the bonded mapping in storage.
-                        store.replace_mapping(program_id, bonded_mapping, legacy_maps.bonded)?,
+                        store.replace_mapping(program_id, bonded_mapping, next_maps.bonded)?,
                     ]);
-                    if let Some(mappings) = transparent_maps {
-                        let program_id = CREDITS_T_PROGRAM_ID.parse()?;
-                        finalize_operations.extend([
-                            store.replace_mapping(program_id, committee_mapping, mappings.committee)?,
-                            store.replace_mapping(program_id, delegated_mapping, mappings.delegated)?,
-                            store.replace_mapping(program_id, bonded_mapping, mappings.bonded)?,
-                        ]);
-                    }
-
                     // Set the block reward ratification flag.
                     is_block_reward_ratified = true;
                 }
@@ -2663,7 +2635,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 vec![deployment_transaction],
-                false,
+                BlockControls::default(),
             )
             .unwrap();
         assert_eq!(candidate_transactions.len(), 1);
@@ -2760,7 +2732,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -2783,15 +2755,12 @@ finalize transfer_public:
 
         let rng = &mut TestRng::fixed(240);
         let height = CurrentNetwork::CREDITS_T_STAKING_HEIGHT.context("Missing dev staking height")?;
-        let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing dev transfer height")?;
         let cap = consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, height).context("Missing committee cap")?;
         let legacy = ProgramID::credits();
-        let native = CREDITS_T_PROGRAM_ID.parse()?;
         let metadata = "metadata".parse()?;
         let committee = "committee".parse()?;
         let account = "account".parse()?;
-        let legacy_delegators: Plaintext<CurrentNetwork> = LEGACY_DELEGATOR_COUNT_KEY.parse()?;
-        let native_delegators = Plaintext::from(Literal::U8(U8::new(TRANSPARENT_DELEGATOR_COUNT_KEY)));
+        let legacy_delegators: Plaintext<CurrentNetwork> = DELEGATOR_COUNT_KEY.parse()?;
         let legacy_key = PrivateKey::<CurrentNetwork>::new(rng)?;
         let legacy_address = Address::try_from(&legacy_key)?;
         let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
@@ -2802,7 +2771,6 @@ finalize transfer_public:
         for delegation in [false, true] {
             let prepare_vm = |rng: &mut TestRng| -> Result<VM<CurrentNetwork, LedgerType>> {
                 let vm = test_helpers::sample_vm_with_genesis_block();
-                vm.initialize_credits_t_mappings(transfers)?;
                 let store = vm.finalize_store();
                 let balance = Value::from(Plaintext::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE))));
                 store.update_key_value(
@@ -2842,8 +2810,8 @@ finalize transfer_public:
                     "bond_public",
                     [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")],
                     BuiltinAction::BondPublic {
-                        validator: native_target,
-                        withdrawal: native_address,
+                        validator: BuiltinAddress::Transparent(native_target),
+                        withdrawal: BuiltinAddress::Transparent(native_address),
                         amount: MIN_DELEGATOR_STAKE,
                     },
                 )
@@ -2852,7 +2820,7 @@ finalize transfer_public:
                     "bond_validator",
                     [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()],
                     BuiltinAction::BondValidator {
-                        withdrawal: native_target,
+                        withdrawal: BuiltinAddress::Transparent(native_target),
                         amount: MIN_VALIDATOR_STAKE,
                         commission: 0,
                     },
@@ -2888,7 +2856,7 @@ finalize transfer_public:
                     vec![],
                     solutions.clone(),
                     vec![first.clone(), second.clone()],
-                    false,
+                    BlockControls::default(),
                 )?;
                 assert!(aborted.is_empty());
                 let [accepted, rejected] = confirmed.as_slice() else {
@@ -2903,35 +2871,17 @@ finalize transfer_public:
                 let transactions = confirmed.into_iter().collect();
                 assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
                 let store = vm.finalize_store();
-                let (legacy_count, native_count) = if delegation {
-                    let count = |program, key| -> Result<u32> {
-                        match store.get_value_confirmed(program, metadata, key)? {
-                            Some(Value::Plaintext(Plaintext::Literal(Literal::U32(value), _))) => Ok(*value),
-                            None => Ok(0),
-                            _ => bail!("Invalid delegator count in test state"),
-                        }
-                    };
-                    (count(legacy, &legacy_delegators)?, count(native, &native_delegators)?)
+                if delegation {
+                    let value = store.get_value_confirmed(legacy, metadata, &legacy_delegators)?;
+                    assert_eq!(value, Some(Value::from(Literal::U32(U32::new(MAX_DELEGATORS)))));
                 } else {
-                    (
-                        u32::try_from(store.get_mapping_confirmed(legacy, committee)?.len())?,
-                        u32::try_from(store.get_mapping_confirmed(native, committee)?.len())?,
-                    )
-                };
-                assert_eq!(native_count, u32::from(native_first));
-                assert_eq!(legacy_count + native_count, if delegation { MAX_DELEGATORS } else { u32::from(cap) });
-                if native_first {
-                    let error = vm
-                        .prepare_for_execution(
-                            state,
-                            store,
-                            legacy_tx.execution().context("Expected legacy execution")?,
-                        )
-                        .expect_err("The accepted native call filled the shared cap");
-                    let expected =
-                        if delegation { "exceeds the delegator limit" } else { "exceeds the committee size" };
-                    assert!(error.to_string().contains(expected), "{error}");
+                    assert_eq!(store.get_mapping_confirmed(legacy, committee)?.len(), usize::from(cap));
                 }
+                let mapping = if delegation { "bonded".parse()? } else { committee };
+                assert_eq!(
+                    store.get_value_confirmed(legacy, mapping, &transparent_staker_key(native_address))?.is_some(),
+                    native_first
+                );
             }
         }
         Ok(())
@@ -2946,9 +2896,7 @@ finalize transfer_public:
 
         let rng = &mut TestRng::fixed(1200);
         let height = CurrentNetwork::CREDITS_T_LEGACY_DELEGATION_HEIGHT.context("Missing legacy delegation height")?;
-        let transfers = CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.context("Missing transfer height")?;
         let legacy = ProgramID::credits();
-        let native = CREDITS_T_PROGRAM_ID.parse()?;
         let account = "account".parse()?;
         let bonded = "bonded".parse()?;
         let staker_key = PrivateKey::<CurrentNetwork>::new(rng)?;
@@ -2963,7 +2911,6 @@ finalize transfer_public:
 
         for delegate in [false, true] {
             let vm = test_helpers::sample_vm_with_genesis_block();
-            vm.initialize_credits_t_mappings(transfers)?;
             let store = vm.finalize_store();
             let balance = Value::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE)));
             store.update_key_value(legacy, account, legacy_staker_key.clone(), balance.clone())?;
@@ -3000,7 +2947,7 @@ finalize transfer_public:
                 body(
                     BuiltinAddress::Transparent(validator),
                     BuiltinAction::BondValidator {
-                        withdrawal: validator_withdrawal,
+                        withdrawal: BuiltinAddress::Transparent(validator_withdrawal),
                         amount: MIN_VALIDATOR_STAKE,
                         commission: 12,
                     },
@@ -3011,8 +2958,8 @@ finalize transfer_public:
             let native_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
                 body(
                     BuiltinAddress::Legacy(staker),
-                    BuiltinAction::BondLegacy {
-                        validator,
+                    BuiltinAction::BondPublic {
+                        validator: BuiltinAddress::Transparent(validator),
                         withdrawal: BuiltinAddress::Legacy(staker),
                         amount: MIN_DELEGATOR_STAKE,
                     },
@@ -3024,7 +2971,7 @@ finalize transfer_public:
             let unbond_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
                 body(
                     BuiltinAddress::Legacy(staker),
-                    BuiltinAction::UnbondLegacy { staker, amount: MIN_DELEGATOR_STAKE },
+                    BuiltinAction::UnbondPublic { staker: BuiltinAddress::Legacy(staker), amount: MIN_DELEGATOR_STAKE },
                     3,
                 )?,
                 &staker_key,
@@ -3048,7 +2995,7 @@ finalize transfer_public:
                     vec![],
                     solutions.clone(),
                     candidates,
-                    false,
+                    BlockControls::default(),
                 )?;
                 assert!(aborted.is_empty());
                 assert_eq!(confirmed.len(), candidate_count);
@@ -3067,16 +3014,8 @@ finalize transfer_public:
                 if native_first && !unbond_before_legacy {
                     let transactions = confirmed.into_iter().collect();
                     assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
-                    assert!(store.get_value_confirmed(legacy, bonded, &legacy_staker_key)?.is_none());
-                    assert!(store.get_value_confirmed(native, bonded, &native_staker_key)?.is_some());
-                    let error = vm
-                        .prepare_for_execution(
-                            state,
-                            store,
-                            legacy_tx.execution().context("Expected legacy execution")?,
-                        )
-                        .expect_err("The tagged position must exclude a normal legacy bond");
-                    assert!(error.to_string().contains("already has a native staking position"), "{error}");
+                    assert_eq!(legacy_staker_key, native_staker_key);
+                    assert!(store.get_value_confirmed(legacy, bonded, &legacy_staker_key)?.is_some());
                 }
             }
         }
@@ -3196,7 +3135,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -3217,7 +3156,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -4359,7 +4298,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -4388,7 +4327,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -4417,7 +4356,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -4450,7 +4389,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 

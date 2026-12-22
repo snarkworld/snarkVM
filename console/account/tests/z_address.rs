@@ -34,7 +34,7 @@ use snarkvm_console_network::MainnetV0;
 const ML_DSA: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
 
 #[test]
-fn v0_spend_hashes_and_view_rotation() -> Result<()> {
+fn v1_spend_hashes_and_view_rotation() -> Result<()> {
     let view = ZViewKey::from_seed(&[3; 64]);
     let public = view.public_key();
     let ml = ZAddress::from_ml_dsa_65_public_key(ML_DSA, &public, view.serial_commitment()?)?;
@@ -45,11 +45,11 @@ fn v0_spend_hashes_and_view_rotation() -> Result<()> {
     // Independent BLAKE2b-512 vectors for ACVP case 26 and the SEC 2 generator.
     assert_eq!(
         hex::encode(ml.spend_public_key()),
-        "c4205cbbcd58d932dd862c3b0f715feb392cfb3921c195f1042c65efc0942616684eb471d5cbf892eb384ee1643d111eb25409b63b2e78bdc519935bac0529ab"
+        "d3f4586506bf447a5237b39cf786d5e8c4b262ae0e81f23fb9f8504c1422b3e1f6e191c0d596607ee488581d32f8284eb3861d5d26f2564ad14b095a005a2710"
     );
     assert_eq!(
         hex::encode(p521.spend_public_key()),
-        "8418fcaea6ae72cb5f386b14cf57558a80d4ca21ad6efe90e4e9a7e544e554f83668f457a7b1ef13ba30724e47db378ca72e4de6ae84649a4f8eb378f68eb8d8"
+        "6dc7a66d1e46236ff5de1837cd95aef90343a6c37b1fc5a5c0eab77fc649425ea435e01b810db28110d7e8242d9b6a509a21bb3c7c8dcea8ecdb305844358784"
     );
     assert_eq!(ml.view_public_key(), &public);
     let new_view = ZViewKey::generate(&mut TestRng::fixed(45));
@@ -68,12 +68,16 @@ fn v0_spend_hashes_and_view_rotation() -> Result<()> {
 }
 
 #[test]
-fn v0_address_wire_and_text() -> Result<()> {
+fn v1_address_wire_and_text() -> Result<()> {
     let view = ZViewKey::from_seed(&[3; 64]);
     let address = ZAddress::from_ml_dsa_65_public_key(ML_DSA, &view.public_key(), view.serial_commitment()?)?;
+    assert_eq!(
+        hex::encode(view.serial_commitment()?),
+        "a4778d7b70e1d9ccadeff738c8f2f31dd73de2c3899214e953f06b8e1b613de29b4dda569173e3f9da641463d13b4b0c8a528b64489898ca4f553c0846824f53"
+    );
     let raw = address.to_bytes_le()?;
-    assert_eq!(raw.len(), 1346);
-    assert_eq!(raw[0], 0);
+    assert_eq!(raw.len(), 1378);
+    assert_eq!(raw[0], 1);
     assert_eq!(&raw[..65], address.identity().as_bytes());
     assert_eq!(&address.to_string()[..109], &address.identity().to_string()[..109]);
     assert_ne!(address.identity(), TAddress::from_ml_dsa_65_public_key(ML_DSA)?);
@@ -84,18 +88,18 @@ fn v0_address_wire_and_text() -> Result<()> {
     assert!(table.resolve(TAddress::from_ml_dsa_65_public_key(ML_DSA)?).is_err());
     assert_eq!(&raw[65..129], address.spend_public_key());
     assert_eq!(raw[129], 1);
-    assert_eq!(&raw[130..162], &view.serial_commitment()?);
-    assert_eq!(&raw[162..], view.public_key());
+    assert_eq!(&raw[130..194], &view.serial_commitment()?);
+    assert_eq!(&raw[194..], view.public_key());
     assert_eq!(ZAddress::from_bytes_le(&raw)?, address);
     assert_eq!(bincode::serialize(&address)?, raw);
     assert_eq!(bincode::deserialize::<ZAddress>(&raw)?, address);
     let text = address.to_string();
-    assert_eq!(text.len(), 2165);
+    assert_eq!(text.len(), 2216);
     assert!(text.starts_with("aleo1"));
-    // OpenSSL ML-KEM key generation and an independent Bech32m encoder with the v0 payload.
+    // Fixed digest of the complete v1 Bech32m text.
     assert_eq!(
         hex::encode(Sha256::digest(text.as_bytes())),
-        "1a78f0c28933b2f23fe0e9ea7978f58d7a4843f4f37a85e548b1dbf7d0206fd5"
+        "478b1edb31b6e835eb1c99b7ef8daac4807442006a8e37d32229e2106c2c42f3"
     );
     assert_eq!(text.parse::<ZAddress>()?, address);
     assert_eq!(text.to_ascii_uppercase().parse::<ZAddress>()?, address);
@@ -109,15 +113,15 @@ fn v0_address_wire_and_text() -> Result<()> {
     let mut stream = framed.as_slice();
     assert_eq!(ZAddress::read_le(&mut stream)?, address);
     assert_eq!(stream, [0xaa]);
-    for bytes in [&raw[..1345], &framed] {
+    for bytes in [&raw[..1377], &framed] {
         assert!(ZAddress::from_bytes_le(bytes).is_err());
         assert!(ZAddress::from_bytes_le_unchecked(bytes).is_err());
     }
-    for offset in [0, 1, 65, 129, 130, 162, 1345] {
+    for offset in [0, 1, 65, 129, 130, 162, 194, 1377] {
         let mut malformed = raw.clone();
         malformed[offset] ^= 0xff;
-        if offset == 162 {
-            malformed[163] = 0xff;
+        if offset == 194 {
+            malformed[195] = 0xff;
         }
         let invalid = bech32::encode::<LongBech32m>(bech32::Hrp::parse("aleo")?, &malformed)?;
         assert!(invalid.parse::<ZAddress>().is_err());
@@ -127,7 +131,7 @@ fn v0_address_wire_and_text() -> Result<()> {
     for invalid in [
         text.replacen("aleo", "Aleo", 1),
         text.replacen("aleo1q", "aleo1p", 1),
-        text[..2164].to_string(),
+        text[..2215].to_string(),
         format!("{text}q"),
         bech32::encode::<LongBech32m>(bech32::Hrp::parse("aleot")?, &raw)?,
     ] {
@@ -159,11 +163,45 @@ fn signatures_authenticate_the_encryption_commitment() -> Result<()> {
         bytes[offset + 1] ^= 1;
         let changed = IdentitySignature::from_bytes_le(&bytes)?;
         assert!(!changed.verify_program(changed.identity(), message));
-        bytes[offset] = 0;
-        assert!(IdentitySignature::from_bytes_le(&bytes).is_err());
+        for scheme in [0, 3, 127, 128, 255] {
+            bytes[0] = scheme;
+            assert!(IdentitySignature::from_bytes_le(&bytes).is_err());
+        }
         let public = IdentitySignature::sign_program(key, KemBinding::NONE, message)?;
         assert_ne!(public.identity(), signer);
         assert!(public.verify_program(public.identity(), message));
     }
+    Ok(())
+}
+
+#[test]
+fn independent_serial_keys_and_public_tags() -> Result<()> {
+    use snarkvm_console_account::{IdentitySignature, KemBinding, MlDsa65SigningKey, ZSigningKey};
+    let ml = MlDsa65SigningKey::from_seed(&[42; 32]);
+    let signer = ZSigningKey::MlDsa65(&ml);
+    let base = ZViewKey::from_seed(&[3; 64]);
+    let other = ZViewKey::from_seed(&[3; 64]).with_serial_key([4; 64]);
+    assert_eq!(base.public_key(), other.public_key());
+    assert_ne!(base.serial_commitment()?, other.serial_commitment()?);
+    assert_ne!(signer.address(&base)?.identity(), signer.address(&other)?.identity());
+    assert_eq!(KemBinding::public_only([0; 64]), KemBinding::NONE);
+    let tag = KemBinding::public_only([9; 64]);
+    assert_ne!(tag, KemBinding::NONE);
+    assert_eq!(KemBinding::from_bytes_le(tag.as_bytes())?, tag);
+    let a = IdentitySignature::sign_builtin(signer, tag, b"message")?;
+    let b = IdentitySignature::sign_builtin(signer, KemBinding::NONE, b"message")?;
+    assert_ne!(a.identity(), b.identity());
+    assert_eq!(
+        a.identity().to_string(),
+        "aleo1qyexxtwuqlz9qx5z805fqjyd8enqug27q2zlskpvnvnmhnaq0ngmhuhdm4ahaj3y3xylv6dcjy70yxfs45pvvh0stzl62qn3k2ccg6qxgh73k7"
+    );
+    assert_eq!(
+        signer.address(&other)?.identity().to_string(),
+        "aleo1qxtpld7vfs0tcncsxe6rcr7k38ssxk47m8cla6py3wfhkyv7ynzt99qml4s8wg0p68um8dzcs666qn73e7s59lcx9ucdv698z2dmleyecs07vh"
+    );
+    let mut altered = a.to_bytes_le()?;
+    altered[1953..2017].copy_from_slice(KemBinding::NONE.as_bytes());
+    let switched = IdentitySignature::from_bytes_le(&altered)?;
+    assert!(switched.verify_builtin(b.identity(), b"message").is_err());
     Ok(())
 }

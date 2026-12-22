@@ -24,6 +24,12 @@ use snarkvm_console_types::prelude::*;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ProgramOwner<N: Network> {
     Legacy(Address<N>, Signature<N>),
+    Transfer {
+        genesis: N::BlockHash,
+        previous: Address<N>,
+        signature: Signature<N>,
+        successor: TAddress,
+    },
     Identity {
         genesis: N::BlockHash,
         signature: IdentitySignature,
@@ -51,6 +57,7 @@ impl<N: Network> ProgramOwner<N> {
     pub fn identity_owner(&self) -> Option<TAddress> {
         match self {
             Self::Identity { signature, .. } => Some(signature.identity()),
+            Self::Transfer { successor, .. } => Some(*successor),
             _ => None,
         }
     }
@@ -59,6 +66,7 @@ impl<N: Network> ProgramOwner<N> {
         match self {
             Self::Legacy(address, _) => crate::Literal::Address(*address),
             Self::Identity { signature, .. } => crate::Literal::Transparent(signature.identity()),
+            Self::Transfer { successor, .. } => crate::Literal::Transparent(*successor),
         }
     }
 
@@ -83,7 +91,7 @@ impl<N: Network> ProgramOwner<N> {
         deployment_id: Field<N>,
         rng: &mut R,
     ) -> Result<Self> {
-        ensure!(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), "Identity owners are disabled");
+        ensure!(N::IDENTITY_SIGNATURE_HEIGHT.is_some(), "Identity-signed deployments are inactive");
         let address = previous.map(Address::try_from).transpose()?;
         let message = Self::transcript(genesis, deployment_id, address)?;
         let signature = IdentitySignature::sign_deployment(key, kem, &message)?;
@@ -91,15 +99,54 @@ impl<N: Network> ProgramOwner<N> {
         Ok(Self::Identity { genesis, signature, previous: address.zip(approval) })
     }
 
+    fn transfer_message(
+        genesis: N::BlockHash,
+        id: Field<N>,
+        previous: Address<N>,
+        successor: TAddress,
+    ) -> Result<Vec<u8>> {
+        let mut message = Self::transcript(genesis, id, Some(previous))?;
+        successor.write_le(&mut message)?;
+        Ok(message)
+    }
+
+    /// The current administrator signs the upgrade naming the next administrator.
+    pub fn transfer<R: Rng + CryptoRng>(
+        key: &PrivateKey<N>,
+        successor: TAddress,
+        genesis: N::BlockHash,
+        deployment_id: Field<N>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        ensure!(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), "Identity owners are disabled");
+        let previous = Address::try_from(key)?;
+        let signature = key.sign_bytes(&Self::transfer_message(genesis, deployment_id, previous, successor)?, rng)?;
+        Ok(Self::Transfer { genesis, previous, signature, successor })
+    }
+
+    fn is_enabled(&self) -> bool {
+        match self {
+            Self::Legacy(..) => true,
+            Self::Transfer { .. } => N::CREDITS_T_ACTIVATION_HEIGHT.is_some(),
+            Self::Identity { .. } => N::IDENTITY_SIGNATURE_HEIGHT.is_some(),
+        }
+    }
+
     pub fn verify(&self, deployment_id: Field<N>) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
         match self {
             Self::Legacy(address, sig) => sig.verify(address, &[deployment_id]),
+            Self::Transfer { genesis, previous, signature, successor } => {
+                Self::transfer_message(*genesis, deployment_id, *previous, *successor)
+                    .is_ok_and(|msg| signature.verify_bytes(previous, &msg))
+            }
             Self::Identity { genesis, signature, previous } => {
-                N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-                    && Self::transcript(*genesis, deployment_id, previous.map(|(a, _)| a)).is_ok_and(|bytes| {
-                        signature.verify_deployment(&bytes)
-                            && previous.as_ref().is_none_or(|(a, s)| s.verify_bytes(a, &bytes))
-                    })
+                Self::transcript(*genesis, deployment_id, previous.map(|(a, _)| a)).is_ok_and(|bytes| {
+                    signature.verify_deployment(&bytes)
+                        && previous.as_ref().is_none_or(|(a, s)| s.verify_bytes(a, &bytes))
+                })
             }
         }
     }
@@ -142,13 +189,33 @@ pub(crate) mod test_helpers {
         let ec = P521SigningKey::from_slice(&[3; 65])?;
         let id = Field::from_u64(45);
         for signer in [ZSigningKey::MlDsa65(&ml), ZSigningKey::P521(&ec)] {
+            let target = TAddress::from_signer(signer, KemBinding::NONE);
+            let transfer = ProgramOwner::transfer(&prior, target, Default::default(), id, rng);
+            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+                assert!(transfer.is_err());
+                continue;
+            }
+            let transfer = transfer?;
+            assert!(transfer.verify(id));
+            assert!(!transfer.verify(Field::from_u64(46)));
+            assert_eq!(transfer, ProgramOwner::from_bytes_le(&transfer.to_bytes_le()?)?);
+            assert_eq!(transfer, serde_json::from_str(&transfer.to_string())?);
+            let mut other = transfer;
+            if let ProgramOwner::Transfer { successor, .. } = &mut other {
+                *successor = TAddress::from_signer(
+                    ZSigningKey::MlDsa65(&MlDsa65SigningKey::from_seed(&[11; 32])),
+                    KemBinding::NONE,
+                );
+            }
+            assert!(!other.verify(id));
             let owner =
                 ProgramOwner::authorize_identity(Some(&prior), signer, KemBinding::NONE, Default::default(), id, rng);
-            if CurrentNetwork::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+            if CurrentNetwork::IDENTITY_SIGNATURE_HEIGHT.is_none() {
                 assert!(owner.is_err());
                 continue;
             }
             let owner = owner?;
+            assert_eq!(owner.identity_owner(), Some(target));
             assert!(owner.verify(id));
             assert!(!owner.verify(Field::from_u64(46)));
             let mut bytes = owner.to_bytes_le()?;
@@ -170,6 +237,32 @@ pub(crate) mod test_helpers {
             let stripped: ProgramOwner<CurrentNetwork> = serde_json::from_value(json)?;
             assert!(!stripped.verify(id));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_inactive_identity_deployment_signature() -> Result<()> {
+        use snarkvm_console_account::MlDsa65SigningKey;
+        if CurrentNetwork::IDENTITY_SIGNATURE_HEIGHT.is_some() {
+            return Ok(());
+        }
+        let mut rng = TestRng::fixed(4055);
+        let key = MlDsa65SigningKey::from_seed(&[5; 32]);
+        let signer = ZSigningKey::MlDsa65(&key);
+        let genesis = Default::default();
+        let id = Field::from_u64(45);
+        type Owner = ProgramOwner<CurrentNetwork>;
+        assert!(Owner::authorize_identity(None, signer, KemBinding::NONE, genesis, id, &mut rng).is_err());
+        let message = Owner::transcript(genesis, id, None)?;
+        let signature = IdentitySignature::sign_deployment(signer, KemBinding::NONE, &message)?;
+        let json = serde_json::json!({"genesis": genesis, "identity_signature": signature.to_string()});
+        let bytes = [vec![2], genesis.to_bytes_le()?, signature.to_bytes_le()?, vec![0]].concat();
+        let owner = Owner::Identity { genesis, signature, previous: None };
+        assert!(!owner.verify(id));
+        assert!(owner.to_bytes_le().is_err());
+        assert!(serde_json::to_value(&owner).is_err());
+        assert!(Owner::from_bytes_le(&bytes).is_err());
+        assert!(serde_json::from_value::<Owner>(json).is_err());
         Ok(())
     }
 

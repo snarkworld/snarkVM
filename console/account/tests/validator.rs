@@ -16,6 +16,7 @@
 use snarkvm_console_account::{
     Address,
     Field,
+    KemBinding,
     MlDsa65SigningKey,
     P521SigningKey,
     PrivateKey,
@@ -24,6 +25,8 @@ use snarkvm_console_account::{
     ValidatorSignature,
     ValidatorSigningContext,
     ValidatorSigningKey,
+    ZSigningKey,
+    ZViewKey,
 };
 use snarkvm_console_network::{MainnetV0, TestnetV0, prelude::*};
 
@@ -41,18 +44,9 @@ fn legacy_uses_the_existing_field_and_peer_binding_messages() -> Result<()> {
     let signer = ValidatorSigningKey::Legacy(key);
     let identity = ValidatorIdentity::Legacy(Address::try_from(&key)?);
     assert_eq!(signer.identity()?, identity);
-    let genesis = Field::<N>::from_u64(17).into();
     let batch_id = Field::from_u64(19);
-    let committee_id = Field::from_u64(23);
-    let author =
-        ValidatorSigningContext::BatchAuthor { genesis, committee_id, round: 33, batch_id, batch_preimage: b"header" };
-    let endorsement = ValidatorSigningContext::BatchEndorsement {
-        genesis,
-        committee_id,
-        round: 33,
-        batch_id,
-        batch_preimage: b"header",
-    };
+    let author = ValidatorSigningContext::BatchAuthor { batch_id };
+    let endorsement = ValidatorSigningContext::BatchEndorsement { batch_id };
     let expected = key.sign(&[batch_id], &mut TestRng::fixed(2))?;
     for role in [author, endorsement] {
         let signature = signer.sign(&role, &mut TestRng::fixed(2))?;
@@ -62,34 +56,28 @@ fn legacy_uses_the_existing_field_and_peer_binding_messages() -> Result<()> {
     }
 
     let binding = b"authenticated peer transcript";
-    let peer = ValidatorSigningContext::PeerAuth { genesis, binding };
+    let peer = ValidatorSigningContext::PeerAuth { binding };
     let signature = signer.sign(&peer, &mut TestRng::fixed(3))?;
     assert_eq!(signature.as_legacy(), Some(&key.sign_bytes(binding, &mut TestRng::fixed(3))?));
     signature.verify_for(&identity, &peer)?;
-    assert!(
-        signature.verify(&ValidatorSigningContext::PeerAuth { genesis, binding: b"different transcript" }).is_err()
-    );
+    assert!(signature.verify(&ValidatorSigningContext::PeerAuth { binding: b"different transcript" }).is_err());
     Ok(())
 }
 
 #[test]
-fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> Result<()> {
+fn transparent_signatures_bind_role_key_and_batch_id() -> Result<()> {
     use ValidatorSigningContext::{BatchAuthor, BatchEndorsement, PeerAuth};
-    let genesis = Field::<N>::from_u64(42).into();
-    let other_genesis = Field::<N>::from_u64(43).into();
-    let committee_id = Field::from_u64(47);
-    let round = 30;
     let batch_id = Field::from_u64(49);
-    let batch_preimage = b"author,round,timestamp,committee,transmissions,parents";
-    let author = BatchAuthor { genesis, committee_id, round, batch_id, batch_preimage };
-    let endorsement = BatchEndorsement { genesis, committee_id, round, batch_id, batch_preimage };
+    let author = BatchAuthor { batch_id };
+    let endorsement = BatchEndorsement { batch_id };
     let binding = b"transport transcript";
-    let peer = PeerAuth { genesis, binding };
-    let p521 = ValidatorSigningKey::<N>::P521(p521_key(1)?);
-    let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[73; 32])));
-    let mismatched_p521 = ValidatorSigningKey::<N>::P521(p521_key(2)?).identity()?;
+    let peer = PeerAuth { binding };
+    let p521 = ValidatorSigningKey::<N>::P521(p521_key(1)?, KemBinding::NONE);
+    let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[73; 32])), KemBinding::NONE);
+    let mismatched_p521 = ValidatorSigningKey::<N>::P521(p521_key(2)?, KemBinding::NONE).identity()?;
     let mismatched_ml_dsa =
-        ValidatorSigningKey::<N>::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[74; 32]))).identity()?;
+        ValidatorSigningKey::<N>::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[74; 32])), KemBinding::NONE)
+            .identity()?;
     let rng = &mut TestRng::fixed(40);
     if N::CREDITS_T_STAKING_HEIGHT.is_none() {
         assert!(p521.sign(&author, rng).is_err());
@@ -104,7 +92,7 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
         return Ok(());
     }
 
-    for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 233), (ml_dsa, mismatched_ml_dsa, 1, 5295)] {
+    for (signer, wrong_key, tag, size) in [(p521, mismatched_p521, 2, 264), (ml_dsa, mismatched_ml_dsa, 1, 5326)] {
         let identity = signer.identity()?;
         let author_sig = signer.sign(&author, rng)?;
         let endorsement_sig = signer.sign(&endorsement, rng)?;
@@ -112,7 +100,11 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
         for (signature, context) in [(&author_sig, &author), (&endorsement_sig, &endorsement), (&peer_sig, &peer)] {
             signature.verify_for(&identity, context)?;
             assert!(signature.verify_for(&wrong_key, context).is_err());
-            assert!(signature.verify_for(&ValidatorIdentity::Legacy(identity.committee_address()?), context).is_err());
+            assert!(
+                signature
+                    .verify_for(&ValidatorSigningKey::<N>::Legacy(PrivateKey::new(rng)?).identity()?, context)
+                    .is_err()
+            );
             assert_eq!(signature.verify(context)?, identity);
             let bytes = signature.to_bytes_le()?;
             assert_eq!((bytes[0], bytes.len()), (tag, size));
@@ -131,35 +123,39 @@ fn transparent_signatures_bind_role_key_chain_and_the_full_unsigned_batch() -> R
         assert_ne!(substituted.identity()?, identity);
         assert!(substituted.verify(&author).is_err());
 
-        for tampered in [
-            BatchAuthor { genesis: other_genesis, committee_id, round, batch_id, batch_preimage },
-            BatchAuthor { genesis, committee_id: Field::from_u64(53), round, batch_id, batch_preimage },
-            BatchAuthor { genesis, committee_id, round: round + 1, batch_id, batch_preimage },
-            BatchAuthor { genesis, committee_id, round, batch_id: Field::from_u64(59), batch_preimage },
-            BatchAuthor {
-                genesis,
-                committee_id,
-                round,
-                batch_id,
-                batch_preimage: b"changed unsigned body and same batch ID",
-            },
-            BatchAuthor { genesis, committee_id, round, batch_id, batch_preimage: b"" },
-        ] {
-            assert!(author_sig.verify(&tampered).is_err());
-        }
-        assert!(peer_sig.verify(&PeerAuth { genesis: other_genesis, binding }).is_err());
-        assert!(peer_sig.verify(&PeerAuth { genesis, binding: b"different transport transcript" }).is_err());
-
+        assert!(author_sig.verify(&BatchAuthor { batch_id: Field::from_u64(59) }).is_err());
+        assert!(peer_sig.verify(&ValidatorSigningContext::P2pPeer { binding }).is_err());
+        assert!(peer_sig.verify(&PeerAuth { binding: b"different transport transcript" }).is_err());
         let other_network_sig = ValidatorSignature::<MainnetV0>::from_bytes_le(&author_sig.to_bytes_le()?)?;
-        let same_fields = ValidatorSigningContext::BatchAuthor {
-            genesis: Field::<MainnetV0>::from_u64(42).into(),
-            committee_id: Field::from_u64(47),
-            round,
-            batch_id: Field::from_u64(49),
-            batch_preimage,
-        };
-        assert!(other_network_sig.verify(&same_fields).is_err());
+        other_network_sig.verify(&ValidatorSigningContext::BatchAuthor { batch_id: Field::from_u64(49) })?;
     }
+    Ok(())
+}
+
+#[test]
+fn validator_receiving_identity_survives_restart() -> Result<()> {
+    if N::CREDITS_T_STAKING_HEIGHT.is_none() {
+        return Ok(());
+    }
+    let rng = &mut TestRng::fixed(4055);
+    let view = ZViewKey::generate(rng);
+    let signing = MlDsa65SigningKey::from_seed(&[82; 32]);
+    let destination = ZSigningKey::MlDsa65(&signing).address(&view)?;
+    let binding = destination.kem_binding();
+    let signer = |kem| ValidatorSigningKey::<N>::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[82; 32])), kem);
+    let expected = ValidatorIdentity::<N>::Transparent(destination.identity());
+    let context = ValidatorSigningContext::PeerAuth { binding: b"session" };
+    let signature = signer(binding).sign(&context, rng)?;
+    assert_eq!(ValidatorIdentity::<N>::from_bytes_le(&expected.to_bytes_le()?)?, expected);
+    assert!(ValidatorIdentity::<N>::from_bytes_le(&[2; 66]).is_err());
+    let mut trailing = expected.to_bytes_le()?;
+    trailing.push(0);
+    assert!(ValidatorIdentity::<N>::from_bytes_le(&trailing).is_err());
+    let restored = signer(KemBinding::from_bytes_le(&binding.to_bytes_le()?)?);
+    assert_eq!(restored.identity()?, expected);
+    signature.verify_for(&restored.identity()?, &context)?;
+    assert!(signature.verify_for(&signer(KemBinding::NONE).identity()?, &context).is_err());
+    assert!(signature.verify_for(&signer(KemBinding::ml_kem_768([8; 64])).identity()?, &context).is_err());
     Ok(())
 }
 
@@ -168,10 +164,9 @@ fn transparent_validator_envelopes_reject_noncanonical_encodings() -> Result<()>
     if N::CREDITS_T_STAKING_HEIGHT.is_none() {
         return Ok(());
     }
-    let peer: ValidatorSigningContext<'_, N> =
-        ValidatorSigningContext::PeerAuth { genesis: Field::<N>::from_u64(61).into(), binding: b"transcript" };
+    let peer: ValidatorSigningContext<'_, N> = ValidatorSigningContext::PeerAuth { binding: b"transcript" };
     let rng = &mut TestRng::fixed(41);
-    let p521 = ValidatorSigningKey::P521(p521_key(1)?).sign(&peer, rng)?;
+    let p521 = ValidatorSigningKey::P521(p521_key(1)?, KemBinding::NONE).sign(&peer, rng)?;
     let mut bytes = p521.to_bytes_le()?;
     bytes[1] = 4;
     assert!(ValidatorSignature::<N>::from_bytes_le(&bytes).is_err());
@@ -182,10 +177,14 @@ fn transparent_validator_envelopes_reject_noncanonical_encodings() -> Result<()>
     let high_s = hex::decode(
         "016ed99f60c9ada88cf712d738a2f9a193c8ae290bdd460b919d5e9ec1a31e145488f8c3951c8b0f65488aa5d4662e8ce53feb7113a81c2a4afe9c0286d327d8de07",
     )?;
-    bytes[167..].copy_from_slice(&high_s);
-    assert!(ValidatorSignature::<N>::from_bytes_le(&bytes).unwrap_err().to_string().contains("low-s"));
+    let s_offset = bytes.len() - high_s.len();
+    bytes[s_offset..].copy_from_slice(&high_s);
+    let other = ValidatorSignature::<N>::from_bytes_le(&bytes)?;
+    assert_eq!(other.to_bytes_le()?, bytes);
+    assert!(other.verify(&peer).is_err());
 
-    let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[75; 32]))).sign(&peer, rng)?;
+    let ml_dsa = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[75; 32])), KemBinding::NONE)
+        .sign(&peer, rng)?;
     let mut bytes = ml_dsa.to_bytes_le()?;
     *bytes.last_mut().unwrap() = u8::MAX;
     assert!(ValidatorSignature::<N>::from_bytes_le(&bytes).is_err());

@@ -29,8 +29,6 @@ pub struct ZTransfer<N: Network> {
     withdrawal: u64,
     root: Field<N>,
     nullifier: Field<N>,
-    serial_commitment: Field<N>,
-    ek_hash: [u8; 32],
     outputs: Vec<ZRecord<N>>,
     proof: Vec<u8>,
 }
@@ -145,14 +143,10 @@ impl<N: Network> ZTransfer<N> {
             outputs.push(record);
             openings.push(opening);
         }
-        let (serial_commitment, ek_hash) = match input {
-            Some(input) => (input.opening.serial_commitment()?, input.opening.ek_hash),
-            None => (Field::zero(), [0; 32]),
-        };
-        let mut transfer =
-            Self { deposit, withdrawal, root, nullifier, serial_commitment, ek_hash, outputs, proof: Vec::new() };
+        let binding = input.map_or(KemBinding::NONE, |input| input.opening.binding);
+        let mut transfer = Self { deposit, withdrawal, root, nullifier, outputs, proof: Vec::new() };
         transfer.validate_shape()?;
-        transfer.proof = transfer.statement(owner)?.prove(input, &openings, rng)?.to_bytes_le()?;
+        transfer.proof = transfer.statement(owner, binding)?.prove(input, &openings, rng)?.to_bytes_le()?;
         Ok(transfer)
     }
 
@@ -166,10 +160,6 @@ impl<N: Network> ZTransfer<N> {
             matches!((self.deposit, self.withdrawal, self.outputs.len()), (1.., 0, 1) | (0, 0, 1..=2) | (0, 1.., 0)),
             "Invalid Z flows"
         );
-        ensure!(
-            self.serial_commitment.is_zero() == (self.deposit != 0) && (self.deposit == 0 || self.ek_hash == [0; 32]),
-            "Invalid serial-key disclosure"
-        );
         ensure!(self.outputs.iter().all(|r| !r.commitment.is_zero()), "Empty Z commitment");
         ensure!(
             self.outputs.len() < 2 || self.outputs[0].commitment != self.outputs[1].commitment,
@@ -178,11 +168,11 @@ impl<N: Network> ZTransfer<N> {
         Ok(())
     }
 
-    fn statement(&self, owner: Field<N>) -> Result<ZStatement<N>> {
+    fn statement(&self, owner: Field<N>, binding: KemBinding) -> Result<ZStatement<N>> {
         ZStatement::new(
             self.root,
             self.nullifier,
-            self.serial_commitment,
+            binding,
             if self.deposit > 0 { Field::zero() } else { owner },
             self.deposit,
             self.withdrawal,
@@ -256,24 +246,16 @@ impl<N: Network> SignedBuiltin<N> {
         let BuiltinAddress::Transparent(identity) = self.body.signer else {
             bail!("Z transfers require a transparent signer")
         };
-        if z.deposit == 0 {
-            let BuiltinAuthorization::Transparent(signature) = &self.authorization else {
-                bail!("Missing spending signature")
-            };
-            let serial =
-                z.serial_commitment.to_bytes_le()?.try_into().map_err(|_| anyhow!("Invalid serial commitment"))?;
-            ensure!(
-                signature.kem_binding() == KemBinding::from_receiving_keys(z.ek_hash, serial)?,
-                "Incorrect receiving keys for spend"
-            );
-        }
+        let BuiltinAuthorization::Transparent(signature) = &self.authorization else {
+            bail!("Missing spending signature")
+        };
         let owner = N::hash_bhp1024(&identity.as_bytes().to_bits_le())?;
         let mut bytes = z.proof.as_slice();
         // The proof encoding starts with a version, a circuit count and one instance count.
         ensure!(bytes.starts_with(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), "Invalid Z proof header");
         let proof = Proof::<N>::read_le(&mut bytes)?;
         ensure!(bytes.is_empty() && proof.to_bytes_le()? == z.proof, "Noncanonical Z proof");
-        z.statement(owner)?.verify(&proof)
+        z.statement(owner, signature.kem_binding())?.verify(&proof)
     }
 }
 
@@ -283,10 +265,6 @@ impl<N: Network> ToBytes for ZTransfer<N> {
         self.withdrawal.write_le(&mut writer)?;
         self.root.write_le(&mut writer)?;
         self.nullifier.write_le(&mut writer)?;
-        if self.deposit == 0 {
-            self.serial_commitment.write_le(&mut writer)?;
-            writer.write_all(&self.ek_hash)?;
-        }
         u8::try_from(self.outputs.len()).map_err(error)?.write_le(&mut writer)?;
         for output in &self.outputs {
             writer.write_all(output.kem.as_slice())?;
@@ -306,11 +284,6 @@ impl<N: Network> FromBytes for ZTransfer<N> {
         let withdrawal = u64::read_le(&mut reader)?;
         let root = Field::read_le(&mut reader)?;
         let nullifier = Field::read_le(&mut reader)?;
-        let (serial_commitment, ek_hash) = if deposit == 0 {
-            (Field::read_le(&mut reader)?, <[u8; 32]>::read_le(&mut reader)?)
-        } else {
-            (Field::zero(), [0; 32])
-        };
         let count = u8::read_le(&mut reader)?;
         if count > 2 {
             return Err(error("Too many Z outputs"));
@@ -324,7 +297,7 @@ impl<N: Network> FromBytes for ZTransfer<N> {
         }
         let mut proof = vec![0; ZStatement::<N>::proof_size().map_err(error)?];
         reader.read_exact(&mut proof)?;
-        let transfer = Self { deposit, withdrawal, root, nullifier, serial_commitment, ek_hash, outputs, proof };
+        let transfer = Self { deposit, withdrawal, root, nullifier, outputs, proof };
         transfer.validate_shape().map_err(error)?;
         Ok(transfer)
     }
@@ -375,12 +348,11 @@ mod tests {
         let sign =
             |z: ZTransfer<N>| z.sign(genesis, Default::default(), 500, 0, [3; 32], signer, address.kem_binding());
         assert!(payment.clone().sign(genesis, Default::default(), 500, 0, [3; 32], signer, KemBinding::NONE).is_err());
-        let mut substituted = payment.clone();
-        substituted.ek_hash[0] ^= 1;
-        assert!(sign(substituted).is_err());
-        let mut substituted = payment.clone();
-        substituted.serial_commitment += Field::one();
-        assert!(sign(substituted).is_err());
+        let alternate = ZViewKey::from_seed(&[37; 64]);
+        let other = signer.address(&alternate)?;
+        assert!(
+            payment.clone().sign(genesis, Default::default(), 500, 0, [3; 32], signer, other.kem_binding()).is_err()
+        );
         let valid = sign(payment.clone())?;
         valid.verify()?;
         let mut encoded = valid.to_bytes_le()?;

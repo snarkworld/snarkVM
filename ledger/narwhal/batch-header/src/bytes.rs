@@ -70,7 +70,14 @@ impl<N: Network> BatchHeader<N> {
         // Read the batch ID.
         let batch_id = Field::read_le(&mut reader)?;
         // Read the author.
-        let author = Address::read_le(&mut reader)?;
+        let author = if genesis.is_some() {
+            match ValidatorIdentity::read_le(&mut reader)? {
+                author @ ValidatorIdentity::Transparent(_) => author,
+                _ => return Err(error("Expected a new identity in a version 2 batch header")),
+            }
+        } else {
+            ValidatorIdentity::Legacy(Address::read_le(&mut reader)?)
+        };
         // Read the round number.
         let round = u64::read_le(&mut reader)?;
         // Read the timestamp.
@@ -134,6 +141,7 @@ impl<N: Network> BatchHeader<N> {
             )
             .map_err(io_error)?
         } else {
+            let author = author.legacy().map_err(io_error)?;
             let signature = Signature::read_le_with_cache(&mut reader, unchecked, cache)?;
             if unchecked {
                 Self::from_unchecked(
@@ -208,7 +216,10 @@ impl<N: Network> ToBytes for BatchHeader<N> {
         // Write the batch ID.
         self.batch_id.write_le(&mut writer)?;
         // Write the author.
-        self.author.write_le(&mut writer)?;
+        match self.author {
+            ValidatorIdentity::Legacy(a) => a.write_le(&mut writer)?,
+            ValidatorIdentity::Transparent(_) => self.author.write_le(&mut writer)?,
+        }
         // Write the round number.
         self.round.write_le(&mut writer)?;
         // Write the timestamp.

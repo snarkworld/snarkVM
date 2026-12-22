@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use console::account::{ValidatorIdentity, ValidatorSignature};
 use serde_json::{Map, Value, json};
 
 /// Tracks duplicate fields in the receipt, transaction, built-in envelope, and built-in body.
@@ -33,6 +34,7 @@ enum TransactionObject {
     Transaction,
     Builtin,
     Body,
+    Vote,
 }
 
 impl<'de> Deserialize<'de> for TransactionJson {
@@ -64,12 +66,21 @@ impl<'de> Visitor<'de> for TransactionObject {
                 (Self::Receipt, "transaction") => Some(Self::Transaction),
                 (Self::Transaction, "builtin") => Some(Self::Builtin),
                 (Self::Builtin, "body") => Some(Self::Body),
+                (Self::Body, "vote") => Some(Self::Vote),
                 _ => None,
             };
             let value = if let Some(nested) = nested {
                 let field = map.next_value_seed(nested)?;
                 duplicate = duplicate.or(field.duplicate);
                 field.value
+            } else if matches!(self, Self::Body) && key == "signatures" {
+                let entries = map.next_value::<Vec<TransactionJson>>()?;
+                let mut signatures = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    duplicate = duplicate.or(entry.duplicate);
+                    signatures.push(entry.value);
+                }
+                Value::Array(signatures)
             } else {
                 map.next_value()?
             };
@@ -126,36 +137,46 @@ impl<N: Network> SignedBuiltin<N> {
             "signer": body.signer.canonical_string(),
         });
         match body.action {
+            BuiltinAction::ProtocolVote(ref vote) => {
+                let ProofSwitchVote { network_id, system, action, nonce, expires } = vote.vote;
+                fields["vote"] = json!({"network_id":network_id,"system":system.name(),"action":action,"nonce":nonce,"expires":expires});
+                fields["signatures"] = vote
+                    .entries
+                    .iter()
+                    .map(|(address, sig)| match sig {
+                        ValidatorSignature::Legacy(s) => json!({"kind":0,"address":address,"signature":s}),
+                        ValidatorSignature::Transparent(s) => {
+                            json!({"kind":1,"address":address,"signature":s.to_string()})
+                        }
+                    })
+                    .collect();
+            }
             BuiltinAction::Transfer { recipient, amount } => {
                 fields["recipient"] = json!(recipient.canonical_string());
                 fields["amount"] = json!(amount);
             }
             BuiltinAction::BondValidator { withdrawal, amount, commission } => {
-                fields["withdrawal"] = json!(withdrawal);
+                fields["withdrawal"] = json!(withdrawal.canonical_string());
                 fields["amount"] = json!(amount);
                 fields["commission"] = json!(commission);
             }
-            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
-                fields["validator"] = json!(validator);
-                fields["withdrawal"] = json!(withdrawal);
-                fields["amount"] = json!(amount);
-            }
-            BuiltinAction::UnbondPublic { staker, amount } => {
-                fields["staker"] = json!(staker);
-                fields["amount"] = json!(amount);
-            }
-            BuiltinAction::ClaimUnbondPublic { staker } => fields["staker"] = json!(staker),
             BuiltinAction::SetValidatorState { is_open } => fields["is_open"] = json!(is_open),
-            BuiltinAction::BondLegacy { validator, withdrawal, amount } => {
-                fields["validator"] = json!(validator);
+            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+                fields["validator"] = json!(validator.canonical_string());
                 fields["withdrawal"] = json!(withdrawal.canonical_string());
                 fields["amount"] = json!(amount);
             }
-            BuiltinAction::UnbondLegacy { staker, amount } => {
-                fields["staker"] = json!(staker);
+            BuiltinAction::UnbondPublic { staker, amount } => {
+                fields["staker"] = json!(staker.canonical_string());
                 fields["amount"] = json!(amount);
             }
-            BuiltinAction::ClaimLegacy { staker } => fields["staker"] = json!(staker),
+            BuiltinAction::ClaimUnbondPublic { staker } => fields["staker"] = json!(staker.canonical_string()),
+            BuiltinAction::PublicCall { digest, length, compute } => {
+                fields["digest"] = json!(digest);
+                fields["length"] = json!(length);
+                fields["compute"] = json!(compute);
+                fields["payload"] = json!(self.public_call().ok_or_else(|| anyhow!("Missing public call"))?.encode()?);
+            }
             BuiltinAction::ZTransfer { digest, length } => {
                 fields["digest"] = json!(digest);
                 fields["length"] = json!(length);
@@ -176,10 +197,14 @@ impl<N: Network> SignedBuiltin<N> {
         } else {
             None
         };
+        let public_call = if function == "public_call" {
+            let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut fields, "payload")?;
+            Some(Box::new(PublicCall::decode(&bytes).map_err(de::Error::custom)?))
+        } else {
+            None
+        };
         let action = BuiltinAction::from_json::<D>(&function, &mut fields)?;
-        if !matches!(action, BuiltinAction::Transfer { .. }) {
-            check_fields::<D::Error>(&value, |field| matches!(field, "body" | "authorization"))?;
-        }
+        check_fields::<D::Error>(&value, |field| matches!(field, "body" | "authorization"))?;
         let body = BuiltinBody {
             network: DeserializeExt::take_from_value::<D>(&mut fields, "network")?,
             genesis: DeserializeExt::take_from_value::<D>(&mut fields, "genesis")?,
@@ -200,41 +225,74 @@ impl<N: Network> SignedBuiltin<N> {
         if !reader.is_empty() {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
-        Ok(Self { body, authorization, z_transfer })
+        Ok(Self { body, authorization, z_transfer, public_call })
     }
 }
 
 impl<N: Network> BuiltinAction<N> {
     fn from_json<'de, D: Deserializer<'de>>(function: &str, fields: &mut Value) -> Result<Self, D::Error> {
-        fn t_address<'de, D: Deserializer<'de>>(fields: &mut Value, field: &str) -> Result<TAddress, D::Error> {
-            let encoded: String = DeserializeExt::take_from_value::<D>(fields, field)?;
-            let address: TAddress = encoded.parse().map_err(de::Error::custom)?;
-            if address.to_string() != encoded {
-                return Err(de::Error::custom("Noncanonical built-in t-address"));
-            }
-            Ok(address)
-        }
-
-        fn legacy_address<'de, N: Network, D: Deserializer<'de>>(
-            fields: &mut Value,
-            field: &str,
-        ) -> Result<Address<N>, D::Error> {
-            let encoded: String = DeserializeExt::take_from_value::<D>(fields, field)?;
-            let address: Address<N> = encoded.parse().map_err(de::Error::custom)?;
-            if address.to_string() != encoded {
-                return Err(de::Error::custom("Noncanonical built-in legacy address"));
-            }
-            Ok(address)
-        }
-
         let (action, arguments): (_, &[_]) = match function {
-            "transfer_in" | "transfer" | "transfer_out" => {
-                let recipient: String = DeserializeExt::take_from_value::<D>(fields, "recipient")?;
-                return Ok(Self::Transfer {
-                    recipient: BuiltinAddress::from_canonical_string(&recipient).map_err(de::Error::custom)?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                });
+            "protocol_vote" => {
+                let mut vote: Value = DeserializeExt::take_from_value::<D>(fields, "vote")?;
+                check_fields::<D::Error>(&vote, |key| {
+                    matches!(key, "network_id" | "system" | "action" | "nonce" | "expires")
+                })?;
+                let system: String = DeserializeExt::take_from_value::<D>(&mut vote, "system")?;
+                let message = ProofSwitchVote {
+                    network_id: DeserializeExt::take_from_value::<D>(&mut vote, "network_id")?,
+                    system: ProofSystem::from_name(&system).map_err(de::Error::custom)?,
+                    action: DeserializeExt::take_from_value::<D>(&mut vote, "action")?,
+                    nonce: DeserializeExt::take_from_value::<D>(&mut vote, "nonce")?,
+                    expires: DeserializeExt::take_from_value::<D>(&mut vote, "expires")?,
+                };
+                let signatures: Vec<Value> = DeserializeExt::take_from_value::<D>(fields, "signatures")?;
+                if signatures.len() > MAX_PROTOCOL_VOTE_ENTRIES {
+                    return Err(de::Error::custom("Too many vote entries"));
+                }
+                let mut entries = Vec::with_capacity(signatures.len());
+                for mut entry in signatures {
+                    check_fields::<D::Error>(&entry, |key| matches!(key, "kind" | "address" | "signature"))?;
+                    let kind: u8 = DeserializeExt::take_from_value::<D>(&mut entry, "kind")?;
+                    let address: String = DeserializeExt::take_from_value::<D>(&mut entry, "address")?;
+                    let signature: String = DeserializeExt::take_from_value::<D>(&mut entry, "signature")?;
+                    entries.push(
+                        match (kind, BuiltinAddress::from_canonical_string(&address).map_err(de::Error::custom)?) {
+                            (0, BuiltinAddress::Legacy(a)) => (
+                                ValidatorIdentity::Legacy(a),
+                                ValidatorSignature::Legacy(signature.parse().map_err(de::Error::custom)?),
+                            ),
+                            (1, BuiltinAddress::Transparent(a)) if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => (
+                                ValidatorIdentity::Transparent(a),
+                                ValidatorSignature::Transparent(signature.parse().map_err(de::Error::custom)?),
+                            ),
+                            _ => return Err(de::Error::custom("Invalid vote kind")),
+                        },
+                    );
+                }
+                (Self::ProtocolVote(Box::new(ProtocolVote::new(message, entries).map_err(de::Error::custom)?)), &[
+                    "vote",
+                    "signatures",
+                ])
             }
+            "transfer_public" => (
+                Self::Transfer {
+                    recipient: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
+                        fields,
+                        "recipient",
+                    )?)
+                    .map_err(de::Error::custom)?,
+                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
+                },
+                &["recipient", "amount"],
+            ),
+            "public_call" => (
+                Self::PublicCall {
+                    digest: DeserializeExt::take_from_value::<D>(fields, "digest")?,
+                    length: DeserializeExt::take_from_value::<D>(fields, "length")?,
+                    compute: DeserializeExt::take_from_value::<D>(fields, "compute")?,
+                },
+                &["digest", "length", "compute", "payload"],
+            ),
             "z_transfer" => (
                 Self::ZTransfer {
                     digest: DeserializeExt::take_from_value::<D>(fields, "digest")?,
@@ -244,54 +302,51 @@ impl<N: Network> BuiltinAction<N> {
             ),
             "bond_validator" => (
                 Self::BondValidator {
-                    withdrawal: t_address::<D>(fields, "withdrawal")?,
+                    withdrawal: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
+                        fields,
+                        "withdrawal",
+                    )?)
+                    .map_err(de::Error::custom)?,
                     amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
                     commission: DeserializeExt::take_from_value::<D>(fields, "commission")?,
                 },
                 &["withdrawal", "amount", "commission"],
             ),
-            "bond_public" => (
-                Self::BondPublic {
-                    validator: t_address::<D>(fields, "validator")?,
-                    withdrawal: t_address::<D>(fields, "withdrawal")?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                },
-                &["validator", "withdrawal", "amount"],
-            ),
-            "unbond_public" => (
-                Self::UnbondPublic {
-                    staker: t_address::<D>(fields, "staker")?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                },
-                &["staker", "amount"],
-            ),
-            "claim_unbond_public" => {
-                (Self::ClaimUnbondPublic { staker: t_address::<D>(fields, "staker")? }, &["staker"])
-            }
             "set_validator_state" => {
                 (Self::SetValidatorState { is_open: DeserializeExt::take_from_value::<D>(fields, "is_open")? }, &[
                     "is_open",
                 ])
             }
-            "bond_legacy" => {
+            "bond_public" => {
                 let withdrawal: String = DeserializeExt::take_from_value::<D>(fields, "withdrawal")?;
                 (
-                    Self::BondLegacy {
-                        validator: t_address::<D>(fields, "validator")?,
+                    Self::BondPublic {
+                        validator: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
+                            fields,
+                            "validator",
+                        )?)
+                        .map_err(de::Error::custom)?,
                         withdrawal: BuiltinAddress::from_canonical_string(&withdrawal).map_err(de::Error::custom)?,
                         amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
                     },
                     &["validator", "withdrawal", "amount"],
                 )
             }
-            "unbond_legacy" => (
-                Self::UnbondLegacy {
-                    staker: legacy_address::<N, D>(fields, "staker")?,
+            "unbond_public" => (
+                Self::UnbondPublic {
+                    staker: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(fields, "staker")?)
+                        .map_err(de::Error::custom)?,
                     amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
                 },
                 &["staker", "amount"],
             ),
-            "claim_legacy" => (Self::ClaimLegacy { staker: legacy_address::<N, D>(fields, "staker")? }, &["staker"]),
+            "claim_unbond_public" => (
+                Self::ClaimUnbondPublic {
+                    staker: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(fields, "staker")?)
+                        .map_err(de::Error::custom)?,
+                },
+                &["staker"],
+            ),
             _ => return Err(de::Error::custom("Invalid built-in function")),
         };
         check_fields::<D::Error>(fields, |field| {

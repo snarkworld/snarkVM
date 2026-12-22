@@ -21,7 +21,6 @@ use ml_kem::{
     KeyExport,
     ml_kem_768::{DecapsulationKey, EncapsulationKey},
 };
-use snarkvm_console_network::MainnetV0;
 use std::collections::BTreeMap;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -63,17 +62,19 @@ const ML_KEM_768: u8 = 1;
 const VIEW_KEY_BYTES: usize = 1184;
 
 /// The wallet key for decrypting incoming notes and tracking their serial numbers.
-pub struct ZViewKey(pub(crate) DecapsulationKey);
+pub struct ZViewKey(pub(crate) DecapsulationKey, Option<Zeroizing<[u8; 64]>>);
 
 impl ZViewKey {
+    pub const SERIAL_DOMAIN: &'static [u8; 16] = b"Aleo_Id_NkCommit";
+
     /// Generates an independent view key using a cryptographically secure RNG.
     pub fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Self {
-        Self(DecapsulationKey::generate_from_rng(rng))
+        Self(DecapsulationKey::generate_from_rng(rng), None)
     }
 
     /// Restores a view key from its uniformly random 64-byte FIPS 203 seed.
     pub fn from_seed(seed: &[u8; 64]) -> Self {
-        Self(DecapsulationKey::from_seed((*seed).into()))
+        Self(DecapsulationKey::from_seed((*seed).into()), None)
     }
 
     /// Exports secret backup material. Anyone with this seed can decrypt incoming records.
@@ -84,22 +85,25 @@ impl ZViewKey {
         Ok(backup)
     }
 
-    /// Derives an independent serial-number secret from the wallet backup.
-    pub(crate) fn serial_key<N: Network>(&self) -> Result<Field<N>> {
-        let mut material =
-            Blake2b512::new().chain_update(b"aleo/z/serial-key/v1").chain_update(self.to_seed()?.as_slice()).finalize();
-        let secret = Field::new(N::Field::from_bytes_le_mod_order(&material));
-        material.as_mut_slice().zeroize();
-        Ok(secret)
+    /// Selects a distinct identity sharing this encryption key. Back up the separate secret too.
+    pub fn with_serial_key(mut self, key: [u8; 64]) -> Self {
+        self.1 = Some(Zeroizing::new(key));
+        self
     }
 
-    /// Public commitment supplied to senders alongside the encryption key.
-    pub fn serial_commitment(&self) -> Result<[u8; 32]> {
-        let commitment = MainnetV0::hash_psd4(&[
-            Field::new_domain_separator(crate::ZOpening::<MainnetV0>::KEY_DOMAIN),
-            self.serial_key()?,
-        ])?;
-        commitment.to_bytes_le()?.try_into().map_err(|_| anyhow!("Invalid serial commitment"))
+    pub(crate) fn serial_key(&self) -> Result<Zeroizing<[u8; 64]>> {
+        if let Some(key) = &self.1 {
+            return Ok(key.clone());
+        }
+        let mut material =
+            Blake2b512::new().chain_update(b"aleo/z/serial-key/v1").chain_update(self.to_seed()?.as_slice()).finalize();
+        let key = Zeroizing::new(material.into());
+        material.as_mut_slice().zeroize();
+        Ok(key)
+    }
+
+    pub fn serial_commitment(&self) -> Result<[u8; 64]> {
+        Ok(crate::t_address::personalized(Self::SERIAL_DOMAIN, &[self.serial_key()?.as_slice()]))
     }
 
     /// Returns the complete FIPS 203 encapsulation key.
@@ -114,23 +118,22 @@ pub struct ZAddress {
     identity: TAddress,
     kem: KemBinding,
     spend: [u8; 64],
-    serial: [u8; 32],
-    ek_hash: [u8; 32],
+    serial: [u8; 64],
     view: [u8; VIEW_KEY_BYTES],
 }
 
 impl ZAddress {
-    pub const SIZE_IN_BYTES: usize = 65 + 64 + 1 + 32 + VIEW_KEY_BYTES;
+    pub const SIZE_IN_BYTES: usize = 65 + 64 + 1 + 64 + VIEW_KEY_BYTES;
     pub const TEXT_LENGTH: usize = 5 + (Self::SIZE_IN_BYTES * 8).div_ceil(5) + 6;
 
     /// Combines a compressed SEC1 P-521 public key with the recipient's ML-KEM-768 public key.
-    pub fn from_p521_public_key(public_key: &[u8], view: &[u8; VIEW_KEY_BYTES], serial: [u8; 32]) -> Result<Self> {
+    pub fn from_p521_public_key(public_key: &[u8], view: &[u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Result<Self> {
         parse_p521_public_key(public_key)?;
         Self::new(TAddress::spend_hash(P521, public_key), *view, serial)
     }
 
     /// Combines a FIPS 204 ML-DSA-65 public key with the recipient's ML-KEM-768 public key.
-    pub fn from_ml_dsa_65_public_key(public_key: &[u8], view: &[u8; VIEW_KEY_BYTES], serial: [u8; 32]) -> Result<Self> {
+    pub fn from_ml_dsa_65_public_key(public_key: &[u8], view: &[u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
         Self::new(TAddress::spend_hash(ML_DSA_65, public_key), *view, serial)
     }
@@ -153,22 +156,15 @@ impl ZAddress {
         Ok(())
     }
 
-    fn new(spend: [u8; 64], view: [u8; VIEW_KEY_BYTES], serial: [u8; 32]) -> Result<Self> {
-        let commitment = Field::<MainnetV0>::from_bytes_le(&serial)?;
-        ensure!(!commitment.is_zero() && commitment.to_bytes_le()? == serial, "Invalid serial commitment");
-        let ek_hash = sha3(&view)?;
-        let kem = KemBinding::from_receiving_keys(ek_hash, serial)?;
-        let address = Self { identity: TAddress::from_spend(&spend, kem), kem, spend, serial, ek_hash, view };
+    fn new(spend: [u8; 64], view: [u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Result<Self> {
+        let kem = KemBinding::from_receiving_keys(&view, serial);
+        let address = Self { identity: TAddress::from_spend(&spend, kem), kem, spend, serial, view };
         address.encapsulation_key()?;
         Ok(address)
     }
 
-    pub const fn serial_commitment(&self) -> [u8; 32] {
+    pub const fn serial_commitment(&self) -> [u8; 64] {
         self.serial
-    }
-
-    pub(crate) const fn ek_hash(&self) -> [u8; 32] {
-        self.ek_hash
     }
 
     pub(crate) fn encapsulation_key(&self) -> Result<EncapsulationKey> {
@@ -228,7 +224,7 @@ impl FromBytes for ZAddress {
         if u8::read_le(&mut reader)? != ML_KEM_768 {
             return Err(IoError::new(ErrorKind::InvalidData, "Unsupported z-address view scheme"));
         }
-        let serial = <[u8; 32]>::read_le(&mut reader)?;
+        let serial = <[u8; 64]>::read_le(&mut reader)?;
         let mut view = [0; VIEW_KEY_BYTES];
         reader.read_exact(&mut view)?;
         let address = Self::new(spend, view, serial).map_err(|err| IoError::new(ErrorKind::InvalidData, err))?;
@@ -285,15 +281,9 @@ impl DeliveryKeys {
     }
 }
 
-fn sha3(bytes: &[u8]) -> Result<[u8; 32]> {
-    Vec::<u8>::from_bits_le(&MainnetV0::hash_sha3_256(&bytes.to_bits_le())?)?
-        .try_into()
-        .map_err(|_| anyhow!("Invalid SHA3 digest"))
-}
-
 impl KemBinding {
-    /// The receiving hash commits to both the ML-KEM key digest and the serial public key.
-    pub fn from_receiving_keys(ek_hash: [u8; 32], serial: [u8; 32]) -> Result<Self> {
-        Ok(Self::ml_kem_768(sha3(&[b"aleo_receive".as_slice(), &ek_hash, &serial].concat())?))
+    /// The receiving hash commits to the serial commitment followed by the full ML-KEM key.
+    pub fn from_receiving_keys(ek: &[u8; VIEW_KEY_BYTES], serial: [u8; 64]) -> Self {
+        Self::ml_kem_768(crate::t_address::personalized(Self::RECEIVE_DOMAIN, &[&[ML_KEM_768], &serial, ek]))
     }
 }

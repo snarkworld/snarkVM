@@ -27,7 +27,7 @@ impl<N: Network> FinalizeTypes<N> {
     ) -> Result<Self> {
         // Initialize a map of registers to their types.
         let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false };
+            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
 
         // Check the commands are well-formed.
         for command in constructor.commands() {
@@ -56,7 +56,7 @@ impl<N: Network> FinalizeTypes<N> {
         view: &snarkvm_synthesizer_program::ViewCore<N>,
     ) -> Result<Self> {
         let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false };
+            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
 
         // Type-check the inputs. View inputs are guaranteed to be plaintext at construction time.
         for input in view.inputs() {
@@ -104,7 +104,7 @@ impl<N: Network> FinalizeTypes<N> {
     pub(super) fn initialize_finalize_types_from_finalize(stack: &Stack<N>, finalize: &Finalize<N>) -> Result<Self> {
         // Initialize a map of registers to their types.
         let mut finalize_types =
-            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false };
+            Self { inputs: IndexMap::new(), destinations: IndexMap::new(), uses_identities: false, public_body: false };
 
         // Initialize a list of input futures.
         let mut input_futures = Vec::new();
@@ -868,19 +868,6 @@ impl<N: Network> FinalizeTypes<N> {
         // assumption checked in code rather than relying solely on the upstream guard.
         let destination_types = match instruction {
             Instruction::CallDynamic(_) => bail!("'call.dynamic' is not allowed in finalize"),
-            Instruction::LessThan(_)
-            | Instruction::LessThanOrEqual(_)
-            | Instruction::GreaterThan(_)
-            | Instruction::GreaterThanOrEqual(_)
-                if N::CREDITS_T_ACTIVATION_HEIGHT.is_some()
-                    && operand_types.len() == 2
-                    && operand_types.iter().all(|ty| {
-                        matches!(ty, RegisterType::Plaintext(PlaintextType::Literal(LiteralType::Address)))
-                    }) =>
-            {
-                self.uses_identities = true;
-                vec![RegisterType::Plaintext(PlaintextType::Literal(LiteralType::Boolean))]
-            }
             _ => instruction.output_types(stack, &operand_types)?,
         };
 

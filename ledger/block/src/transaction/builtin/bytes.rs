@@ -65,18 +65,15 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
         let network = u16::read_le(&mut reader)?;
         let genesis = N::BlockHash::read_le(&mut reader)?;
         let function = match u8::read_le(&mut reader)? {
-            0 => BuiltinFunction::TransferIn,
-            1 => BuiltinFunction::Transfer,
-            2 => BuiltinFunction::TransferOut,
+            11 => BuiltinFunction::Transfer,
+            12 => BuiltinFunction::ProtocolVote,
             3 => BuiltinFunction::BondValidator,
             4 => BuiltinFunction::BondPublic,
             5 => BuiltinFunction::UnbondPublic,
             6 => BuiltinFunction::ClaimUnbondPublic,
             7 => BuiltinFunction::SetValidatorState,
-            8 => BuiltinFunction::BondLegacy,
-            9 => BuiltinFunction::UnbondLegacy,
-            10 => BuiltinFunction::ClaimLegacy,
-            11 => BuiltinFunction::ZTransfer,
+            240 => BuiltinFunction::ZTransfer,
+            242 => BuiltinFunction::PublicCall,
             _ => return Err(error("Invalid built-in function tag")),
         };
         let action = BuiltinAction::read_arguments(function, &mut reader)?;
@@ -108,37 +105,40 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
 impl<N: Network> BuiltinAction<N> {
     fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
+            Self::ProtocolVote(vote) => vote.write_arguments(writer),
             Self::Transfer { recipient, amount } => {
+                recipient.kind().write_le(&mut writer)?;
                 recipient.write_identity(&mut writer)?;
                 amount.write_le(writer)
             }
             Self::BondValidator { withdrawal, amount, commission } => {
-                withdrawal.write_le(&mut writer)?;
+                withdrawal.kind().write_le(&mut writer)?;
+                withdrawal.write_identity(&mut writer)?;
                 amount.write_le(&mut writer)?;
                 commission.write_le(writer)
             }
-            Self::BondPublic { validator, withdrawal, amount } => {
-                validator.write_le(&mut writer)?;
-                withdrawal.write_le(&mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::UnbondPublic { staker, amount } => {
-                staker.write_le(&mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::ClaimUnbondPublic { staker } => staker.write_le(writer),
             Self::SetValidatorState { is_open } => is_open.write_le(writer),
-            Self::BondLegacy { validator, withdrawal, amount } => {
-                validator.write_le(&mut writer)?;
+            Self::BondPublic { validator, withdrawal, amount } => {
+                validator.kind().write_le(&mut writer)?;
+                validator.write_identity(&mut writer)?;
                 withdrawal.kind().write_le(&mut writer)?;
                 withdrawal.write_identity(&mut writer)?;
                 amount.write_le(writer)
             }
-            Self::UnbondLegacy { staker, amount } => {
-                staker.write_le(&mut writer)?;
+            Self::UnbondPublic { staker, amount } => {
+                staker.kind().write_le(&mut writer)?;
+                staker.write_identity(&mut writer)?;
                 amount.write_le(writer)
             }
-            Self::ClaimLegacy { staker } => staker.write_le(writer),
+            Self::ClaimUnbondPublic { staker } => {
+                staker.kind().write_le(&mut writer)?;
+                staker.write_identity(writer)
+            }
+            Self::PublicCall { digest, length, compute } => {
+                digest.write_le(&mut writer)?;
+                length.write_le(&mut writer)?;
+                compute.write_le(writer)
+            }
             Self::ZTransfer { digest, length } => {
                 digest.write_le(&mut writer)?;
                 length.write_le(writer)
@@ -148,41 +148,37 @@ impl<N: Network> BuiltinAction<N> {
 
     fn read_arguments<R: Read>(function: BuiltinFunction, mut reader: R) -> IoResult<Self> {
         Ok(match function {
-            BuiltinFunction::TransferIn | BuiltinFunction::Transfer => Self::Transfer {
-                recipient: BuiltinAddress::Transparent(TAddress::read_le(&mut reader)?),
-                amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::TransferOut => Self::Transfer {
-                recipient: BuiltinAddress::Legacy(Address::read_le(&mut reader)?),
+            BuiltinFunction::ProtocolVote => Self::ProtocolVote(Box::new(ProtocolVote::read_arguments(reader)?)),
+            BuiltinFunction::Transfer => Self::Transfer {
+                recipient: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 amount: u64::read_le(reader)?,
             },
             BuiltinFunction::BondValidator => Self::BondValidator {
-                withdrawal: TAddress::read_le(&mut reader)?,
+                withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 amount: u64::read_le(&mut reader)?,
                 commission: u8::read_le(reader)?,
             },
-            BuiltinFunction::BondPublic => Self::BondPublic {
-                validator: TAddress::read_le(&mut reader)?,
-                withdrawal: TAddress::read_le(&mut reader)?,
-                amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::UnbondPublic => {
-                Self::UnbondPublic { staker: TAddress::read_le(&mut reader)?, amount: u64::read_le(reader)? }
-            }
-            BuiltinFunction::ClaimUnbondPublic => Self::ClaimUnbondPublic { staker: TAddress::read_le(reader)? },
             BuiltinFunction::SetValidatorState => Self::SetValidatorState { is_open: bool::read_le(reader)? },
-            BuiltinFunction::BondLegacy => Self::BondLegacy {
-                validator: TAddress::read_le(&mut reader)?,
+            BuiltinFunction::BondPublic => Self::BondPublic {
+                validator: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
                 amount: u64::read_le(reader)?,
             },
-            BuiltinFunction::UnbondLegacy => {
-                Self::UnbondLegacy { staker: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? }
-            }
+            BuiltinFunction::UnbondPublic => Self::UnbondPublic {
+                staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
+                amount: u64::read_le(reader)?,
+            },
+            BuiltinFunction::PublicCall => Self::PublicCall {
+                digest: Field::read_le(&mut reader)?,
+                length: u16::read_le(&mut reader)?,
+                compute: u64::read_le(reader)?,
+            },
             BuiltinFunction::ZTransfer => {
                 Self::ZTransfer { digest: Field::read_le(&mut reader)?, length: u16::read_le(reader)? }
             }
-            BuiltinFunction::ClaimLegacy => Self::ClaimLegacy { staker: Address::read_le(reader)? },
+            BuiltinFunction::ClaimUnbondPublic => {
+                Self::ClaimUnbondPublic { staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, reader)? }
+            }
         })
     }
 }
@@ -197,8 +193,11 @@ impl<N: Network> BuiltinAuthorization<N> {
                 }
                 Ok(Self::Legacy(Signature::read_le(reader)?))
             }
-            (tag, BuiltinAddress::Transparent(_)) => {
-                Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?))
+            (1, BuiltinAddress::Transparent(address)) => {
+                if TAddress::read_le(&mut reader)? != address {
+                    return Err(error("New authorization address does not match the signer"));
+                }
+                Ok(Self::Transparent(IdentitySignature::read_le(reader)?))
             }
             _ => Err(error("Invalid built-in authorization tag for the signer")),
         }
@@ -211,7 +210,11 @@ impl<N: Network> BuiltinAuthorization<N> {
                 address.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
-            (Self::Transparent(sig), BuiltinAddress::Transparent(_)) => sig.write_le(writer),
+            (Self::Transparent(sig), BuiltinAddress::Transparent(address)) => {
+                1u8.write_le(&mut writer)?;
+                address.write_le(&mut writer)?;
+                sig.write_le(writer)
+            }
             _ => Err(error("Built-in authorization does not match the signer")),
         }
     }
@@ -228,7 +231,14 @@ impl<N: Network> SignedBuiltin<N> {
         } else {
             None
         };
-        Ok(Self { body, authorization, z_transfer })
+        let public_call = if let BuiltinAction::PublicCall { length, .. } = body.action {
+            let mut bytes = vec![0; usize::from(length)];
+            reader.read_exact(&mut bytes)?;
+            Some(Box::new(PublicCall::decode(&bytes).map_err(error)?))
+        } else {
+            None
+        };
+        Ok(Self { body, authorization, z_transfer, public_call })
     }
 }
 
@@ -255,6 +265,10 @@ impl<N: Network> ToBytes for SignedBuiltin<N> {
         self.body.write_le(&mut writer)?;
         self.authorization.write_le(self.body.signer, &mut writer)?;
         self.check_z_payload().map_err(error)?;
+        self.check_public_call().map_err(error)?;
+        if let Some(call) = self.public_call() {
+            writer.write_all(&call.encode().map_err(error)?)?;
+        }
         if let Some(z) = self.z_transfer() {
             z.write_le(writer)?;
         }

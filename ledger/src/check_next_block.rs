@@ -394,7 +394,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 certificate.id(),
             );
             ensure!(
-                participants.insert(identity.committee_address()?),
+                participants.insert(identity),
                 "Certificate '{}' includes a duplicate validator in round {round}",
                 certificate.id(),
             );
@@ -405,7 +405,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     fn check_certificate_quorum(
         certificate: &BatchCertificate<N>,
         committee: &Committee<N>,
-        participants: &HashSet<Address<N>>,
+        participants: &HashSet<console::account::ValidatorIdentity<N>>,
     ) -> Result<()> {
         ensure!(
             committee.is_quorum_threshold_reached(participants),
@@ -429,7 +429,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 .get_committee_lookback_for_round(*round)
                 .with_context(|| format!("Failed to get committee lookback for round {round}"))?
                 .ok_or_else(|| anyhow!("No committee lookback for round {round}"))?;
-            let uses_typed_committee = !committee_lookback.t_members().is_empty();
+            let uses_typed_committee = committee_lookback.has_transparent_members();
             if uses_typed_committee {
                 let mut authors = HashSet::with_capacity(certificates.len());
                 for certificate in certificates {
@@ -525,7 +525,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 mod tests {
     use super::*;
     use console::{
-        account::{MlDsa65SigningKey, P521SigningKey, ValidatorIdentity, ValidatorSigningKey},
+        account::{MlDsa65SigningKey, P521SigningKey, ValidatorSigningKey},
         network::TestnetV0,
     };
     use indexmap::IndexSet;
@@ -544,25 +544,27 @@ mod tests {
         let mut scalar = [0u8; 66];
         scalar[65] = 99;
         let keys = [
-            ValidatorSigningKey::<N>::P521(Box::new(P521SigningKey::from_slice(&scalar)?)),
-            ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[100; 32]))),
+            ValidatorSigningKey::<N>::P521(
+                Box::new(P521SigningKey::from_slice(&scalar)?),
+                console::account::KemBinding::ml_kem_768([13; 64]),
+            ),
+            ValidatorSigningKey::MlDsa65(
+                Box::new(MlDsa65SigningKey::from_seed(&[100; 32])),
+                console::account::KemBinding::ml_kem_768([13; 64]),
+            ),
             ValidatorSigningKey::Legacy(PrivateKey::try_from(Field::from_u64(101))?),
             ValidatorSigningKey::Legacy(PrivateKey::try_from(Field::from_u64(102))?),
         ];
         let mut members = IndexMap::new();
-        let mut origins = IndexMap::new();
         for key in &keys {
-            let identity = key.identity()?;
-            let alias = identity.committee_address()?;
-            members.insert(alias, (MIN_VALIDATOR_STAKE, true, 0));
-            if let ValidatorIdentity::Transparent(origin) = identity {
-                origins.insert(alias, origin);
-            }
+            members.insert(key.identity()?, (MIN_VALIDATOR_STAKE, true, 0));
         }
-
-        let historical = Committee::new_with_t_members(200, members.clone(), origins.clone())?;
-        let later = Committee::new_with_t_members(302, members.clone(), origins)?;
-        let legacy = Committee::new(200, members)?;
+        let historical = Committee::new_typed(200, members.clone())?;
+        let later = Committee::new_typed(302, members)?;
+        let legacy = Committee::new(
+            200,
+            (0..4).map(|_| (Address::<N>::new(rng.random()), (MIN_VALIDATOR_STAKE, true, 0))).collect(),
+        )?;
         let genesis = Field::<N>::from_u64(103).into();
         let round = historical.starting_round() + Committee::<N>::COMMITTEE_LOOKBACK_RANGE + 2;
         let mut make_certificate = |committee: &Committee<N>, voters: &[ValidatorSigningKey<N>]| {

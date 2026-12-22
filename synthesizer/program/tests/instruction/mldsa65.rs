@@ -49,8 +49,17 @@ finalize run:
 
 /// Runs the opcode in the finalize scope of a program whose message has type `message_type`, and returns its output.
 fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
+    finalize_signature(message_type, &vector("valid_signature"), &vector("valid_public_key"), message)
+}
+
+fn finalize_signature(
+    message_type: &str,
+    signature: &[u8],
+    key: &[u8],
+    message: Plaintext<CurrentNetwork>,
+) -> Result<bool> {
     let stack = Stack::new(shared_process(), &program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?)?;
-    let inputs = [byte_array(&vector("valid_signature")), byte_array(&vector("valid_public_key")), message];
+    let inputs = [byte_array(signature), byte_array(key), message];
     let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
 
     let operands = (0..3).map(|locator| Operand::Register(Register::Locator(locator))).collect();
@@ -206,14 +215,19 @@ fn test_mldsa65_verify_ctx_finalize() -> Result<()> {
 }
 
 #[test]
-fn test_mldsa65_verify_ctx_verifies_t_address_transcript() -> Result<()> {
+fn test_mldsa65_verify_t_address_transcript() -> Result<()> {
     let key = MlDsa65SigningKey::from_seed(&[42; 32]);
     let public_key = key.public_key();
     let body = b"123400";
     let signature = sign_ml_dsa_65_builtin_call(&key, body)?;
 
-    assert!(finalize_with_context(&signature, &public_key, body, b"aleo/builtin/v1")?);
-    assert!(!finalize_with_context(&signature, &public_key, body, b"aleo/builtin/v2")?);
+    // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
+    let digest = hex::decode(
+        "ef92f2a75e5128445951e7460ff4dab1ebdadce87d2bedd16a5d8bf59d4c9653249644e6acfc37abb94af20be7fa9c7f00471feb319771871dd0506abdd4e19b",
+    )?;
+    assert!(finalize_signature("[u8; 64u32]", &signature, &public_key, byte_array(&digest))?);
+    assert!(!finalize_signature("[u8; 6u32]", &signature, &public_key, byte_array(body))?);
+    assert!(!finalize_with_context(&signature, &public_key, &digest, b"Aleo_Sig_BuiltIn")?);
     Ok(())
 }
 

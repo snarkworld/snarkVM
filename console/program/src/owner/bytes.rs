@@ -20,12 +20,26 @@ impl<N: Network> FromBytes for ProgramOwner<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
-        if version == 2 && N::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+        if version == 3 && N::CREDITS_T_ACTIVATION_HEIGHT.is_some() {
+            let genesis = N::BlockHash::read_le(&mut reader)?;
+            if u8::read_le(&mut reader)? != 0 {
+                return Err(error("Expected a legacy administrator"));
+            }
+            let previous = Address::read_le(&mut reader)?;
+            let signature = Signature::read_le(&mut reader)?;
+            if u8::read_le(&mut reader)? != 1 {
+                return Err(error("Expected a new administrator identity"));
+            }
+            return Ok(Self::Transfer { genesis, previous, signature, successor: TAddress::read_le(reader)? });
+        }
+        if version == 2 && N::IDENTITY_SIGNATURE_HEIGHT.is_some() {
             let genesis = N::BlockHash::read_le(&mut reader)?;
             let signature = IdentitySignature::read_le(&mut reader)?;
             let previous = match u8::read_le(&mut reader)? {
                 0 => None,
-                1 => Some((Address::read_le(&mut reader)?, Signature::read_le(&mut reader)?)),
+                1 if u8::read_le(&mut reader)? == 0 => {
+                    Some((Address::read_le(&mut reader)?, Signature::read_le(&mut reader)?))
+                }
                 _ => return Err(error("Invalid handoff flag")),
             };
             return Ok(Self::Identity { genesis, signature, previous });
@@ -48,11 +62,23 @@ impl<N: Network> FromBytes for ProgramOwner<N> {
 impl<N: Network> ToBytes for ProgramOwner<N> {
     /// Writes the program owner to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        if !self.is_enabled() {
+            return Err(error("Inactive program owner version"));
+        }
         match self {
             Self::Legacy(address, signature) => {
                 1u8.write_le(&mut writer)?;
                 address.write_le(&mut writer)?;
                 signature.write_le(&mut writer)
+            }
+            Self::Transfer { genesis, previous, signature, successor } => {
+                3u8.write_le(&mut writer)?;
+                genesis.write_le(&mut writer)?;
+                0u8.write_le(&mut writer)?;
+                previous.write_le(&mut writer)?;
+                signature.write_le(&mut writer)?;
+                1u8.write_le(&mut writer)?;
+                successor.write_le(writer)
             }
             Self::Identity { genesis, signature, previous } => {
                 2u8.write_le(&mut writer)?;
@@ -60,6 +86,7 @@ impl<N: Network> ToBytes for ProgramOwner<N> {
                 signature.write_le(&mut writer)?;
                 previous.is_some().write_le(&mut writer)?;
                 if let Some((admin, sig)) = previous {
+                    0u8.write_le(&mut writer)?;
                     admin.write_le(&mut writer)?;
                     sig.write_le(&mut writer)?;
                 }

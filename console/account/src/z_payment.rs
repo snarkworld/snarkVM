@@ -41,7 +41,6 @@ use crate::{
     ensure,
     p521_builtin_public_key,
     t_address::{
-        parse_p521_public_key,
         sign_ml_dsa_65_with_context,
         sign_p521_with_domain,
         verify_ml_dsa_65_signature,
@@ -54,7 +53,7 @@ const HEADER: usize = 1 + 2 + 32;
 const ENCAPSULATION: usize = 1088;
 const NONCE: usize = 12;
 const OUTPUT: usize = ENCAPSULATION + NONCE + 8 + 16;
-const SPEND_DOMAIN: &[u8] = b"aleo/z/spend/v0";
+const SPEND_DOMAIN: &[u8; 16] = b"Aleo_Sig_Request";
 
 /// A wallet delivery. Only the recipient's encrypted amount is carried in each output.
 pub struct ZPayment<N: Network> {
@@ -146,6 +145,7 @@ impl<N: Network> ZPayment<N> {
     /// Authenticates the recipient, chain and output position before releasing the amount.
     pub fn open<'a>(&'a self, index: u16, owner: &'a ZAddress, view: &ZViewKey) -> Result<ZNote<'a, N>> {
         ensure!(owner.view_public_key() == &view.public_key(), "Mismatched Z view key");
+        ensure!(view.serial_commitment()? == owner.serial_commitment(), "Incorrect serial key");
         let start = HEADER + usize::from(index) * OUTPUT;
         let output = self.bytes.get(start..start + OUTPUT).ok_or_else(|| anyhow!("Missing Z output"))?;
         let (kem, body) = output.split_at(ENCAPSULATION);
@@ -209,7 +209,8 @@ impl<N: Network> ZNote<'_, N> {
 
     fn intent(&self, outputs: &ZPayment<N>) -> Result<Vec<u8>> {
         ensure!(self.payment.genesis == outputs.genesis, "Unexpected Z payment chain");
-        let mut intent = Vec::with_capacity(64 + 2 + 64);
+        let mut intent = Vec::with_capacity(65 + 64 + 2 + 64);
+        intent.extend_from_slice(self.owner.identity().as_bytes());
         intent.extend_from_slice(&self.payment.id());
         self.index.write_le(&mut intent)?;
         intent.extend_from_slice(&outputs.id());
@@ -253,7 +254,7 @@ impl<N: Network> ZNote<'_, N> {
         match authorization {
             ZAuthorization::P521 { public_key, signature } => {
                 self.owner.check_p521(public_key)?;
-                verify_p521_signature(&parse_p521_public_key(public_key)?, &intent, SPEND_DOMAIN, signature)
+                verify_p521_signature(public_key, &intent, SPEND_DOMAIN, signature)
             }
             ZAuthorization::MlDsa65 { public_key, signature } => {
                 self.owner.check_ml_dsa_65(public_key)?;
@@ -268,12 +269,12 @@ pub struct ZOpening<N: Network> {
     pub owner: Field<N>,
     pub amount: u64,
     pub blind: Field<N>,
-    pub ek_hash: [u8; 32],
-    serial_key: Option<Field<N>>,
+    pub ek: Box<[u8; 1184]>,
+    pub binding: crate::KemBinding,
+    serial_key: Option<Zeroizing<[u8; 64]>>,
 }
 
 impl<N: Network> ZOpening<N> {
-    pub const KEY_DOMAIN: &'static str = "aleo/z/serial-commitment/v1";
     pub const MASK_DOMAIN: &'static str = "aleo/z/mask/v1";
     pub const NOTE_DOMAIN: &'static str = "aleo/z/note/v1";
     pub const SERIAL_DOMAIN: &'static str = "aleo/z/nullifier/v1";
@@ -288,16 +289,16 @@ impl<N: Network> ZOpening<N> {
     }
 
     /// Private witness available only after the recipient opens a note.
-    pub fn serial_key(&self) -> Result<Field<N>> {
-        self.serial_key.ok_or_else(|| anyhow!("Missing serial-number secret"))
-    }
-
-    pub fn serial_commitment(&self) -> Result<Field<N>> {
-        N::hash_psd4(&[Field::new_domain_separator(Self::KEY_DOMAIN), self.serial_key()?])
+    pub fn serial_key(&self) -> Result<&[u8; 64]> {
+        self.serial_key.as_deref().ok_or_else(|| anyhow!("Missing serial-number secret"))
     }
 
     pub fn nullifier(&self) -> Result<Field<N>> {
-        N::hash_psd4(&[Field::new_domain_separator(Self::SERIAL_DOMAIN), self.commitment()?, self.serial_key()?])
+        let mut inputs = vec![Field::new_domain_separator(Self::SERIAL_DOMAIN), self.commitment()?];
+        for limb in self.serial_key()?.chunks_exact(16) {
+            inputs.push(Field::from_u128(u128::from_le_bytes(limb.try_into()?)));
+        }
+        N::hash_psd4(&inputs)
     }
 
     fn pad(blind: Field<N>, context: Field<N>) -> Result<Field<N>> {
@@ -344,7 +345,14 @@ impl<N: Network> ZRecord<N> {
         ensure!(amount > 0, "Empty Z record");
         let (kem, mut secret) = address.encapsulation_key()?.encapsulate_with_rng(rng);
         let blind = Self::derive(genesis, address, &mut secret)?;
-        let opening = ZOpening { owner: address.owner()?, amount, blind, ek_hash: address.ek_hash(), serial_key: None };
+        let opening = ZOpening {
+            owner: address.owner()?,
+            amount,
+            blind,
+            ek: Box::new(*address.view_public_key()),
+            binding: address.kem_binding(),
+            serial_key: None,
+        };
         let mut record =
             Self { kem: Box::new(kem.into()), commitment: opening.commitment()?, encrypted: Field::zero() };
         record.encrypted = Field::from_u64(amount) + ZOpening::pad(blind, record.context()?)?;
@@ -361,10 +369,11 @@ impl<N: Network> ZRecord<N> {
             owner: address.owner()?,
             amount,
             blind,
-            ek_hash: address.ek_hash(),
+            ek: Box::new(*address.view_public_key()),
+            binding: address.kem_binding(),
             serial_key: Some(view.serial_key()?),
         };
-        ensure!(opening.serial_commitment()?.to_bytes_le()? == address.serial_commitment(), "Incorrect serial key");
+        ensure!(view.serial_commitment()? == address.serial_commitment(), "Incorrect serial key");
         ensure!(amount > 0 && opening.commitment()? == self.commitment, "Invalid Z opening");
         Ok(opening)
     }

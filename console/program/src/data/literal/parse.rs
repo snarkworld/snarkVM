@@ -50,7 +50,7 @@ impl<N: Network> Parser for Literal<N> {
                 map_res(
                     recognize(pair(tag("signid1"), many1(one_of("qpzry9x8gf2tvdw0s3jn54khce6mua7l")))),
                     |text: &str| {
-                        ensure!(N::CREDITS_T_ACTIVATION_HEIGHT.is_some(), "Identity signatures are inactive");
+                        ensure!(N::IDENTITY_SIGNATURE_HEIGHT.is_some(), "Identity signatures are inactive");
                         text.parse::<IdentitySignature>().map(Self::IdentitySignature)
                     },
                 ),

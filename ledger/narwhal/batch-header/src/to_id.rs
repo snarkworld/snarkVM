@@ -45,7 +45,7 @@ impl<N: Network> BatchHeader<N> {
         previous_certificate_ids: &IndexSet<Field<N>>,
     ) -> Result<Field<N>> {
         let preimage = Self::encode_batch_contents(
-            author,
+            author.into(),
             round,
             timestamp,
             committee_id,
@@ -57,7 +57,7 @@ impl<N: Network> BatchHeader<N> {
 
     /// Encodes the unsigned batch used for the ID and for transparent consensus signatures.
     pub(super) fn encode_batch_contents(
-        author: Address<N>,
+        author: ValidatorIdentity<N>,
         round: u64,
         timestamp: i64,
         committee_id: Field<N>,
@@ -66,7 +66,10 @@ impl<N: Network> BatchHeader<N> {
     ) -> Result<Vec<u8>> {
         let mut preimage = Vec::new();
         // Insert the author.
-        author.write_le(&mut preimage)?;
+        match author {
+            ValidatorIdentity::Legacy(a) => a.write_le(&mut preimage)?,
+            ValidatorIdentity::Transparent(_) => author.write_le(&mut preimage)?,
+        }
         // Insert the round number.
         round.write_le(&mut preimage)?;
         // Insert the timestamp.

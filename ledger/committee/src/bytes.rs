@@ -16,19 +16,19 @@
 use super::*;
 
 impl<N: Network> Committee<N> {
-    /// Writes each registered origin with its index in the ordered member map.
-    pub(super) fn write_origins<W: Write>(
-        members: &IndexMap<Address<N>, (u64, bool, u8)>,
-        t_members: &IndexMap<Address<N>, TAddress>,
-        mut writer: W,
-    ) -> IoResult<()> {
-        u16::try_from(t_members.len()).map_err(error)?.write_le(&mut writer)?;
-        for (alias, address) in t_members {
-            let index = members.get_index_of(alias).ok_or_else(|| error("Missing transparent member"))?;
-            u16::try_from(index).map_err(error)?.write_le(&mut writer)?;
-            address.write_le(&mut writer)?;
+    pub(super) fn write_member<W: Write>(id: &ValidatorIdentity<N>, mixed: bool, mut writer: W) -> IoResult<()> {
+        match id {
+            ValidatorIdentity::Legacy(address) => {
+                if mixed {
+                    0u8.write_le(&mut writer)?;
+                }
+                address.write_le(writer)
+            }
+            ValidatorIdentity::Transparent(address) => {
+                1u8.write_le(&mut writer)?;
+                address.write_le(writer)
+            }
         }
-        Ok(())
     }
 }
 
@@ -56,50 +56,38 @@ impl<N: Network> FromBytes for Committee<N> {
             )));
         }
 
-        // Calculate the number of bytes per member. Each member is a (address, stake, is_open, commission) tuple.
-        let member_byte_size = Address::<N>::size_in_bytes() + 8 + 1 + 1;
-        // Read the member bytes.
-        let mut member_bytes = vec![0u8; num_members as usize * member_byte_size];
-        reader.read_exact(&mut member_bytes)?;
-        // Read the members.
-        let members = cfg_chunks!(member_bytes, member_byte_size)
-            .map(|mut bytes| {
-                // Read the address.
-                let member = Address::<N>::read_le(&mut bytes)?;
-                // Read the stake.
-                let stake = u64::read_le(&mut bytes)?;
-                // Read the is_open flag.
-                let is_open = bool::read_le(&mut bytes)?;
-                // Read the commission.
-                let commission = u8::read_le(&mut bytes)?;
-                // Insert the member and (stake, is_open).
-                Ok((member, (stake, is_open, commission)))
-            })
-            .collect::<Result<IndexMap<_, _>, std::io::Error>>()?;
-
-        // Read the total stake.
-        let total_stake = u64::read_le(&mut reader)?;
-        // Construct the committee.
-        let mut t_members = IndexMap::new();
-        if version == 2 {
-            let count = u16::read_le(&mut reader)?;
-            if count == 0 || count > num_members || members.len() != usize::from(num_members) {
-                return Err(error("Invalid mixed committee member count"));
-            }
-            let mut previous = None;
-            for _ in 0..count {
-                let index = u16::read_le(&mut reader)?;
-                if previous.is_some_and(|prior| index <= prior) {
-                    return Err(error("Unordered mixed committee origins"));
+        // The fixed-width legacy roster can decode its curve points in parallel.
+        let members = if version == 1 {
+            let width = Address::<N>::size_in_bytes() + 8 + 1 + 1;
+            let mut bytes = vec![0; usize::from(num_members) * width];
+            reader.read_exact(&mut bytes)?;
+            cfg_chunks!(bytes, width)
+                .map(|mut chunk| {
+                    let id = ValidatorIdentity::Legacy(Address::read_le(&mut chunk)?);
+                    let state = (u64::read_le(&mut chunk)?, bool::read_le(&mut chunk)?, u8::read_le(&mut chunk)?);
+                    Ok((id, state))
+                })
+                .collect::<IoResult<IndexMap<_, _>>>()?
+        } else {
+            let mut members = IndexMap::with_capacity(usize::from(num_members));
+            for _ in 0..num_members {
+                let member = match u8::read_le(&mut reader)? {
+                    0 => ValidatorIdentity::Legacy(Address::read_le(&mut reader)?),
+                    1 => ValidatorIdentity::Transparent(TAddress::read_le(&mut reader)?),
+                    _ => return Err(error("Invalid committee member tag")),
+                };
+                let state = (u64::read_le(&mut reader)?, bool::read_le(&mut reader)?, u8::read_le(&mut reader)?);
+                if members.insert(member, state).is_some() {
+                    return Err(error("Duplicate committee member"));
                 }
-                let (alias, _) = members.get_index(usize::from(index)).ok_or_else(|| error("Invalid member index"))?;
-                t_members.insert(*alias, TAddress::read_le(&mut reader)?);
-                previous = Some(index);
             }
+            members
+        };
+        let total_stake = u64::read_le(&mut reader)?;
+        let committee = Self::new_typed(starting_round, members).map_err(|e| error(e.to_string()))?;
+        if version == 2 && !committee.has_transparent_members() {
+            return Err(error("Expected a transparent committee member"));
         }
-        let committee =
-            Self::new_with_t_members(starting_round, members, t_members).map_err(|e| error(e.to_string()))?;
-        // Ensure the committee ID matches.
         if committee.id() != id {
             return Err(error("Invalid committee ID during deserialization"));
         }
@@ -115,7 +103,7 @@ impl<N: Network> ToBytes for Committee<N> {
     /// Writes the committee to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        let version = if self.t_members.is_empty() { 1u8 } else { 2 };
+        let version = if self.has_transparent_members() { 2u8 } else { 1 };
         version.write_le(&mut writer)?;
         // Write the committee ID.
         self.id().write_le(&mut writer)?;
@@ -126,7 +114,7 @@ impl<N: Network> ToBytes for Committee<N> {
         // Write the members.
         for (address, (stake, is_open, commission)) in &self.members {
             // Write the address.
-            address.write_le(&mut writer)?;
+            Self::write_member(address, version == 2, &mut writer)?;
             // Write the stake.
             stake.write_le(&mut writer)?;
             // Write the is_open flag.
@@ -136,9 +124,7 @@ impl<N: Network> ToBytes for Committee<N> {
         }
         // Write the total stake.
         self.total_stake.write_le(&mut writer)?;
-        if !self.t_members.is_empty() {
-            Self::write_origins(&self.members, &self.t_members, &mut writer)?;
-        }
+
         Ok(())
     }
 }
@@ -154,22 +140,31 @@ mod tests {
             network::TestnetV0,
         };
         let t = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[42; 32]).public_key())?;
-        let alias = Committee::<TestnetV0>::t_member_alias(&t)?;
         let mut scalar = [0; 66];
         scalar[65] = 3;
         let p521 = P521SigningKey::from_slice(&scalar)?;
         let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521))?;
-        let p521_alias = ValidatorIdentity::<TestnetV0>::Transparent(p521).committee_address()?;
-        assert_eq!(p521_alias, Committee::<TestnetV0>::t_member_alias(&p521)?);
         let mut members = IndexMap::new();
         let rng = &mut TestRng::fixed(717);
         for _ in 0..4 {
             members.insert(Address::<TestnetV0>::new(rng.random()), (MIN_VALIDATOR_STAKE, true, 0));
         }
-        members.insert(alias, (MIN_VALIDATOR_STAKE, false, 0));
-        members.insert(p521_alias, (MIN_VALIDATOR_STAKE, true, 1));
-        let legacy = Committee::new(2, members.clone())?;
-        let typed = Committee::new_with_t_members(2, members.clone(), IndexMap::from([(alias, t), (p521_alias, p521)]));
+        let mut legacy_payload = 2u64.to_bytes_le()?;
+        4u16.write_le(&mut legacy_payload)?;
+        for address in members.keys() {
+            address.write_le(&mut legacy_payload)?;
+            MIN_VALIDATOR_STAKE.write_le(&mut legacy_payload)?;
+            legacy_payload.extend_from_slice(&[1, 0]);
+        }
+        (4 * MIN_VALIDATOR_STAKE).write_le(&mut legacy_payload)?;
+        let legacy_id = TestnetV0::hash_bhp1024(&legacy_payload.to_bits_le())?;
+        let legacy = Committee::new(2, members)?;
+        assert_eq!(legacy.id(), legacy_id);
+        assert_eq!(legacy.to_bytes_le()?, [vec![1], legacy_id.to_bytes_le()?, legacy_payload].concat());
+        let mut members = legacy.members().clone();
+        members.insert(ValidatorIdentity::Transparent(t), (MIN_VALIDATOR_STAKE, false, 0));
+        members.insert(ValidatorIdentity::Transparent(p521), (MIN_VALIDATOR_STAKE, true, 1));
+        let typed = Committee::new_typed(2, members);
         assert_eq!(legacy.to_bytes_le()?[0], 1);
         if TestnetV0::CREDITS_T_STAKING_HEIGHT.is_none() {
             assert!(typed.is_err());
@@ -178,25 +173,21 @@ mod tests {
         let typed = typed?;
         assert_ne!(typed.id(), legacy.id());
         assert_eq!(typed.to_id()?, typed.id());
-        assert!(typed.is_committee_member(alias));
-        assert!(!typed.is_legacy_signer(alias));
         assert!(typed.contains_validator_identity(&ValidatorIdentity::Transparent(t))?);
         assert!(typed.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
-        assert!(!typed.contains_validator_identity(&ValidatorIdentity::Legacy(alias))?);
-        assert!(!typed.contains_validator_identity(&ValidatorIdentity::Legacy(p521_alias))?);
-        assert!(legacy.contains_validator_identity(&ValidatorIdentity::Legacy(p521_alias))?);
         assert!(!legacy.contains_validator_identity(&ValidatorIdentity::Transparent(p521))?);
         let bytes = typed.to_bytes_le()?;
         assert_eq!(bytes[0], 2);
         assert_eq!(typed, Committee::read_le(&bytes[..])?);
+        let mut invalid_tag = bytes.clone();
+        let first_member = 1 + typed.id().to_bytes_le()?.len() + 8 + 2;
+        invalid_tag[first_member] = 2;
+        assert!(Committee::<TestnetV0>::read_le(&invalid_tag[..]).is_err());
         assert_eq!(typed, serde_json::from_str(&serde_json::to_string(&typed)?)?);
         let mut malformed = bytes;
         let last = malformed.len() - 1;
         malformed[last] ^= 1;
         assert!(Committee::<TestnetV0>::read_le(&malformed[..]).is_err());
-        let different_key = Address::<TestnetV0>::new(rng.random());
-        assert!(Committee::new_with_t_members(2, members.clone(), IndexMap::from([(alias, p521)])).is_err());
-        assert!(Committee::new_with_t_members(2, members, IndexMap::from([(different_key, t)])).is_err());
         Ok(())
     }
 

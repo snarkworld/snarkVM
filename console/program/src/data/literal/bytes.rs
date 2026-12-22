@@ -39,7 +39,7 @@ impl<N: Network> FromBytes for Literal<N> {
             16 => Self::String(StringType::read_le(&mut reader)?),
             17 => Self::Identifier(Box::new(IdentifierLiteral::read_le(&mut reader)?)),
             18 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => Self::Transparent(TAddress::read_le(&mut reader)?),
-            19 if N::CREDITS_T_ACTIVATION_HEIGHT.is_some() => {
+            19 if N::IDENTITY_SIGNATURE_HEIGHT.is_some() => {
                 Self::IdentitySignature(IdentitySignature::read_le(&mut reader)?)
             }
             18.. => return Err(error(format!("Failed to decode literal variant {index}"))),
@@ -54,7 +54,7 @@ impl<N: Network> ToBytes for Literal<N> {
         type Size = u16;
         match self {
             Self::IdentitySignature(signature) => {
-                if N::CREDITS_T_ACTIVATION_HEIGHT.is_none() {
+                if N::IDENTITY_SIGNATURE_HEIGHT.is_none() {
                     return Err(error("Identity signatures are inactive"));
                 }
                 (19 as Size).write_le(&mut writer)?;
