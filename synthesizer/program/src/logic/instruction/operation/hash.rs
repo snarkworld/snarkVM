@@ -589,10 +589,7 @@ fn evaluate_hash_internal<N: Network>(
     input: &Value<N>,
     destination_type: &PlaintextType<N>,
 ) -> Result<Plaintext<N>> {
-    let raw = || match input {
-        Value::Plaintext(plaintext) if variant.requires_byte_alignment() => plaintext.to_bits_raw_for_bytes(),
-        _ => input.to_bits_raw_le(),
-    };
+    let raw = || if variant.requires_byte_alignment() { input.to_bits_raw_for_bytes() } else { input.to_bits_raw_le() };
     Ok(do_hash!(N, variant, destination_type, input, Plaintext::<N>, Literal::<N>, |x| x, raw))
 }
 

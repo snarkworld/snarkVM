@@ -28,7 +28,7 @@ recv_hash  = Aleo_Id_RecvKeys(kem_scheme || nk_pub || ek)
 short      = 0x01 || Aleo_Id_Identity(spend_hash || recv_hash)
 ```
 
-The default view seed also reveals the serial key. For independent keys, supply and back up the serial key separately. Use `ZViewKey::from_legacy_seed` to restore a prototype identity created with the earlier derivation.
+The 16-byte personalization `Aleo_Wlt_NkDeriv` is a wallet convention in this prototype. ARC-54 does not require it. A wallet that uses this default can recover both keys from the 64-byte ML-KEM seed. For independent keys, supply and back up the serial key separately. Use `ZViewKey::from_legacy_seed` to restore a prototype identity created with the earlier derivation.
 
 A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. A built-in transaction ID covers the body and stays the same for either signature.
 
@@ -71,7 +71,20 @@ The Varuna system byte is 1. Actions 1 and 2 disable and enable proofs. This dev
 
 Finalize code can store, compare, hash and commit to short addresses, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
 
-For byte-oriented raw hashes and signature messages, an input containing a short identity uses 65 bytes per address. A legacy slot holds a zero byte, the original address bits in little-endian order and zero padding. Other members keep their raw bits. The last byte is zero-padded. All-legacy inputs keep their original bit packing. This is a prototype encoding rule. Static byte-alignment checks still apply to the declared type.
+V25 checks new declarations against the largest public encoding, including 520 bits per address and type and length metadata. A struct member must fit in 65,535 bits. For an address array the size is `34 + n × (16 + 26 + 520)` bits. A new member can hold 116 addresses. An upgrade can retain a larger pre-V25 declaration because the VM checks that its layout is unchanged. New declarations that reuse it must pass the V25 check. Existing raw size, nesting and runtime limits still apply.
+
+### Reproducing raw messages off chain
+
+The following is the branch's encoding rule for byte-oriented raw hash instructions, raw and Ethereum ECDSA verification, and the message operand of the ARC-51 signature instructions. ARC-54 does not yet specify this rule. The deployment check for byte alignment uses the declared raw type.
+
+1. Check the entire plaintext for a short identity, including nested structs and arrays. If there is none, use the original raw bit stream with 253 bits per legacy address.
+2. If any short identity is present, use a 520-bit slot for every address in that plaintext. A short identity contributes its 65 bytes, including version 1. A legacy address contributes `0x00 || address_le[32] || zero[32]`. These slots have no additional kind byte.
+3. Emit struct members in declaration order and array elements in index order. Omit names, lengths and type tags. Other literals retain their ordinary little-endian raw bits. Append bits least significant first, starting at bit zero of the first output byte. Each member starts at the next bit, even in the middle of a byte.
+4. For an identity-bearing value, zero-fill only the high bits of the last byte of the complete message.
+
+For example, eight legacy addresses occupy 253 bytes. Replacing any one with a short identity makes the message 520 bytes. The [mixed struct test](synthesizer/program/src/logic/instruction/operation/signature_verify.rs) gives a 131-byte vector for a boolean, two addresses and five more booleans. Its slots start at bits 1 and 521. The last five booleans start at bit 1041.
+
+### Program restrictions and private value
 
 Program restrictions use the committed tip for both built-ins and proved calls. A built-in has no transition outputs, so an active restriction on a function output disables that built-in. Its fee is a direct debit from the public balance before the action runs.
 
@@ -107,7 +120,7 @@ cargo test --locked -p snarkvm-ledger-block -p snarkvm-ledger --features snarkvm
 RUST_MIN_STACK=67108864 cargo test --locked -p snarkvm-ledger --features dev-network --lib test_builtin_public_transfers_on_local_ledger
 ```
 
-A companion snarkOS build must use the same VM revision and typed mapping keys. Query public balances using `credits.aleo/account` and either the 63-character address or the 115-character short form. Wallets must retain the KEM binding to sign as a receiving account. The public-only signing helpers derive a different identity from the same signing key.
+A companion snarkOS build must use the same VM revision and typed mapping keys. Query public balances using `credits.aleo/account` and either the 63-character address or the 115-character short form. Wallets must retain the KEM binding to sign as a receiving account. Use `SignedBuiltin::sign_identity` or the scheme-specific `_with_binding` helpers with that commitment. The default helpers use `KemBinding::NONE`, the public-only binding with an all-zero tag.
 
 <p align="center">
     <img alt="snarkVM" width="1412" src=".resources/snarkVM-banner.png">

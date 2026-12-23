@@ -34,6 +34,41 @@ const PUBLIC_KEY: &[u8; 1952] = include_bytes!("fixtures/ml-dsa-65-case-26.pk");
 const ADDRESS: &str = "aleo1q9vzc85az4wu2uc3jlfjq4aaleyfzhw7kphk9uapxd6y5ek55x8aw4zy3ur6j40ydvts55fq92hqlfwqjg0kww5wf24r9s0zxm8nhjuqvakz88";
 
 #[test]
+fn builtin_signing_helpers_bind_receiving_tag() -> Result<()> {
+    use snarkvm_console_account::{
+        KemBinding,
+        ZSigningKey,
+        sign_ml_dsa_65_builtin_call_with_binding,
+        sign_p521_builtin_call_with_binding,
+    };
+    let kem = KemBinding::public_only([9; 64]);
+    let body = b"tagged account";
+    let ml = MlDsa65SigningKey::from_seed(&[42; 32]);
+    let pk = ml.public_key();
+    let owner = TAddress::from_ml_dsa_65_public_key_with_binding(&pk, kem)?;
+    assert_eq!(owner, TAddress::from_signer(ZSigningKey::MlDsa65(&ml), kem));
+    let sig = sign_ml_dsa_65_builtin_call_with_binding(&ml, kem, body)?;
+    owner.verify_ml_dsa_65_builtin_call_with_binding(&pk, kem, body, &sig)?;
+    assert!(owner.verify_ml_dsa_65_builtin_call(&pk, body, &sig).is_err());
+    assert!(TAddress::from_ml_dsa_65_public_key(&pk)?.verify_ml_dsa_65_builtin_call(&pk, body, &sig).is_err());
+    assert_eq!(
+        sign_ml_dsa_65_builtin_call(&ml, body)?,
+        sign_ml_dsa_65_builtin_call_with_binding(&ml, KemBinding::NONE, body)?
+    );
+
+    let sk = P521SigningKey::from_slice(&[1; 66])?;
+    let pk = p521_builtin_public_key(&sk);
+    let owner = TAddress::from_p521_public_key_with_binding(&pk, kem)?;
+    assert_eq!(owner, TAddress::from_signer(ZSigningKey::P521(&sk), kem));
+    let sig = sign_p521_builtin_call_with_binding(&sk, kem, body)?;
+    owner.verify_p521_builtin_call_with_binding(&pk, kem, body, &sig)?;
+    assert!(owner.verify_p521_builtin_call(&pk, body, &sig).is_err());
+    assert!(TAddress::from_p521_public_key(&pk)?.verify_p521_builtin_call(&pk, body, &sig).is_err());
+    assert_eq!(sign_p521_builtin_call(&sk, body)?, sign_p521_builtin_call_with_binding(&sk, KemBinding::NONE, body)?);
+    Ok(())
+}
+
+#[test]
 fn nist_keygen_group_2_case_26() -> Result<()> {
     let seed = <[u8; 32]>::try_from(hex::decode("89FA68C4FB91EF4B99881FEEC9C101B9B58387D20AC49067FCD0948EE63ABDF7")?)
         .map_err(|_| snarkvm_console_account::anyhow!("Invalid NIST seed length"))?;

@@ -20,28 +20,35 @@ impl<N: Network> Plaintext<N> {
     /// In a value containing a short identity, each address occupies 65 bytes. An old
     /// address has version zero, its little-endian bits, and zeroes through byte 65.
     pub fn to_bits_raw_for_bytes(&self) -> Vec<bool> {
-        if !self.contains_identity() {
-            return self.to_bits_raw_le();
-        }
         let mut bits = Vec::new();
-        self.write_identity_slots(&mut bits);
-        // Other members of a struct can end partway through the last byte.
-        bits.resize(bits.len().next_multiple_of(8), false);
+        if !self.write_byte_input(&mut bits, false) {
+            // A short identity changes every address slot, including those already written.
+            bits.clear();
+            self.write_byte_input(&mut bits, true);
+            bits.resize(bits.len().next_multiple_of(8), false);
+        }
         bits
     }
 
-    fn write_identity_slots(&self, bits: &mut Vec<bool>) {
+    /// Writes raw bits until a short identity requires a wider layout.
+    fn write_byte_input(&self, bits: &mut Vec<bool>, identity_slots: bool) -> bool {
         match self {
-            Self::Literal(Literal::Address(address), _) => {
+            Self::Literal(Literal::Transparent(_), _) if !identity_slots => return false,
+            Self::Literal(Literal::Address(address), _) if identity_slots => {
                 let end = bits.len() + 520;
                 0u8.write_bits_le(bits);
                 address.write_bits_le(bits);
                 bits.resize(end, false);
             }
             Self::Literal(literal, _) => literal.write_bits_le(bits),
-            Self::Struct(members, _) => members.values().for_each(|member| member.write_identity_slots(bits)),
-            Self::Array(elements, _) => elements.iter().for_each(|element| element.write_identity_slots(bits)),
+            Self::Struct(members, _) => {
+                return members.values().all(|member| member.write_byte_input(bits, identity_slots));
+            }
+            Self::Array(elements, _) => {
+                return elements.iter().all(|element| element.write_byte_input(bits, identity_slots));
+            }
         }
+        true
     }
 }
 

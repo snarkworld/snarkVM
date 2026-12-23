@@ -532,11 +532,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             || anyhow!("Missing consensus config value: MAX_PLAINTEXT_TYPE_SIZE_IN_BITS"),
                         )?;
                     let stack = Stack::new(&self.process, deployment.program())?;
+                    let identities = N::identities_active(current_block_height.saturating_add(1));
+                    let previous = if identities && self.contains_program(deployment.program_id()) {
+                        Some(self.process.get_stack(deployment.program_id())?)
+                    } else {
+                        None
+                    };
                     check_program_plaintext_sizes(
                         deployment.program(),
                         &stack,
                         max_plaintext_type_bits,
-                        N::identities_active(current_block_height.saturating_add(1)),
+                        identities,
+                        previous.as_ref().map(|stack| stack.program()),
                     )?;
                 }
 

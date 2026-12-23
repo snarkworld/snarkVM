@@ -312,6 +312,32 @@ fn confirmed_builtin_receipts_round_trip_at_each_action_limit() -> Result<()> {
 }
 
 #[test]
+fn scheme_helpers_sign_nondefault_receiving_bindings() -> Result<()> {
+    use snarkvm_console::account::{KemBinding, ZSigningKey};
+    let (mut body, _) = golden_body()?;
+    let ml = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let p521 = P521SigningKey::from_slice(&[1; 66])?;
+    for kem in [KemBinding::public_only([9; 64]), KemBinding::ml_kem_768([42; 64])] {
+        for signer in [ZSigningKey::MlDsa65(&ml), ZSigningKey::P521(&p521)] {
+            body.signer = BuiltinAddress::Transparent(TAddress::from_signer(signer, kem));
+            let signed = match signer {
+                ZSigningKey::MlDsa65(key) => {
+                    assert!(SignedBuiltin::sign_ml_dsa_65(body.clone(), key).is_err());
+                    SignedBuiltin::sign_ml_dsa_65_with_binding(body.clone(), key, kem)?
+                }
+                ZSigningKey::P521(key) => {
+                    assert!(SignedBuiltin::sign_p521(body.clone(), key).is_err());
+                    SignedBuiltin::sign_p521_with_binding(body.clone(), key, kem)?
+                }
+            };
+            signed.verify()?;
+            assert_eq!(signed.to_bytes_le()?, SignedBuiltin::sign_identity(body.clone(), signer, kem)?.to_bytes_le()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     let (mut body, _) = golden_body()?;
     let legacy = body.signer;

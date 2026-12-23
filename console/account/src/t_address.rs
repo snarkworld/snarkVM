@@ -81,9 +81,18 @@ impl MlDsa65SigningKey {
 
 /// Signs the personalized built-in digest with empty-context pure ML-DSA-65.
 pub fn sign_ml_dsa_65_builtin_call(key: &MlDsa65SigningKey, unsigned_body: &[u8]) -> Result<[u8; 3309]> {
+    sign_ml_dsa_65_builtin_call_with_binding(key, KemBinding::NONE, unsigned_body)
+}
+
+/// Signs for the identity selected by the key and receiving commitment.
+pub fn sign_ml_dsa_65_builtin_call_with_binding(
+    key: &MlDsa65SigningKey,
+    binding: KemBinding,
+    unsigned_body: &[u8],
+) -> Result<[u8; 3309]> {
     sign_ml_dsa_65_with_context(
         key,
-        &TAddress::from_signer(ZSigningKey::MlDsa65(key), KemBinding::NONE).transcript(unsigned_body),
+        &TAddress::from_signer(ZSigningKey::MlDsa65(key), binding).transcript(unsigned_body),
         BUILTIN_CALL_DOMAIN,
     )
 }
@@ -112,9 +121,18 @@ pub fn p521_builtin_public_key(key: &P521SigningKey) -> [u8; 67] {
 /// Signs the personalized built-in digest with ECDSA P-521/SHA-512.
 /// The result is the fixed-width, big-endian concatenation of r and low-s (66 bytes each).
 pub fn sign_p521_builtin_call(key: &P521SigningKey, unsigned_body: &[u8]) -> Result<[u8; 132]> {
+    sign_p521_builtin_call_with_binding(key, KemBinding::NONE, unsigned_body)
+}
+
+/// Signs for the identity selected by the key and receiving commitment.
+pub fn sign_p521_builtin_call_with_binding(
+    key: &P521SigningKey,
+    binding: KemBinding,
+    unsigned_body: &[u8],
+) -> Result<[u8; 132]> {
     sign_p521_with_domain(
         key,
-        &TAddress::from_signer(ZSigningKey::P521(key), KemBinding::NONE).transcript(unsigned_body),
+        &TAddress::from_signer(ZSigningKey::P521(key), binding).transcript(unsigned_body),
         BUILTIN_CALL_DOMAIN,
     )
 }
@@ -218,8 +236,13 @@ impl TAddress {
 
     /// Derives an address from the FIPS 204 encoding of an ML-DSA-65 public key.
     pub fn from_ml_dsa_65_public_key(public_key: &[u8]) -> Result<Self> {
+        Self::from_ml_dsa_65_public_key_with_binding(public_key, KemBinding::NONE)
+    }
+
+    /// Derives the identity for an explicit receiving commitment.
+    pub fn from_ml_dsa_65_public_key_with_binding(public_key: &[u8], binding: KemBinding) -> Result<Self> {
         ensure!(public_key.len() == ML_DSA_65_PUBLIC_KEY_BYTES, "Expected a 1952-byte ML-DSA-65 public key");
-        Ok(Self::from_tagged_public_key(ML_DSA_65, public_key))
+        Ok(Self::from_spend(&Self::spend_hash(ML_DSA_65, public_key), binding))
     }
 
     /// Verifies a pure ML-DSA-65 built-in-call signature against this account address.
@@ -229,39 +252,58 @@ impl TAddress {
         unsigned_body: &[u8],
         signature: &[u8],
     ) -> Result<()> {
-        self.verify_ml_dsa_65_with_context(public_key, &self.transcript(unsigned_body), BUILTIN_CALL_DOMAIN, signature)
+        self.verify_ml_dsa_65_builtin_call_with_binding(public_key, KemBinding::NONE, unsigned_body, signature)
     }
 
-    pub(super) fn verify_ml_dsa_65_with_context(
+    /// Checks the receiving commitment and public key before verifying the call.
+    pub fn verify_ml_dsa_65_builtin_call_with_binding(
         &self,
         public_key: &[u8],
-        message: &[u8],
-        context: &[u8; 16],
+        binding: KemBinding,
+        unsigned_body: &[u8],
         signature: &[u8],
     ) -> Result<()> {
-        ensure!(*self == Self::from_ml_dsa_65_public_key(public_key)?, "ML-DSA-65 key does not match the t-address");
-        verify_ml_dsa_65_signature(public_key, message, context, signature)
+        ensure!(
+            *self == Self::from_ml_dsa_65_public_key_with_binding(public_key, binding)?,
+            "ML-DSA-65 key does not match the t-address"
+        );
+        verify_ml_dsa_65_signature(public_key, &self.transcript(unsigned_body), BUILTIN_CALL_DOMAIN, signature)
     }
 
     /// Derives an account address from the canonical compressed SEC1 encoding of a P-521 public key.
     pub fn from_p521_public_key(public_key: &[u8]) -> Result<Self> {
+        Self::from_p521_public_key_with_binding(public_key, KemBinding::NONE)
+    }
+
+    /// Derives the identity for an explicit receiving commitment.
+    pub fn from_p521_public_key_with_binding(public_key: &[u8], binding: KemBinding) -> Result<Self> {
         parse_p521_public_key(public_key)?;
-        Ok(Self::from_tagged_public_key(P521, public_key))
+        Ok(Self::from_spend(&Self::spend_hash(P521, public_key), binding))
     }
 
     /// Verifies a fixed-width P-521 built-in-call signature against this account address.
     /// The caller supplies the canonical unsigned body, including its network and genesis binding.
     pub fn verify_p521_builtin_call(&self, public_key: &[u8], unsigned_body: &[u8], signature: &[u8]) -> Result<()> {
-        ensure!(*self == Self::from_tagged_public_key(P521, public_key), "P-521 key does not match the t-address");
+        self.verify_p521_builtin_call_with_binding(public_key, KemBinding::NONE, unsigned_body, signature)
+    }
+
+    /// Checks the receiving commitment and public key before verifying the call.
+    pub fn verify_p521_builtin_call_with_binding(
+        &self,
+        public_key: &[u8],
+        binding: KemBinding,
+        unsigned_body: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            *self == Self::from_spend(&Self::spend_hash(P521, public_key), binding),
+            "P-521 key does not match the t-address"
+        );
         verify_p521_signature(public_key, &self.transcript(unsigned_body), BUILTIN_CALL_DOMAIN, signature)
     }
 
     fn transcript(&self, message: &[u8]) -> Vec<u8> {
         [self.as_bytes().as_slice(), message].concat()
-    }
-
-    fn from_tagged_public_key(scheme: u8, public_key: &[u8]) -> Self {
-        Self::from_spend(&Self::spend_hash(scheme, public_key), KemBinding::NONE)
     }
 
     pub(super) fn spend_hash(scheme: u8, key: &[u8]) -> [u8; 64] {

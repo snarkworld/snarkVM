@@ -261,11 +261,25 @@ impl<N: Network> SignedBuiltin<N> {
 
     /// Signs a public call from a P-521 transparent account.
     pub fn sign_p521(body: BuiltinBody<N>, key: &P521SigningKey) -> Result<Self> {
-        Self::sign_identity(body, ZSigningKey::P521(key), KemBinding::NONE)
+        Self::sign_p521_with_binding(body, key, KemBinding::NONE)
+    }
+
+    /// Signs for the identity selected by the key and receiving commitment.
+    pub fn sign_p521_with_binding(body: BuiltinBody<N>, key: &P521SigningKey, binding: KemBinding) -> Result<Self> {
+        Self::sign_identity(body, ZSigningKey::P521(key), binding)
     }
 
     pub fn sign_ml_dsa_65(body: BuiltinBody<N>, key: &MlDsa65SigningKey) -> Result<Self> {
-        Self::sign_identity(body, ZSigningKey::MlDsa65(key), KemBinding::NONE)
+        Self::sign_ml_dsa_65_with_binding(body, key, KemBinding::NONE)
+    }
+
+    /// Signs for the identity selected by the key and receiving commitment.
+    pub fn sign_ml_dsa_65_with_binding(
+        body: BuiltinBody<N>,
+        key: &MlDsa65SigningKey,
+        binding: KemBinding,
+    ) -> Result<Self> {
+        Self::sign_identity(body, ZSigningKey::MlDsa65(key), binding)
     }
 
     /// The wallet needs only the public KEM commitment when signing.

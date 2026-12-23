@@ -689,6 +689,29 @@ mod tests {
     }
 
     #[test]
+    fn test_raw_identity_slots_at_bit_offset() -> Result<()> {
+        let short = console::account::TAddress::try_from([1; 65])?;
+        let legacy = "aleo1rhgdu77hgyqd3xjj8ucu3jj9r2krwz6mnzyd80gncr5fxcwlh5rsvzp9px";
+        let input = Plaintext::<CurrentNetwork>::from_str(&format!(
+            "{{ flag: true, owners: [{short}, {legacy}], tail: [true, false, true, false, true] }}"
+        ))?;
+        // The slots begin at bits 1 and 521. The five tail bits begin at bit 1041.
+        let expected = hex::decode(concat!(
+            "0302020202020202020202020202020202020202020202020202020202020202020202020202020202020202",
+            "020202020202020202020202020202020202020202003aa0bdf7ae8300b035a57e6290958b34586f16b63011",
+            "a77b2780d127c3be7b0f00000000000000000000000000000000000000000000000000000000000000002a",
+        ))?;
+        assert_eq!(message_bytes(SignatureVerifyVariant::MLDSA65.opcode(), &input)?, expected);
+        let hash = crate::evaluate_hash(
+            crate::HashVariant::HashKeccak256NativeRaw,
+            &Value::Plaintext(input),
+            &PlaintextType::from_str("[boolean; 256u32]")?,
+        )?;
+        assert_eq!(hash.to_bits_raw_le(), CurrentNetwork::hash_keccak256(&expected.to_bits_le())?);
+        Ok(())
+    }
+
+    #[test]
     fn test_message_bytes_are_the_raw_bits() -> Result<()> {
         let bytes: Vec<u8> = (0..=255).collect();
         let u16_array = Plaintext::Array(

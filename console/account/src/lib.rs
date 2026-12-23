@@ -36,7 +36,9 @@ pub use t_address::{
     TAddress,
     p521_builtin_public_key,
     sign_ml_dsa_65_builtin_call,
+    sign_ml_dsa_65_builtin_call_with_binding,
     sign_p521_builtin_call,
+    sign_p521_builtin_call_with_binding,
 };
 
 pub mod compute_key;
