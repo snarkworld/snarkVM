@@ -48,6 +48,11 @@ impl<N: Network> TransactionLeaf<N> {
         Self { variant: 1, index, id }
     }
 
+    /// Initializes the single leaf of a proof-less program execution.
+    pub const fn new_proofless_execution(id: Field<N>) -> Self {
+        Self { variant: 4, index: 0, id }
+    }
+
     /// Initializes the single leaf of a built-in transaction.
     pub const fn new_builtin(id: Field<N>) -> Self {
         Self { variant: 3, index: 0, id }

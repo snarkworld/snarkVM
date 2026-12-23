@@ -15,10 +15,20 @@
 
 use super::*;
 
+use console::program::Future;
+#[cfg(test)]
 use console::types::Boolean;
 #[cfg(test)]
 use console::{account::TAddress, types::U32};
-use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, ProtocolVote, SignedBuiltin};
+use snarkvm_ledger_block::{
+    BuiltinAddress,
+    IntentAction,
+    ProoflessCall,
+    ProoflessFunction,
+    ProtocolVote,
+    ProtocolVoteMessage,
+    SignedIntent,
+};
 #[cfg(test)]
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_store::FinalizeStorage;
@@ -26,6 +36,7 @@ use snarkvm_synthesizer_process::aleo_protocol_controls::{
     FREEZE_MAPPING,
     FreezeWindow,
     NONCE_MAPPING,
+    apply_freeze_vote,
     control_key,
     is_proof_switch_enforced,
     protocol_controls_program_id,
@@ -54,11 +65,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
-    /// Returns `true` if the proof switch vote would pass in the block at `height`, given the
+    /// Returns `true` if the protocol vote would pass in the block at `height`, given the
     /// committed state at the tip. It writes nothing.
     ///
     /// The rule is the one finalize applies (see `tally_protocol_vote`), on the committed nonce and
-    /// switch state of the proof system that the vote names. Finalize reads those from the block's
+    /// switch state of the control that the vote names. Finalize reads those from the block's
     /// speculative state, so the answers differ for a vote that follows a passing vote in the same
     /// block. Before the proof switch version, no vote passes.
     ///
@@ -71,14 +82,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(self.tally_protocol_vote(vote, height, 1, false, &mut None)?.is_some())
     }
 
-    /// Tallies a proof switch vote in the block at `state`, and applies it if it passes. Returns
+    /// Tallies a protocol vote in the block at `state`, and applies it if it passes. Returns
     /// `None` if the vote fails (see `tally_protocol_vote`, which builds `committee` or reads it).
     ///
     /// The nonce and the switch state are read from the block's speculative state, so two votes in
     /// one block are tallied in order.
     ///
-    /// A passing vote writes `freeze[k]` and increments `nonce[k]`, where `k` is the control key of
-    /// the proof system that the vote names. It reads and writes no other key.
+    /// A passing vote writes `freeze[k]` and increments `nonce[k]`, where `k` is the key
+    /// of the control named in the message. It reads and writes no other key.
     fn finalize_builtin_protocol_vote(
         &self,
         vote: &ProtocolVote<N>,
@@ -111,13 +122,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ]))
     }
 
-    /// Tallies a proof switch vote for the block at `height`, and returns the next nonce and control window.
+    /// Tallies a protocol vote for the block at `height`, and returns the next nonce and control window.
     /// Returns `None` if the vote fails: the message is for another network, carries a reserved
-    /// action, is on a stale nonce, has expired, or does not change the state; the vote has no
+    /// action, is on a stale nonce, has expired, or requests a redundant switch; the vote has no
     /// entries; an entry is listed twice, is not a committee member, or its signature does not
     /// verify; or the signers' stake is short of the quorum threshold. It writes nothing.
     ///
-    /// The nonce and the switch state are those of the proof system that the vote names. They are
+    /// The nonce and the switch state are those of the control that the vote names. They are
     /// read from the speculative state of the block in progress if `speculative` is set, and from
     /// the committed state otherwise. The committee is always the one in the committed state after
     /// the previous block, as the block rewards read it, so bonds earlier in the block do not count.
@@ -136,10 +147,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<(u64, FreezeWindow)>> {
         let message = &vote.vote;
-        if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
-            return Ok(None);
-        }
-
         // Read the nonce and switch state.
         let store = self.finalize_store();
         let program_id = protocol_controls_program_id::<N>();
@@ -155,15 +162,27 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => *nonce,
             Some(value) => bail!("Invalid value in '{program_id}/{nonce_mapping}' for key '{key}': {value}"),
         };
-        if message.nonce != nonce {
-            return Ok(None);
-        }
         let window = match read(freeze_mapping)? {
             None => FreezeWindow::default(),
             Some(value) => FreezeWindow::from_value(&value)?,
         };
-        let (Some(next_nonce), Ok(next_window)) = (nonce.checked_add(1), window.apply_vote(message, height)) else {
-            return Ok(None);
+        let (next_window, next_nonce) = match message {
+            ProtocolVoteMessage::DeploymentFreeze(vote) => {
+                let Some(result) = apply_freeze_vote::<N>(vote, height, nonce, window) else {
+                    return Ok(None);
+                };
+                result
+            }
+            ProtocolVoteMessage::ProofSwitch(vote) => {
+                if vote.network_id != N::ID || height >= vote.expires || vote.nonce != nonce {
+                    return Ok(None);
+                }
+                let (Some(next_nonce), Ok(next_window)) = (nonce.checked_add(1), window.apply_vote(vote, height))
+                else {
+                    return Ok(None);
+                };
+                (next_window, next_nonce)
+            }
         };
 
         // The vote lists at least one signer, and each signer once.
@@ -214,7 +233,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         cfg_iter!(transactions).try_for_each(|transaction| {
             let transaction = transaction.transaction();
             Self::check_identity_deployment(transaction, height)?;
-            if let Transaction::Builtin(id, signed) = transaction {
+            if let Transaction::Builtin(id, signed) | Transaction::ProoflessExecution(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,
                     "Built-in transaction '{id}' already exists in the ledger"
@@ -229,10 +248,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn check_builtin_at(
         &self,
         transaction: &Transaction<N>,
-        signed: &SignedBuiltin<N>,
+        signed: &SignedIntent<N>,
         height: u32,
     ) -> Result<()> {
-        Self::ensure_builtin_active(signed, height)?;
+        self.check_intent_payload(signed, height)?;
         let body = &signed.body;
         ensure!(body.network == N::ID, "Invalid built-in network");
         ensure!(self.block_store().get_block_hash(0)? == Some(body.genesis), "Invalid built-in genesis");
@@ -255,30 +274,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             matches!(balance, Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance),_))) if *balance >= fee),
             "Insufficient confirmed public fee balance"
         );
-        // Both proved and built-in calls evaluate restriction ranges at the committed tip.
-        let tip = self.block_store().current_block_height();
-        if matches!(body.action, BuiltinAction::ProtocolVote(_)) {
-            ensure!(
-                !self.restrictions.restricts_builtin(
-                    protocol_controls_program_id(),
-                    "protocol_vote".parse()?,
-                    &[],
-                    tip
-                ),
-                "Restricted protocol vote"
-            );
-        }
-        if let Some(arguments) = credits_inputs(&body.action)? {
-            ensure!(
-                !self.restrictions.restricts_builtin(program, body.function_name()?.parse()?, &arguments, tip),
-                "Restricted built-in credits call"
-            );
-        }
         signed.verify()
     }
 
     /// Returns the checked native fee for a signed intent.
-    pub(super) fn builtin_fee(signed: &SignedBuiltin<N>) -> Result<u64> {
+    pub(super) fn builtin_fee(signed: &SignedIntent<N>) -> Result<u64> {
         let body = &signed.body;
         ensure!(
             body.base_fee >= body.minimum_base_fee_for(signed.scheme())?,
@@ -287,7 +287,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         body.total_fee()
     }
 
-    pub(super) fn can_pay_builtin_fee(&self, signed: &SignedBuiltin<N>) -> Result<bool> {
+    pub(super) fn can_pay_builtin_fee(&self, signed: &SignedIntent<N>) -> Result<bool> {
         let (program, key) = builtin_account(&signed.body.signer)?;
         Ok(self.builtin_balance(program, "account".parse()?, &key)? >= Self::builtin_fee(signed)?)
     }
@@ -300,17 +300,42 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    pub(super) fn ensure_builtin_active(signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
-        ensure!(N::identities_active(height), "Native transparent credits are inactive at height {height}");
-        check_credits_inputs(signed.body.signer, &signed.body.action)?;
-        if matches!(signed.body.action, BuiltinAction::ProtocolVote(_)) {
-            ensure!(is_proof_switch_enforced::<N>(height), "Protocol votes are inactive");
+    /// Evaluates the public function with the signer as the root caller.
+    fn evaluate_proofless_call(&self, signer: BuiltinAddress<N>, call: &ProoflessCall<N>) -> Result<Future<N>> {
+        call.function()?;
+        let signer = signer.plaintext();
+        macro_rules! logic {
+            ($process:expr,$network:path,$aleo:path) => {{
+                let program_id = cast_ref!((call.program_id) as ProgramID<$network>);
+                let function_name = cast_ref!((call.function_name) as Identifier<$network>);
+                let signer = cast_ref!(signer as Plaintext<$network>);
+                let inputs = cast_ref!((call.inputs) as Vec<Plaintext<$network>>);
+                let stack = $process.get_stack(program_id)?;
+                ensure!(call.edition == *stack.program_edition(), "Incorrect proof-less program edition");
+                let future = stack.evaluate_function_without_request::<$aleo>(function_name, signer.clone(), inputs)?;
+                Ok(cast_ref!(future as Future<N>).clone())
+            }};
         }
-        Ok(())
+        process!(self, logic)
     }
 
-    pub(super) fn builtin_rejection_reason(signed: &SignedBuiltin<N>) -> Result<RejectedReason<N>> {
-        let program = if matches!(signed.body.action, BuiltinAction::ProtocolVote(_)) {
+    pub(super) fn check_intent_payload(&self, signed: &SignedIntent<N>, height: u32) -> Result<Option<Future<N>>> {
+        ensure!(N::identities_active(height), "Signed intents are inactive at height {height}");
+        match &signed.body.action {
+            IntentAction::ProtocolVote(_) => Ok(None),
+            IntentAction::Call(call) => {
+                let tip = height.checked_sub(1).context("No proof-less executions in genesis")?;
+                ensure!(
+                    !self.restrictions.restricts_builtin(call.program_id, call.function_name, &call.inputs, tip),
+                    "Restricted proof-less call"
+                );
+                self.evaluate_proofless_call(signed.body.signer, call).map(Some)
+            }
+        }
+    }
+
+    pub(super) fn builtin_rejection_reason(signed: &SignedIntent<N>) -> Result<RejectedReason<N>> {
+        let program = if matches!(signed.body.action, IntentAction::ProtocolVote(_)) {
             protocol_controls_program_id()
         } else {
             ProgramID::credits()
@@ -322,7 +347,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     #[cfg(test)]
     pub(super) fn finalize_builtin(
         &self,
-        signed: &SignedBuiltin<N>,
+        signed: &SignedIntent<N>,
         state: FinalizeGlobalState,
     ) -> Result<BuiltinOutcome<N>> {
         self.finalize_builtin_with_committee(signed, state, &mut None)
@@ -330,13 +355,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     pub(super) fn finalize_builtin_with_committee(
         &self,
-        signed: &SignedBuiltin<N>,
+        signed: &SignedIntent<N>,
         state: FinalizeGlobalState,
         vote_committee: &mut Option<Committee<N>>,
     ) -> Result<BuiltinOutcome<N>> {
-        let height = state.block_height();
-        Self::ensure_builtin_active(signed, height)?;
+        let future = self.check_intent_payload(signed, state.block_height())?;
+        self.finalize_evaluated_intent(signed, state, vote_committee, future)
+    }
 
+    /// Applies the future produced by the current admission pass. Votes have no program future.
+    pub(super) fn finalize_evaluated_intent(
+        &self,
+        signed: &SignedIntent<N>,
+        state: FinalizeGlobalState,
+        vote_committee: &mut Option<Committee<N>>,
+        future: Option<Future<N>>,
+    ) -> Result<BuiltinOutcome<N>> {
         let body = &signed.body;
         let account = Identifier::from_str("account")?;
         let (payer_program, payer_key) = builtin_account(&body.signer)?;
@@ -356,8 +390,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         store.atomic_checkpoint();
         let action = match &body.action {
-            BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, vote_committee),
-            _ => self.finalize_credits_action(state, signed, payer_key),
+            IntentAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, vote_committee),
+            IntentAction::Call(call) => {
+                self.finalize_credits_action(state, call, payer_key, future.as_ref().context("Missing program future")?)
+            }
         };
         match action {
             Ok(Some(action_operations)) => {
@@ -381,13 +417,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     fn finalize_credits_action(
         &self,
         state: FinalizeGlobalState,
-        signed: &SignedBuiltin<N>,
+        call: &ProoflessCall<N>,
         payer: Plaintext<N>,
+        future: &Future<N>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let store = self.finalize_store();
-        let action = &signed.body.action;
-        let program = ProgramID::credits();
-        if matches!(action, BuiltinAction::BondValidator { .. }) {
+        let program = call.program_id;
+        if call.function()? == ProoflessFunction::BondValidator {
             let limit = consensus_config_value!(N, MAX_CERTIFICATES, state.block_height())
                 .context("Missing committee limit")? as usize;
             let committee = "committee".parse()?;
@@ -398,13 +434,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 return Ok(None);
             }
         }
-        let mut inputs = credits_inputs(action)?.context("Missing credits arguments")?;
-        if !matches!(action, BuiltinAction::ClaimUnbondPublic { .. }) {
-            inputs.insert(0, payer);
-        }
         let stack = self.process().get_stack(program)?;
-        let function = signed.body.function_name()?.parse()?;
-        match stack.finalize_builtin_credits(state, store, function, inputs) {
+        let function = call.function_name;
+        match stack.finalize_proofless_execution(state, store, future) {
             Ok(ops) => Ok(Some(ops)),
             Err(error) => {
                 trace!("Built-in credits.aleo/{function} rejected: {error}");
@@ -412,39 +444,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
     }
-}
-
-/// Explicit inputs in credits function order. The implicit caller is absent from restriction indices.
-fn credits_inputs<N: Network>(action: &BuiltinAction<N>) -> Result<Option<Vec<Plaintext<N>>>> {
-    use BuiltinAction::*;
-    let address = |a| builtin_account(&a).map(|(_, key)| key);
-    Ok(Some(match *action {
-        Transfer { recipient, amount } => vec![address(recipient)?, amount_value(amount)],
-        BondValidator { withdrawal, amount, commission } => {
-            vec![address(withdrawal)?, amount_value(amount), Plaintext::from(Literal::U8(U8::new(commission)))]
-        }
-        BondPublic { validator, withdrawal, amount } => {
-            vec![address(validator)?, address(withdrawal)?, amount_value(amount)]
-        }
-        UnbondPublic { staker, amount } => vec![address(staker)?, amount_value(amount)],
-        ClaimUnbondPublic { staker } => vec![address(staker)?],
-        SetValidatorState { is_open } => vec![Plaintext::from(Literal::Boolean(Boolean::new(is_open)))],
-        ProtocolVote(_) => return Ok(None),
-    }))
-}
-
-fn check_credits_inputs<N: Network>(signer: BuiltinAddress<N>, action: &BuiltinAction<N>) -> Result<()> {
-    match *action {
-        BuiltinAction::BondValidator { withdrawal, amount, commission } => ensure!(
-            signer != withdrawal && amount >= MIN_BOND_CALL && commission <= 100,
-            "Invalid bond_validator arguments"
-        ),
-        BuiltinAction::BondPublic { validator, amount, .. } => {
-            ensure!(signer != validator && amount >= MIN_BOND_CALL, "Invalid bond_public arguments")
-        }
-        _ => (),
-    }
-    Ok(())
 }
 
 fn builtin_account<N: Network>(address: &BuiltinAddress<N>) -> Result<(ProgramID<N>, Plaintext<N>)> {
@@ -466,6 +465,7 @@ fn read_address<N: Network>(value: Plaintext<N>) -> Result<TAddress> {
     Ok(address)
 }
 
+#[cfg(test)]
 const MIN_BOND_CALL: u64 = 1_000_000;
 #[cfg(test)]
 const UNBONDING_DELAY: u32 = 360;
@@ -643,7 +643,7 @@ mod tests {
     use super::*;
     use crate::vm::test_helpers::CurrentNetwork;
     use console::account::{MlDsa65SigningKey, P521SigningKey, p521_builtin_public_key};
-    use snarkvm_ledger_block::BuiltinBody;
+    use snarkvm_ledger_block::IntentBody;
     use snarkvm_ledger_store::{StorageMode, atomic_batch_scope, helpers::memory::ConsensusMemory};
 
     type TestVm = VM<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
@@ -696,8 +696,8 @@ mod tests {
             }
         }
 
-        fn sign(&self, height: u32, action: BuiltinAction<CurrentNetwork>) -> Result<SignedBuiltin<CurrentNetwork>> {
-            let mut body = BuiltinBody {
+        fn sign(&self, height: u32, action: IntentAction<CurrentNetwork>) -> Result<SignedIntent<CurrentNetwork>> {
+            let mut body = IntentBody {
                 network: CurrentNetwork::ID,
                 genesis: Default::default(),
                 state_root: Default::default(),
@@ -710,9 +710,9 @@ mod tests {
             };
             body.base_fee = body.minimum_base_fee()?;
             match self {
-                Self::MlDsa(key) => SignedBuiltin::sign_ml_dsa_65(body, key),
-                Self::P521(key) => SignedBuiltin::sign_p521(body, key),
-                Self::Legacy(key) => SignedBuiltin::sign_legacy(body, key, &mut TestRng::fixed(height.into())),
+                Self::MlDsa(key) => SignedIntent::sign_ml_dsa_65(body, key),
+                Self::P521(key) => SignedIntent::sign_p521(body, key),
+                Self::Legacy(key) => SignedIntent::sign_legacy(body, key, &mut TestRng::fixed(height.into())),
             }
         }
     }
@@ -1035,7 +1035,7 @@ mod tests {
         vm: &TestVm,
         height: u32,
         signer: &TestSigner,
-        action: BuiltinAction<CurrentNetwork>,
+        action: IntentAction<CurrentNetwork>,
     ) -> Result<(u64, BuiltinOutcome<CurrentNetwork>)> {
         let signed = signer.sign(height, action)?;
         signed.verify()?;
@@ -1044,12 +1044,22 @@ mod tests {
             match &outcome {
                 BuiltinOutcome::UnpayableFee => (),
                 BuiltinOutcome::Accepted(operations) => {
-                    let transaction = Transaction::from_builtin(signed.clone())?;
-                    ConfirmedTransaction::accepted_builtin(0, transaction, operations.clone())?;
+                    let transaction = Transaction::from_intent(signed.clone())?;
+                    let confirm = if transaction.is_builtin() {
+                        ConfirmedTransaction::accepted_builtin
+                    } else {
+                        ConfirmedTransaction::accepted_proofless_execution
+                    };
+                    confirm(0, transaction, operations.clone())?;
                 }
                 BuiltinOutcome::Rejected(operation) => {
-                    let transaction = Transaction::from_builtin(signed.clone())?;
-                    ConfirmedTransaction::rejected_builtin(0, transaction, vec![*operation])?;
+                    let transaction = Transaction::from_intent(signed.clone())?;
+                    let confirm = if transaction.is_builtin() {
+                        ConfirmedTransaction::rejected_builtin
+                    } else {
+                        ConfirmedTransaction::rejected_proofless_execution
+                    };
+                    confirm(0, transaction, vec![*operation])?;
                 }
             }
             Ok(outcome)
@@ -1061,15 +1071,15 @@ mod tests {
         vm: &TestVm,
         height: u32,
         signer: &TestSigner,
-        action: BuiltinAction<CurrentNetwork>,
+        action: IntentAction<CurrentNetwork>,
     ) -> Result<Vec<FinalizeOperation<CurrentNetwork>>> {
         match execute(vm, height, signer, action)?.1 {
             BuiltinOutcome::Accepted(operations) => Ok(operations),
-            _ => bail!("Expected accepted built-in staking action"),
+            _ => bail!("Expected accepted public staking call"),
         }
     }
 
-    fn decline(vm: &TestVm, height: u32, signer: &TestSigner, action: BuiltinAction<CurrentNetwork>) -> Result<()> {
+    fn decline(vm: &TestVm, height: u32, signer: &TestSigner, action: IntentAction<CurrentNetwork>) -> Result<()> {
         let payer = signer.builtin_address()?;
         let old = balance(vm, payer)?;
         let (fee, outcome) = execute(vm, height, signer, action)?;
@@ -1090,11 +1100,12 @@ mod tests {
     }
 
     fn register(vm: &TestVm, height: u32, validator: &TestSigner, withdrawal: &TestSigner, amount: u64) -> Result<()> {
-        accept(vm, height, validator, BuiltinAction::BondValidator {
-            amount,
-            withdrawal: BuiltinAddress::Transparent(withdrawal.address()?),
-            commission: 12,
-        })?;
+        accept(
+            vm,
+            height,
+            validator,
+            IntentAction::bond_validator(BuiltinAddress::Transparent(withdrawal.address()?), amount, 12),
+        )?;
         Ok(())
     }
 
@@ -1111,20 +1122,17 @@ mod tests {
         let withdrawal = authority.builtin_address()?;
         for member in [&validator, &TestSigner::legacy(75)?, &TestSigner::legacy(76)?] {
             fund(&vm, member)?;
-            accept(&vm, height, member, BuiltinAction::BondValidator {
-                amount: MIN_VALIDATOR_STAKE,
-                withdrawal,
-                commission: 0,
-            })?;
+            accept(&vm, height, member, IntentAction::bond_validator(withdrawal, MIN_VALIDATOR_STAKE, 0))?;
         }
         let staker = owner.builtin_address()?;
         let recipient = payout.builtin_address()?;
-        accept(&vm, height, &owner, BuiltinAction::BondPublic {
-            validator: validator.builtin_address()?,
-            withdrawal: recipient,
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
-        accept(&vm, height, &validator, BuiltinAction::SetValidatorState { is_open: false })?;
+        accept(
+            &vm,
+            height,
+            &owner,
+            IntentAction::bond_public(validator.builtin_address()?, recipient, MIN_DELEGATOR_STAKE),
+        )?;
+        accept(&vm, height, &validator, IntentAction::set_validator_state(false))?;
         let mapping = |name: &str| vm.finalize_store().get_mapping_speculative(ProgramID::credits(), name.parse()?);
         let raw = StakingMappings {
             committee: mapping("committee")?,
@@ -1134,9 +1142,9 @@ mod tests {
         let (committee, positions) = raw.into_stakes(10, true)?;
         ensure_stakers_matches(&committee, &positions)?;
         assert_eq!(committee.get_stake(validator.legacy_address()?), MIN_VALIDATOR_STAKE + MIN_DELEGATOR_STAKE);
-        accept(&vm, height, &payout, BuiltinAction::UnbondPublic { staker, amount: MIN_DELEGATOR_STAKE })?;
+        accept(&vm, height, &payout, IntentAction::unbond_public(staker, MIN_DELEGATOR_STAKE))?;
         let before = balance(&vm, recipient)?;
-        accept(&vm, height + UNBONDING_DELAY, &validator, BuiltinAction::ClaimUnbondPublic { staker })?;
+        accept(&vm, height + UNBONDING_DELAY, &validator, IntentAction::claim_unbond_public(staker))?;
         assert_eq!(balance(&vm, recipient)?, before + MIN_DELEGATOR_STAKE);
         Ok(())
     }
@@ -1151,11 +1159,8 @@ mod tests {
         let validator_address = validator.address()?;
         let validator_key = t_key(&validator_address);
         let state = TestStake::new(vm.finalize_store())?;
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: owner,
-            amount: MIN_DELEGATOR_STAKE,
-        };
+        let deposit =
+            IntentAction::bond_public(BuiltinAddress::Transparent(validator_address), owner, MIN_DELEGATOR_STAKE);
 
         assert_eq!(height, CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?);
         let opening_balance = balance(&vm, owner)?;
@@ -1195,24 +1200,25 @@ mod tests {
         let staker_key = mixed_staker_key(owner)?;
         let staker_address = staker.legacy_address()?;
         let state = TestStake::new(vm.finalize_store())?;
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator.address()?),
-            withdrawal: destination,
-            amount: 2 * MIN_DELEGATOR_STAKE,
-        };
+        let deposit = IntentAction::bond_public(
+            BuiltinAddress::Transparent(validator.address()?),
+            destination,
+            2 * MIN_DELEGATOR_STAKE,
+        );
         accept(&vm, height, &staker, deposit)?;
 
-        let partial =
-            BuiltinAction::UnbondPublic { staker: BuiltinAddress::Legacy(staker_address), amount: MIN_DELEGATOR_STAKE };
+        let partial = IntentAction::unbond_public(BuiltinAddress::Legacy(staker_address), MIN_DELEGATOR_STAKE);
         decline(&vm, height, &staker, partial.clone())?;
-        decline(&vm, height, &recipient, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Legacy(staker_address),
-            amount: u64::MAX,
-        })?;
+        decline(
+            &vm,
+            height,
+            &recipient,
+            IntentAction::unbond_public(BuiltinAddress::Legacy(staker_address), u64::MAX),
+        )?;
         assert!(state.unbond(&staker_key)?.is_none());
         accept(&vm, height, &recipient, partial)?;
         assert_eq!(state.bond(&staker_key)?.context("Missing residual bond")?.amount, MIN_DELEGATOR_STAKE);
-        let claim = BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Legacy(staker_address) };
+        let claim = IntentAction::claim_unbond_public(BuiltinAddress::Legacy(staker_address));
         let payout_height = height + UNBONDING_DELAY;
         decline(&vm, payout_height - 1, &claimer, claim.clone())?;
         let opening = balance(&vm, destination)?;
@@ -1224,18 +1230,20 @@ mod tests {
         decline(&vm, payout_height, &claimer, claim.clone())?;
         assert_eq!(balance(&vm, destination)?, opening + MIN_DELEGATOR_STAKE);
 
-        accept(&vm, payout_height, &recipient, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Legacy(staker_address),
-            amount: 1,
-        })?;
+        accept(&vm, payout_height, &recipient, IntentAction::unbond_public(BuiltinAddress::Legacy(staker_address), 1))?;
         assert!(state.bond(&staker_key)?.is_none());
         assert_eq!(state.unbond(&staker_key)?.context("Missing final unbond")?.amount, MIN_DELEGATOR_STAKE);
         assert_eq!(state.staking_count(DELEGATOR_COUNT_KEY)?, 0);
-        decline(&vm, payout_height, &staker, BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator.address()?),
-            withdrawal: claimer.builtin_address()?,
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
+        decline(
+            &vm,
+            payout_height,
+            &staker,
+            IntentAction::bond_public(
+                BuiltinAddress::Transparent(validator.address()?),
+                claimer.builtin_address()?,
+                MIN_DELEGATOR_STAKE,
+            ),
+        )?;
         let opening = balance(&vm, destination)?;
         accept(&vm, payout_height + UNBONDING_DELAY, &claimer, claim)?;
         assert_eq!(balance(&vm, destination)?, opening + MIN_DELEGATOR_STAKE);
@@ -1253,29 +1261,37 @@ mod tests {
         for signer in [&staker, &transparent_staker] {
             fund(&vm, signer)?;
         }
-        accept(&vm, height, &transparent_staker, BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(transparent_staker.address()?),
-            amount: 2 * MIN_DELEGATOR_STAKE,
-        })?;
+        accept(
+            &vm,
+            height,
+            &transparent_staker,
+            IntentAction::bond_public(
+                BuiltinAddress::Transparent(validator_address),
+                BuiltinAddress::Transparent(transparent_staker.address()?),
+                2 * MIN_DELEGATOR_STAKE,
+            ),
+        )?;
         let self_bond = MIN_VALIDATOR_STAKE - 2 * MIN_DELEGATOR_STAKE;
         register(&vm, height, &validator, &validator_withdrawal, self_bond)?;
-        accept(&vm, height, &staker, BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: recipient,
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
-        accept(&vm, height, &validator_withdrawal, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Transparent(validator_address),
-            amount: MIN_BOND_CALL,
-        })?;
+        accept(
+            &vm,
+            height,
+            &staker,
+            IntentAction::bond_public(BuiltinAddress::Transparent(validator_address), recipient, MIN_DELEGATOR_STAKE),
+        )?;
+        accept(
+            &vm,
+            height,
+            &validator_withdrawal,
+            IntentAction::unbond_public(BuiltinAddress::Transparent(validator_address), MIN_BOND_CALL),
+        )?;
 
         let mut state = TestStake::new(vm.finalize_store())?;
         let owner = staker.builtin_address()?;
         let staker_key = mixed_staker_key(owner)?;
         let validator_key = t_key(&validator_address);
         assert!(state.validator(&validator_key)?.is_some());
-        let exit = BuiltinAction::UnbondPublic { staker: BuiltinAddress::Legacy(staker.legacy_address()?), amount: 0 };
+        let exit = IntentAction::unbond_public(BuiltinAddress::Legacy(staker.legacy_address()?), 0);
         decline(&vm, height, &validator, exit.clone())?;
         let validator_pending = state.unbond(&validator_key)?.context("Missing partial validator unbond")?;
         state.write_unbond(&validator_key, NativeUnbond { amount: u64::MAX, ..validator_pending })?;
@@ -1299,7 +1315,7 @@ mod tests {
         let pending = state.unbond(&validator_key)?.context("Missing validator exit")?;
         assert_eq!(pending.amount, self_bond);
         assert_eq!(pending.maturity, height + 1 + UNBONDING_DELAY);
-        let claim = BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Legacy(staker.legacy_address()?) };
+        let claim = IntentAction::claim_unbond_public(BuiltinAddress::Legacy(staker.legacy_address()?));
         let payer_balance = balance(&vm, owner)?;
         let (fee, outcome) = execute(&vm, pending.maturity, &staker, claim.clone())?;
         assert!(matches!(outcome, BuiltinOutcome::Accepted(operations) if operations.len() == 4));
@@ -1321,11 +1337,8 @@ mod tests {
         let old_key = Plaintext::from(Literal::Address(staker.legacy_address()?));
         let mut state = TestStake::new(vm.finalize_store())?;
         let validator_address = validator.address()?;
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: owner,
-            amount: MIN_DELEGATOR_STAKE,
-        };
+        let deposit =
+            IntentAction::bond_public(BuiltinAddress::Transparent(validator_address), owner, MIN_DELEGATOR_STAKE);
         let credits = ProgramID::credits();
         let store = vm.finalize_store();
         assert_eq!(key, old_key);
@@ -1344,9 +1357,12 @@ mod tests {
         accept(&vm, height, &staker, deposit.clone())?;
         assert_eq!(state.bond(&key)?.context("Missing new position")?.amount, MIN_DELEGATOR_STAKE);
         assert!(state.unbond(&key)?.is_some());
-        accept(&vm, height + 1, &staker, BuiltinAction::ClaimUnbondPublic {
-            staker: BuiltinAddress::Legacy(staker.legacy_address()?),
-        })?;
+        accept(
+            &vm,
+            height + 1,
+            &staker,
+            IntentAction::claim_unbond_public(BuiltinAddress::Legacy(staker.legacy_address()?)),
+        )?;
         assert!(state.unbond(&key)?.is_none());
         assert_eq!(state.withdrawal_for_staker(&key, owner)?, Some(owner));
         accept(&vm, height + 1, &staker, deposit)?;
@@ -1367,10 +1383,8 @@ mod tests {
         let key = mixed_staker_key(owner)?;
         let state = TestStake::new(vm.finalize_store())?;
         let validator_address = validator.address()?;
-        let deposit = |withdrawal, amount| BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal,
-            amount,
+        let deposit = |withdrawal, amount| {
+            IntentAction::bond_public(BuiltinAddress::Transparent(validator_address), withdrawal, amount)
         };
         decline(&vm, height, &staker, deposit(owner, MIN_DELEGATOR_STAKE - 1))?;
         decline(&vm, height, &staker, deposit(owner, 2 * MIN_VALIDATOR_STAKE))?;
@@ -1385,7 +1399,7 @@ mod tests {
         accept(&vm, height, &staker, deposit(owner, MIN_DELEGATOR_STAKE))?;
         let newcomer_address = newcomer.builtin_address()?;
         decline(&vm, height, &newcomer, deposit(newcomer_address, MIN_DELEGATOR_STAKE))?;
-        accept(&vm, height, &validator, BuiltinAction::SetValidatorState { is_open: false })?;
+        accept(&vm, height, &validator, IntentAction::set_validator_state(false))?;
         let before = balance(&vm, owner)?;
         assert!(execute(&vm, height, &staker, deposit(owner, MIN_BOND_CALL - 1)).is_err());
         assert_eq!(balance(&vm, owner)?, before);
@@ -1394,10 +1408,15 @@ mod tests {
         assert_eq!(state.bond(&key)?.context("Missing topped-up bond")?.amount, MIN_DELEGATOR_STAKE + MIN_BOND_CALL);
         assert_eq!(state.staking_count(DELEGATOR_COUNT_KEY)?, MAX_DELEGATORS);
 
-        accept(&vm, height, &staker, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Legacy(staker.legacy_address()?),
-            amount: MIN_DELEGATOR_STAKE + MIN_BOND_CALL,
-        })?;
+        accept(
+            &vm,
+            height,
+            &staker,
+            IntentAction::unbond_public(
+                BuiltinAddress::Legacy(staker.legacy_address()?),
+                MIN_DELEGATOR_STAKE + MIN_BOND_CALL,
+            ),
+        )?;
         decline(&vm, height, &newcomer, deposit(newcomer_address, MIN_DELEGATOR_STAKE))?;
         assert!(state.withdrawal_for_staker(&mixed_staker_key(newcomer_address)?, newcomer_address)?.is_none());
         Ok(())
@@ -1414,22 +1433,24 @@ mod tests {
         let staker_key = mixed_staker_key(owner)?;
         let state = TestStake::new(vm.finalize_store())?;
         let staker_address = staker.legacy_address()?;
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator.address()?),
-            withdrawal: destination,
-            amount: MIN_DELEGATOR_STAKE,
-        };
+        let deposit = IntentAction::bond_public(
+            BuiltinAddress::Transparent(validator.address()?),
+            destination,
+            MIN_DELEGATOR_STAKE,
+        );
         assert!(matches!(execute(&vm, height, &staker, deposit.clone())?.1, BuiltinOutcome::UnpayableFee));
         assert!(state.withdrawal_for_staker(&staker_key, owner)?.is_none());
         fund(&vm, &staker)?;
         fund(&vm, &claimer)?;
         accept(&vm, height, &staker, deposit)?;
-        accept(&vm, height, &claimer, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Legacy(staker_address),
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
+        accept(
+            &vm,
+            height,
+            &claimer,
+            IntentAction::unbond_public(BuiltinAddress::Legacy(staker_address), MIN_DELEGATOR_STAKE),
+        )?;
 
-        let claim = BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Legacy(staker_address) };
+        let claim = IntentAction::claim_unbond_public(BuiltinAddress::Legacy(staker_address));
         let maturity = height + UNBONDING_DELAY;
         set_balance(&vm, destination, u64::MAX)?;
         decline(&vm, maturity, &claimer, claim.clone())?;
@@ -1477,72 +1498,99 @@ mod tests {
         }
         let state = TestStake::new(vm.finalize_store())?;
 
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(staker_withdrawal.address()?),
-            amount: MIN_VALIDATOR_STAKE - MIN_VALIDATOR_SELF_STAKE,
-        };
-        let transfer = BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(staker_address), amount: 0 };
+        let deposit = IntentAction::bond_public(
+            BuiltinAddress::Transparent(validator_address),
+            BuiltinAddress::Transparent(staker_withdrawal.address()?),
+            MIN_VALIDATOR_STAKE - MIN_VALIDATOR_SELF_STAKE,
+        );
+        let transfer = IntentAction::transfer_public(BuiltinAddress::Transparent(staker_address), 0);
         assert!(execute(&vm, height - 1, &staker, transfer).is_err());
         let staker_balance = state.amount_at(ProgramID::credits(), "account", &staker_key)?;
         assert!(execute(&vm, height - 1, &staker, deposit.clone()).is_err());
         assert_eq!(state.amount_at(ProgramID::credits(), "account", &staker_key)?, staker_balance);
-        decline(&vm, height, &staker, BuiltinAction::BondPublic {
-            amount: MIN_BOND_CALL,
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(staker_withdrawal.address()?),
-        })?;
+        decline(
+            &vm,
+            height,
+            &staker,
+            IntentAction::bond_public(
+                BuiltinAddress::Transparent(validator_address),
+                BuiltinAddress::Transparent(staker_withdrawal.address()?),
+                MIN_BOND_CALL,
+            ),
+        )?;
         assert!(state.withdrawal(&staker_key)?.is_none());
         assert_eq!(state.staking_count(DELEGATOR_COUNT_KEY)?, 0);
         assert_eq!(accept(&vm, height, &staker, deposit)?.len(), 6);
         assert!(state.validator(&validator_key)?.is_none());
         assert_eq!(state.staking_count(DELEGATOR_COUNT_KEY)?, 1);
 
-        let register = BuiltinAction::BondValidator {
-            withdrawal: BuiltinAddress::Transparent(validator_withdrawal.address()?),
-            amount: MIN_VALIDATOR_SELF_STAKE,
-            commission: 12,
-        };
+        let register = IntentAction::bond_validator(
+            BuiltinAddress::Transparent(validator_withdrawal.address()?),
+            MIN_VALIDATOR_SELF_STAKE,
+            12,
+        );
         decline(&vm, height, &staker, register.clone())?;
         assert!(
-            execute(&vm, height, &validator, BuiltinAction::BondValidator {
-                withdrawal: BuiltinAddress::Transparent(validator_address),
-                amount: MIN_VALIDATOR_SELF_STAKE,
-                commission: 12,
-            })
+            execute(
+                &vm,
+                height,
+                &validator,
+                IntentAction::bond_validator(
+                    BuiltinAddress::Transparent(validator_address),
+                    MIN_VALIDATOR_SELF_STAKE,
+                    12
+                )
+            )
             .is_err()
         );
         assert_eq!(accept(&vm, height, &validator, register)?.len(), 7);
         assert_eq!(state.staking_count(COMMITTEE_COUNT_KEY)?, 1);
         assert_eq!(state.amount("delegated", &validator_key)?, Some(MIN_VALIDATOR_STAKE));
-        decline(&vm, height, &validator, BuiltinAction::BondValidator {
-            withdrawal: BuiltinAddress::Transparent(validator_withdrawal.address()?),
-            amount: MIN_BOND_CALL,
-            commission: 13,
-        })?;
+        decline(
+            &vm,
+            height,
+            &validator,
+            IntentAction::bond_validator(
+                BuiltinAddress::Transparent(validator_withdrawal.address()?),
+                MIN_BOND_CALL,
+                13,
+            ),
+        )?;
         assert_eq!(state.validator(&validator_key)?.context("Missing validator")?.commission, 12);
 
-        accept(&vm, height, &validator, BuiltinAction::SetValidatorState { is_open: false })?;
-        decline(&vm, height, &newcomer, BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(newcomer.address()?),
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
+        accept(&vm, height, &validator, IntentAction::set_validator_state(false))?;
+        decline(
+            &vm,
+            height,
+            &newcomer,
+            IntentAction::bond_public(
+                BuiltinAddress::Transparent(validator_address),
+                BuiltinAddress::Transparent(newcomer.address()?),
+                MIN_DELEGATOR_STAKE,
+            ),
+        )?;
         assert!(state.withdrawal(&newcomer_key)?.is_none());
-        accept(&vm, height, &staker, BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(staker_withdrawal.address()?),
-            amount: MIN_BOND_CALL,
-        })?;
+        accept(
+            &vm,
+            height,
+            &staker,
+            IntentAction::bond_public(
+                BuiltinAddress::Transparent(validator_address),
+                BuiltinAddress::Transparent(staker_withdrawal.address()?),
+                MIN_BOND_CALL,
+            ),
+        )?;
         assert!(!state.validator(&validator_key)?.context("Missing validator")?.is_open);
         assert_eq!(state.staking_count(DELEGATOR_COUNT_KEY)?, 1);
 
-        let exit = BuiltinAction::UnbondPublic { staker: BuiltinAddress::Transparent(staker_address), amount: 0 };
+        let exit = IntentAction::unbond_public(BuiltinAddress::Transparent(staker_address), 0);
         decline(&vm, height, &staker, exit.clone())?;
-        decline(&vm, height, &validator_withdrawal, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Transparent(staker_address),
-            amount: u64::MAX,
-        })?;
+        decline(
+            &vm,
+            height,
+            &validator_withdrawal,
+            IntentAction::unbond_public(BuiltinAddress::Transparent(staker_address), u64::MAX),
+        )?;
         assert!(state.unbond(&staker_key)?.is_none());
         let operations = accept(&vm, height, &validator_withdrawal, exit)?;
         assert_eq!(operations.len(), 10);
@@ -1556,7 +1604,7 @@ mod tests {
         assert_eq!(unstaked.maturity, height + UNBONDING_DELAY);
         assert_eq!(state.unbond(&validator_key)?.context("Missing validator unbond")?.amount, MIN_VALIDATOR_SELF_STAKE);
 
-        let claim = BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Transparent(staker_address) };
+        let claim = IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker_address));
         decline(&vm, unstaked.maturity - 1, &newcomer, claim.clone())?;
         accept(&vm, unstaked.maturity, &newcomer, claim)?;
         let withdrawal_key = t_key(&staker_withdrawal.address()?);
@@ -1593,11 +1641,8 @@ mod tests {
             store.update_key_value(legacy, "committee".parse()?, key.clone(), legacy_member.clone())?;
         }
         let initial_bond = MIN_VALIDATOR_STAKE + 4 * MIN_DELEGATOR_STAKE;
-        let register = BuiltinAction::BondValidator {
-            withdrawal: BuiltinAddress::Transparent(third_party.address()?),
-            amount: initial_bond,
-            commission: 4,
-        };
+        let register =
+            IntentAction::bond_validator(BuiltinAddress::Transparent(third_party.address()?), initial_bond, 4);
         assert!(execute(&vm, height - 1, &validator, register.clone()).is_err());
         assert_eq!(
             state.amount_at(ProgramID::credits(), "account", &t_key(&validator_address))?,
@@ -1615,29 +1660,34 @@ mod tests {
             legacy_count_key.clone(),
             Value::from(Plaintext::from(Literal::U32(U32::new(MAX_DELEGATORS)))),
         )?;
-        let deposit = BuiltinAction::BondPublic {
-            validator: BuiltinAddress::Transparent(validator_address),
-            withdrawal: BuiltinAddress::Transparent(staker_address),
-            amount: 2 * MIN_DELEGATOR_STAKE,
-        };
+        let deposit = IntentAction::bond_public(
+            BuiltinAddress::Transparent(validator_address),
+            BuiltinAddress::Transparent(staker_address),
+            2 * MIN_DELEGATOR_STAKE,
+        );
         decline(&vm, height, &staker, deposit.clone())?;
         assert!(state.withdrawal(&t_key(&staker_address))?.is_none());
         store.remove_key_value(legacy, legacy_metadata, &legacy_count_key)?;
         accept(&vm, height, &staker, deposit)?;
 
-        accept(&vm, height, &staker, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Transparent(staker_address),
-            amount: MIN_DELEGATOR_STAKE,
-        })?;
+        accept(
+            &vm,
+            height,
+            &staker,
+            IntentAction::unbond_public(BuiltinAddress::Transparent(staker_address), MIN_DELEGATOR_STAKE),
+        )?;
         let staker_key = t_key(&staker_address);
         assert_eq!(state.bond(&staker_key)?.context("Missing residual delegation")?.amount, MIN_DELEGATOR_STAKE);
         let pending = state.unbond(&staker_key)?.context("Missing partial unbond")?;
         assert_eq!(pending.amount, MIN_DELEGATOR_STAKE);
         let balance_before_claim =
             state.amount_at(ProgramID::credits(), "account", &staker_key)?.context("Missing staker balance")?;
-        accept(&vm, pending.maturity, &third_party, BuiltinAction::ClaimUnbondPublic {
-            staker: BuiltinAddress::Transparent(staker_address),
-        })?;
+        accept(
+            &vm,
+            pending.maturity,
+            &third_party,
+            IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker_address)),
+        )?;
         assert_eq!(
             state.amount_at(ProgramID::credits(), "account", &staker_key)?,
             Some(balance_before_claim + pending.amount)
@@ -1647,10 +1697,12 @@ mod tests {
 
         let validator_key = t_key(&validator_address);
         let validator_exit_height = pending.maturity + 1;
-        accept(&vm, validator_exit_height, &third_party, BuiltinAction::UnbondPublic {
-            staker: BuiltinAddress::Transparent(validator_address),
-            amount: MIN_BOND_CALL,
-        })?;
+        accept(
+            &vm,
+            validator_exit_height,
+            &third_party,
+            IntentAction::unbond_public(BuiltinAddress::Transparent(validator_address), MIN_BOND_CALL),
+        )?;
         assert!(state.validator(&validator_key)?.is_some());
         assert_eq!(
             state.bond(&validator_key)?.context("Missing residual self-bond")?.amount,
@@ -1678,7 +1730,7 @@ mod tests {
             t_key(&staker),
             Value::from(amount_value(1)),
         )?;
-        decline(&vm, height, &payer, BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Transparent(staker) })?;
+        decline(&vm, height, &payer, IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker)))?;
         assert!(state.amount_at(ProgramID::credits(), "account", &payer_key)? < initial);
         Ok(())
     }
@@ -1702,12 +1754,22 @@ mod tests {
             state.write("delegated", &key, amount_value(MIN_VALIDATOR_STAKE))?;
         }
         let build = |action, nonce| -> Result<ProtocolVote<CurrentNetwork>> {
-            let vote = ProofSwitchVote {
-                network_id: CurrentNetwork::ID,
-                system: ProofSystem::Varuna,
-                action,
-                nonce,
-                expires: height + 10,
+            let vote = if action == 3 || action == 4 {
+                ProtocolVoteMessage::DeploymentFreeze(snarkvm_ledger_block::FreezeVote {
+                    network_id: CurrentNetwork::ID,
+                    action: action - 2,
+                    duration: if action == 3 { 150 } else { 0 },
+                    nonce,
+                    expires: height + 10,
+                })
+            } else {
+                ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                    network_id: CurrentNetwork::ID,
+                    system: ProofSystem::Varuna,
+                    action,
+                    nonce,
+                    expires: height + 10,
+                })
             };
             let fields = vote.to_fields::<CurrentNetwork>()?;
             let bytes = vote.signing_bytes()?;
@@ -1738,23 +1800,23 @@ mod tests {
         assert!(!vm.check_protocol_vote(&enable, height)?);
         for mutation in 0..6 {
             let mut bad = disable.clone();
+            let ProtocolVoteMessage::ProofSwitch(vote) = &mut bad.vote else { bail!("Expected proof switch") };
             match mutation {
                 0 => {
                     bad.entries.pop();
                 }
                 1 => bad.entries.push(bad.entries[0].clone()),
                 2 => bad.entries[0].0 = ValidatorIdentity::Legacy(payer.legacy_address()?),
-                3 => bad.vote.network_id += 1,
-                4 => bad.vote.action = 3,
-                _ => bad.vote.expires += 1,
+                3 => vote.network_id += 1,
+                4 => vote.action = 3,
+                _ => vote.expires += 1,
             }
             assert!(!vm.check_protocol_vote(&bad, height)?);
-            decline(&vm, height, payer, BuiltinAction::ProtocolVote(Box::new(bad)))?;
+            decline(&vm, height, payer, IntentAction::ProtocolVote(Box::new(bad)))?;
         }
         let before = balance(&vm, payer.builtin_address()?)?;
-        let execute_vote = |at, vote: ProtocolVote<CurrentNetwork>| {
-            accept(&vm, at, payer, BuiltinAction::ProtocolVote(Box::new(vote)))
-        };
+        let execute_vote =
+            |at, vote: ProtocolVote<CurrentNetwork>| accept(&vm, at, payer, IntentAction::ProtocolVote(Box::new(vote)));
         let freeze = build(3, 0)?;
         let thaw = build(4, 1)?;
         assert!(!vm.check_protocol_vote(&thaw, height)?);
@@ -1762,7 +1824,7 @@ mod tests {
         assert!(!vm.check_protocol_vote(&freeze, height)?);
         assert!(!vm.is_deployment_frozen_at(height + 59)?);
         assert!(vm.is_deployment_frozen_at(height + 60)?);
-        assert!(!vm.is_deployment_frozen_at(height + 201_600)?);
+        assert!(!vm.is_deployment_frozen_at(height + 150)?);
         assert!(!vm.are_proofs_disabled_at(height + 60)?);
         execute_vote(height, disable.clone())?;
         assert!(vm.check_protocol_vote(&thaw, height + 1)?);
@@ -1783,7 +1845,7 @@ mod tests {
             let state = crate::vm::test_helpers::sample_finalize_state(height);
             let mut committee = None;
             for (action, nonce, expected) in [(1, 2, true), (1, 2, false), (2, 3, true)] {
-                let signed = payer.sign(height, BuiltinAction::ProtocolVote(Box::new(build(action, nonce)?)))?;
+                let signed = payer.sign(height, IntentAction::ProtocolVote(Box::new(build(action, nonce)?)))?;
                 signed.verify()?;
                 let outcome = vm.finalize_builtin_with_committee(&signed, state, &mut committee)?;
                 assert_eq!(matches!(outcome, BuiltinOutcome::Accepted(_)), expected);
@@ -1798,6 +1860,24 @@ mod tests {
 
     #[test]
     fn test_staking_admission() -> Result<()> {
+        let (vm, _) = staking_vm()?;
+        let signer = TestSigner::ml_dsa(119).builtin_address()?;
+        let IntentAction::Call(call) = IntentAction::transfer_public(signer, 1) else { bail!("Expected a transfer") };
+        let mut reversed = call.inputs.clone();
+        reversed.reverse();
+        for bad in [
+            ProoflessCall { program_id: "other.aleo".parse()?, ..call.clone() },
+            ProoflessCall { edition: 1, ..call.clone() },
+            ProoflessCall { function_name: "fee_public".parse()?, ..call.clone() },
+            ProoflessCall { inputs: vec![], ..call.clone() },
+            ProoflessCall { inputs: reversed, ..call.clone() },
+        ] {
+            assert!(vm.evaluate_proofless_call(signer, &bad).is_err());
+        }
+        let check_credits_inputs = |signer, action: &IntentAction<CurrentNetwork>| -> Result<()> {
+            let IntentAction::Call(call) = action else { bail!("Expected a call") };
+            vm.evaluate_proofless_call(signer, call).map(drop)
+        };
         let legacy = TestSigner::legacy(117)?.builtin_address()?;
         let new = TestSigner::ml_dsa(119).builtin_address()?;
         for (signer, other) in [(legacy, new), (new, legacy)] {
@@ -1808,8 +1888,7 @@ mod tests {
                 (other, MIN_BOND_CALL, 100, true),
             ] {
                 assert_eq!(
-                    check_credits_inputs(signer, &BuiltinAction::BondValidator { withdrawal, amount, commission })
-                        .is_ok(),
+                    check_credits_inputs(signer, &IntentAction::bond_validator(withdrawal, amount, commission)).is_ok(),
                     valid
                 );
             }
@@ -1817,8 +1896,7 @@ mod tests {
                 [(signer, MIN_BOND_CALL, false), (other, MIN_BOND_CALL - 1, false), (other, MIN_BOND_CALL, true)]
             {
                 assert_eq!(
-                    check_credits_inputs(signer, &BuiltinAction::BondPublic { validator, withdrawal: signer, amount })
-                        .is_ok(),
+                    check_credits_inputs(signer, &IntentAction::bond_public(validator, signer, amount)).is_ok(),
                     valid
                 );
             }
@@ -1834,23 +1912,17 @@ mod tests {
         fund(&vm, &legacy)?;
         let recipient = legacy.builtin_address()?;
         let destination = TestSigner::legacy(46)?.builtin_address()?;
-        accept(&vm, height, &legacy, BuiltinAction::Transfer { recipient: destination, amount: MIN_BOND_CALL })?;
+        accept(&vm, height, &legacy, IntentAction::transfer_public(destination, MIN_BOND_CALL))?;
         assert_eq!(balance(&vm, destination)?, MIN_BOND_CALL);
         for signer in [&validator, &other] {
-            let reverse = BuiltinAction::Transfer { recipient, amount: MIN_BOND_CALL };
+            let reverse = IntentAction::transfer_public(recipient, MIN_BOND_CALL);
             assert!(execute(&vm, height - 1, signer, reverse.clone()).is_err());
             let before = balance(&vm, recipient)?;
             accept(&vm, height, signer, reverse)?;
             assert_eq!(balance(&vm, recipient)?, before + MIN_BOND_CALL);
-            accept(&vm, height, &legacy, BuiltinAction::Transfer {
-                recipient: signer.builtin_address()?,
-                amount: MIN_BOND_CALL,
-            })?;
+            accept(&vm, height, &legacy, IntentAction::transfer_public(signer.builtin_address()?, MIN_BOND_CALL))?;
         }
-        accept(&vm, height, &validator, BuiltinAction::Transfer {
-            recipient: other.builtin_address()?,
-            amount: MIN_BOND_CALL,
-        })?;
+        accept(&vm, height, &validator, IntentAction::transfer_public(other.builtin_address()?, MIN_BOND_CALL))?;
         Ok(())
     }
 
@@ -1867,7 +1939,7 @@ mod tests {
         let account = "account".parse()?;
         let legacy_account = Plaintext::from(Literal::Address(legacy));
         let payer = BuiltinAddress::Legacy(legacy);
-        let mut deposit = BuiltinBody {
+        let mut deposit = IntentBody {
             network: CurrentNetwork::ID,
             genesis: Default::default(),
             state_root: Default::default(),
@@ -1876,13 +1948,10 @@ mod tests {
             priority_fee: 7,
             salt: [0; 32],
             signer: payer,
-            action: BuiltinAction::Transfer {
-                recipient: BuiltinAddress::Transparent(p521.address()?),
-                amount: 100 * MIN_BOND_CALL,
-            },
+            action: IntentAction::transfer_public(BuiltinAddress::Transparent(p521.address()?), 100 * MIN_BOND_CALL),
         };
         deposit.base_fee = deposit.minimum_base_fee()?;
-        let deposit = SignedBuiltin::sign_legacy(deposit, &legacy_key, rng)?;
+        let deposit = SignedIntent::sign_legacy(deposit, &legacy_key, rng)?;
         let legacy_opening = 200 * MIN_BOND_CALL;
         store.update_key_value(
             ProgramID::credits(),
@@ -1894,18 +1963,22 @@ mod tests {
             atomic_batch_scope!(store, { vm.finalize_builtin(&deposit, crate::vm::test_helpers::sample_finalize_state(height)) })?,
             BuiltinOutcome::Accepted(operations) if operations.len() == 3
         ));
-        let (transfer_fee, transfer) = execute(&vm, height, &p521, BuiltinAction::Transfer {
-            recipient: BuiltinAddress::Transparent(ml_dsa.address()?),
-            amount: 10 * MIN_BOND_CALL,
-        })?;
+        let (transfer_fee, transfer) = execute(
+            &vm,
+            height,
+            &p521,
+            IntentAction::transfer_public(BuiltinAddress::Transparent(ml_dsa.address()?), 10 * MIN_BOND_CALL),
+        )?;
         assert!(matches!(transfer, BuiltinOutcome::Accepted(operations) if operations.len() == 3));
         let (withdraw_fee, withdrawal) =
-            execute(&vm, height, &ml_dsa, BuiltinAction::Transfer { recipient: payer, amount: MIN_BOND_CALL })?;
+            execute(&vm, height, &ml_dsa, IntentAction::transfer_public(payer, MIN_BOND_CALL))?;
         assert!(matches!(withdrawal, BuiltinOutcome::Accepted(operations) if operations.len() == 3));
-        let (self_fee, self_transfer) = execute(&vm, height, &p521, BuiltinAction::Transfer {
-            recipient: BuiltinAddress::Transparent(p521.address()?),
-            amount: MIN_BOND_CALL,
-        })?;
+        let (self_fee, self_transfer) = execute(
+            &vm,
+            height,
+            &p521,
+            IntentAction::transfer_public(BuiltinAddress::Transparent(p521.address()?), MIN_BOND_CALL),
+        )?;
         assert!(matches!(self_transfer, BuiltinOutcome::Accepted(operations) if operations.len() == 3));
         let state = TestStake::new(store)?;
         assert_eq!(

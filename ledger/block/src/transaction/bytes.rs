@@ -92,19 +92,26 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            3 => {
+            3 | 4 => {
                 let id = N::TransactionID::read_le(&mut reader)?;
-                let signed = SignedBuiltin::read_unverified(&mut reader)?;
+                let signed = SignedIntent::read_unverified(
+                    if variant == 3 { ProoflessDomain::Builtin } else { ProoflessDomain::Execution },
+                    &mut reader,
+                )?;
                 if !unchecked {
-                    let root = *Self::builtin_tree(&signed.body).map_err(error)?.root();
+                    let root = *Self::intent_tree(&signed.body).map_err(error)?.root();
                     if *id != root {
                         return Err(error("Built-in transaction ID mismatch"));
                     }
                 }
-                let transaction = Self::Builtin(id, Box::new(signed));
+                let transaction = if variant == 3 {
+                    Self::Builtin(id, Box::new(signed))
+                } else {
+                    Self::ProoflessExecution(id, Box::new(signed))
+                };
                 (id, transaction)
             }
-            4.. => return Err(error("Invalid transaction variant")),
+            5.. => return Err(error("Invalid transaction variant")),
         };
 
         // Ensure the transaction ID matches.
@@ -145,7 +152,7 @@ impl<N: Network> FromBytes for FramedTransaction<N> {
 
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         let transaction = Transaction::read_le_with_unchecked(&mut reader, unchecked)?;
-        if transaction.is_builtin() && reader.read(&mut [0])? != 0 {
+        if transaction.is_proofless() && reader.read(&mut [0])? != 0 {
             return Err(error("Trailing bytes in built-in transaction"));
         }
         Ok(Self(transaction))
@@ -199,8 +206,9 @@ impl<N: Network> ToBytes for Transaction<N> {
                 // Write the fee.
                 fee.write_le(&mut writer)
             }
-            Self::Builtin(id, signed) => {
-                3u8.write_le(&mut writer)?;
+            Self::Builtin(id, signed) | Self::ProoflessExecution(id, signed) => {
+                self.check_intent_variant().map_err(error)?;
+                (if self.is_builtin() { 3u8 } else { 4u8 }).write_le(&mut writer)?;
                 id.write_le(&mut writer)?;
                 signed.write_le(&mut writer)
             }

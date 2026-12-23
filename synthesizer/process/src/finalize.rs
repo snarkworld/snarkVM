@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::*;
-use console::program::{Argument, FinalizeType, Future, Identifier, Register};
+use console::program::{FinalizeType, Future, Identifier, Register};
 use snarkvm_synthesizer_error::{FinalizeError, IndexedFinalizeError, IntoIndexedFinalize, indexed_finalize_bail};
 use snarkvm_synthesizer_program::{Await, FinalizeRegistersState, FinalizeStoreTrait, Operand, RegistersTrait};
 use snarkvm_utilities::try_vm_runtime;
@@ -24,30 +24,15 @@ use std::collections::HashSet;
 type TotalAwaits = usize;
 
 impl<N: Network> Stack<N> {
-    /// Executes the credits finalize scope with the operands of its async instruction.
-    pub fn finalize_builtin_credits(
+    /// Runs the future returned by a checked public function evaluation.
+    pub fn finalize_proofless_execution(
         self: &Arc<Self>,
         state: FinalizeGlobalState,
         store: &dyn FinalizeStoreTrait<N>,
-        function: Identifier<N>,
-        arguments: Vec<Plaintext<N>>,
+        future: &Future<N>,
     ) -> Result<Vec<FinalizeOperation<N>>> {
-        ensure!(
-            *self.program_id() == ProgramID::credits()
-                && matches!(
-                    function.to_string().as_str(),
-                    "transfer_public"
-                        | "bond_public"
-                        | "bond_validator"
-                        | "unbond_public"
-                        | "claim_unbond_public"
-                        | "set_validator_state"
-                ),
-            "Invalid built-in finalize scope"
-        );
-        let future =
-            Future::new(*self.program_id(), function, arguments.into_iter().map(Argument::Plaintext).collect());
-        let (operations, _) = finalize_future(state, store, self, &future, None, HashMap::new(), HashMap::new())?;
+        ensure!(self.program_id() == future.program_id(), "Unexpected finalize program");
+        let (operations, _) = finalize_future(state, store, self, future, None, HashMap::new(), HashMap::new())?;
         Ok(operations)
     }
 }

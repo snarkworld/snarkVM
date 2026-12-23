@@ -74,8 +74,14 @@ fn to_confirmed_tuple<N: Network>(
         ConfirmedTransaction::AcceptedBuiltin(index, tx, operations) => {
             Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, operations))
         }
+        ConfirmedTransaction::AcceptedProoflessExecution(index, tx, operations) => {
+            Ok((ConfirmedTxType::AcceptedProoflessExecution(index), tx, operations))
+        }
         ConfirmedTransaction::RejectedBuiltin(index, tx, operations) => {
             Ok((ConfirmedTxType::RejectedBuiltin(index), tx, operations))
+        }
+        ConfirmedTransaction::RejectedProoflessExecution(index, tx, operations) => {
+            Ok((ConfirmedTxType::RejectedProoflessExecution(index), tx, operations))
         }
         ConfirmedTransaction::AcceptedDeploy(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
@@ -105,8 +111,14 @@ fn to_confirmed_transaction<N: Network>(
         ConfirmedTxType::AcceptedBuiltin(index) => {
             ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
         }
+        ConfirmedTxType::AcceptedProoflessExecution(index) => {
+            ConfirmedTransaction::accepted_proofless_execution(index, transaction, finalize_operations)
+        }
         ConfirmedTxType::RejectedBuiltin(index) => {
             ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedProoflessExecution(index) => {
+            ConfirmedTransaction::rejected_proofless_execution(index, transaction, finalize_operations)
         }
         ConfirmedTxType::AcceptedDeploy(index) => {
             // Return the confirmed transaction.
@@ -1332,8 +1344,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
             return self.transaction_store().get_transaction(transaction_id);
         };
-        // A rejected built-in is stored under its original ID. Resolving it through its block would recurse.
-        if let Some(transaction @ Transaction::Builtin(..)) =
+        // A rejected signed intent is stored under its original ID. Resolving it through its block would recurse.
+        if let Some(transaction @ (Transaction::Builtin(..) | Transaction::ProoflessExecution(..))) =
             self.transaction_store().get_transaction(transaction_id)?
         {
             return Ok(Some(transaction));

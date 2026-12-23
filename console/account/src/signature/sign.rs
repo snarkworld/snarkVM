@@ -15,16 +15,37 @@
 
 use super::*;
 
-/// The string whose bytes derive the domain field of a built-in authorization (see `builtin_domain`).
-const BUILTIN_DOMAIN: &str = "aleo/builtin/v1";
+/// The kinds of transaction that an account signature authorizes in place of a proof. Each kind has
+/// its own domain field (see `Signature::proofless_domain_field`), so a signature for one kind never
+/// authorizes a transaction of another kind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProoflessDomain {
+    /// A proof-less execution: a call of a program function, whose finalize the node runs.
+    Execution,
+    /// A built-in: an action that the node implements in its own code.
+    Builtin,
+}
+
+impl ProoflessDomain {
+    /// Every domain. `Signature::sign` refuses a message that starts with the domain field of any of them.
+    const ALL: [Self; 2] = [Self::Execution, Self::Builtin];
+
+    /// Returns the name whose ASCII bytes derive the domain field.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Execution => "aleo/proofless/v1",
+            Self::Builtin => "aleo/builtin/v1",
+        }
+    }
+}
 
 impl<N: Network> Signature<N> {
     /// Returns a signature `(challenge, response, compute_key)` for a given message and RNG, where:
     ///     challenge := HashToScalar(nonce * G, pk_sig, pr_sig, address, message)
     ///     response := nonce - challenge * private_key.sk_sig()
     ///
-    /// A message that starts with the domain field of a built-in authorization is refused: only
-    /// `sign_builtin` signs it.
+    /// A message that starts with the domain field of a `ProoflessDomain` is refused: only
+    /// `sign_proofless` signs it.
     pub fn sign<R: Rng + CryptoRng>(private_key: &PrivateKey<N>, message: &[Field<N>], rng: &mut R) -> Result<Self> {
         Self::ensure_message_size(message)?;
         // Disallowing the case message[1] == N::hash_psd2(message[0]) to separate Signature::sign from Request::sign.
@@ -33,36 +54,47 @@ impl<N: Network> Signature<N> {
                 "Invalid message: message[1] == N::hash_psd2([message[0]]) is disallowed. Please construct a different message or use Request::sign."
             );
         }
-        // Disallowing the case message[0] == the built-in domain field to separate Signature::sign from Signature::sign_builtin.
-        if message.first() == Some(&Self::builtin_domain()?) {
-            bail!(
-                "Invalid message: a message that starts with the built-in domain field is disallowed. Please construct a different message or use Signature::sign_builtin."
-            );
+        // Disallowing the case message[0] == a proof-less domain field to separate Signature::sign from
+        // Signature::sign_proofless.
+        for domain in ProoflessDomain::ALL {
+            if message.first() == Some(&Self::proofless_domain_field(domain)?) {
+                bail!(
+                    "Invalid message: a message that starts with a proof-less domain field is disallowed. Please construct a different message or use Signature::sign_proofless."
+                );
+            }
         }
         Self::sign_unchecked(private_key, message, rng)
     }
 
-    /// Returns the authorization signature of a built-in transaction whose body bytes are `body`:
-    /// a signature over `Signature::builtin_message(body)`.
-    pub fn sign_builtin<R: Rng + CryptoRng>(private_key: &PrivateKey<N>, body: &[u8], rng: &mut R) -> Result<Self> {
-        let message = Self::builtin_message(body)?;
+    /// Returns the signature that authorizes a transaction of the kind `domain` whose body bytes are
+    /// `body`: a signature over `Signature::proofless_message(domain, body)`.
+    pub fn sign_proofless<R: Rng + CryptoRng>(
+        private_key: &PrivateKey<N>,
+        domain: ProoflessDomain,
+        body: &[u8],
+        rng: &mut R,
+    ) -> Result<Self> {
+        let message = Self::proofless_message(domain, body)?;
+        if domain == ProoflessDomain::Execution {
+            Self::ensure_message_size(&message)?;
+        }
         Self::sign_unchecked(private_key, &message, rng)
     }
 
-    /// Returns the message that the authorization of a built-in transaction signs, for the body bytes
-    /// `body`: the built-in domain field, then the byte length of the body as a field, then the bits
+    /// Returns the message that the authorization of a transaction of the kind `domain` signs, for the
+    /// body bytes `body`: the domain field, then the byte length of the body as a field, then the bits
     /// of the body, packed into fields as `sign_bits` packs them.
     ///
     /// `sign_bits` and `sign_bytes` pack at most `Field::size_in_data_bits()` bits into a field, so
-    /// no message they sign starts with the domain field, and `sign` refuses a message that does.
-    pub fn builtin_message(body: &[u8]) -> Result<Vec<Field<N>>> {
-        // The largest legacy-paid action is a deployment freeze with 64 ML-DSA-65 endorsements.
-        const MAX_BODY_BYTES: usize = 170 + 64 * (1 + 65 + 5326);
-        ensure!(body.len() <= MAX_BODY_BYTES, "Built-in body exceeds maximum size");
+    /// no message they sign starts with a domain field, and `sign` refuses a message that does.
+    pub fn proofless_message(domain: ProoflessDomain, body: &[u8]) -> Result<Vec<Field<N>>> {
+        // A legacy payer may submit a freeze with 64 full ML-DSA-65 endorsements.
+        const MAX_BODY_BYTES: usize = 174 + 64 * (1 + 65 + 5326);
+        ensure!(body.len() <= MAX_BODY_BYTES, "Signed intent exceeds maximum size");
         let bits = body.to_bits_le();
         let chunks = bits.chunks(Field::<N>::size_in_data_bits());
         let mut message = Vec::with_capacity(2 + chunks.len());
-        message.push(Self::builtin_domain()?);
+        message.push(Self::proofless_domain_field(domain)?);
         message.push(Field::from_u64(u64::try_from(body.len())?));
         for chunk in chunks {
             message.push(Field::from_bits_le(chunk)?);
@@ -70,13 +102,13 @@ impl<N: Network> Signature<N> {
         Ok(message)
     }
 
-    /// Returns the domain field of a built-in authorization: `2^252 + n`, where `n` is the
-    /// little-endian integer of the ASCII bytes of `aleo/builtin/v1`, and `252` is
-    /// `Field::size_in_data_bits()`. In hex, it is
-    /// `0x100000000000000000000000000000000031762f6e69746c6975622f6f656c61`, which is below the
-    /// field modulus.
-    fn builtin_domain() -> Result<Field<N>> {
-        let mut bits = BUILTIN_DOMAIN.as_bytes().to_bits_le();
+    /// Returns the domain field of `domain`: `2^252 + n`, where `n` is the little-endian integer of
+    /// the ASCII bytes of `domain.name()`, and `252` is `Field::size_in_data_bits()`. In hex, the
+    /// fields are `0x10000000000000000000000000000031762f7373656c666f6f72702f6f656c61` for
+    /// `aleo/proofless/v1` and `0x100000000000000000000000000000000031762f6e69746c6975622f6f656c61`
+    /// for `aleo/builtin/v1`. Both are below the field modulus.
+    fn proofless_domain_field(domain: ProoflessDomain) -> Result<Field<N>> {
+        let mut bits = domain.name().as_bytes().to_bits_le();
         bits.resize(Field::<N>::size_in_data_bits(), false);
         bits.push(true);
         Field::from_bits_le(&bits)
@@ -191,13 +223,13 @@ mod tests {
     fn test_builtin_domain() -> Result<()> {
         // `sign_bits` packs 252 bits into a field, and the domain field is 2^252 plus the bytes of the domain string.
         assert_eq!(Field::<CurrentNetwork>::size_in_data_bits(), 252);
-        let domain = Signature::<CurrentNetwork>::builtin_domain()?;
+        let domain = Signature::<CurrentNetwork>::proofless_domain_field(ProoflessDomain::Builtin)?;
         let expected = Field::<CurrentNetwork>::from_str(
             "7237005577332262213973186563042994240829630861230831166173197841851595713633field",
         )?;
         assert_eq!(domain, expected);
         let mut bytes = [0u8; 32];
-        bytes[..BUILTIN_DOMAIN.len()].copy_from_slice(BUILTIN_DOMAIN.as_bytes());
+        bytes[..ProoflessDomain::Builtin.name().len()].copy_from_slice(ProoflessDomain::Builtin.name().as_bytes());
         bytes[31] = 0x10;
         assert_eq!(domain.to_bytes_le()?, bytes);
         // The domain field is at least 2^252, so a field that packs 252 bits is never equal to it.
@@ -210,12 +242,12 @@ mod tests {
         let mut rng = TestRng::default();
         let key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
         let address = Address::try_from(&key)?;
-        let body = vec![0; 345_258];
-        let fields = Signature::<CurrentNetwork>::builtin_message(&body)?;
-        let sig = Signature::sign_builtin(&key, &body, &mut rng)?;
+        let body = vec![0; 345_262];
+        let fields = Signature::<CurrentNetwork>::proofless_message(ProoflessDomain::Builtin, &body)?;
+        let sig = Signature::sign_proofless(&key, ProoflessDomain::Builtin, &body, &mut rng)?;
         assert!(sig.verify_builtin(&address, &body)?);
         assert!(!sig.verify(&address, &fields));
-        assert!(Signature::<CurrentNetwork>::builtin_message(&vec![0; 345_259]).is_err());
+        assert!(Signature::<CurrentNetwork>::proofless_message(ProoflessDomain::Builtin, &vec![0; 345_263]).is_err());
         Ok(())
     }
 
@@ -224,18 +256,18 @@ mod tests {
         let mut rng = TestRng::default();
         let private_key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
         let address = Address::try_from(&private_key)?;
-        let domain = Signature::<CurrentNetwork>::builtin_domain()?;
+        let domain = Signature::<CurrentNetwork>::proofless_domain_field(ProoflessDomain::Builtin)?;
 
         for length in [0, 1, 31, 32, 194, 300] {
             let body: Vec<u8> = (0..length).map(|_| rng.random()).collect();
-            let message = Signature::<CurrentNetwork>::builtin_message(&body)?;
+            let message = Signature::<CurrentNetwork>::proofless_message(ProoflessDomain::Builtin, &body)?;
             assert_eq!(message[0], domain);
             assert_eq!(message[1], Field::from_u64(length as u64));
             let packed = body.to_bits_le().chunks(252).map(Field::from_bits_le).collect::<Result<Vec<_>>>()?;
             assert_eq!(message[2..], packed);
 
             // A round trip.
-            let signature = Signature::sign_builtin(&private_key, &body, &mut rng)?;
+            let signature = Signature::sign_proofless(&private_key, ProoflessDomain::Builtin, &body, &mut rng)?;
             assert!(signature.verify(&address, &message));
             // A signature of the bytes, as a wallet signs a message, is not a built-in authorization.
             let bytes_signature =
@@ -251,11 +283,19 @@ mod tests {
             if length > 0 {
                 let mut body = body.clone();
                 body[length - 1] ^= 1;
-                assert!(!signature.verify(&address, &Signature::<CurrentNetwork>::builtin_message(&body)?));
+                assert!(!signature.verify(
+                    &address,
+                    &Signature::<CurrentNetwork>::proofless_message(ProoflessDomain::Builtin, &body)?
+                ));
             }
             // A trailing zero byte changes the length, so it changes the message.
             let longer = [body.as_slice(), &[0]].concat();
-            assert!(!signature.verify(&address, &Signature::<CurrentNetwork>::builtin_message(&longer)?));
+            assert!(
+                !signature.verify(
+                    &address,
+                    &Signature::<CurrentNetwork>::proofless_message(ProoflessDomain::Builtin, &longer)?
+                )
+            );
 
             // `sign` refuses the message, and any message that starts with the domain field.
             let error = Signature::sign(&private_key, &message, &mut rng).unwrap_err();

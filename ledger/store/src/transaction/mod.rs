@@ -51,6 +51,7 @@ pub enum TransactionType {
     Fee,
     /// A native built-in transaction.
     Builtin,
+    ProoflessExecution,
 }
 
 /// A trait for transaction storage.
@@ -162,9 +163,16 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
         atomic_batch_scope!(self, {
             match transaction {
-                Transaction::Builtin(id, _) => {
+                Transaction::Builtin(id, _) | Transaction::ProoflessExecution(id, _) => {
                     ensure!(!self.id_map().contains_key_speculative(id)?, "Built-in intent '{id}' already stored");
-                    self.id_map().insert(*id, TransactionType::Builtin)?;
+                    self.id_map().insert(
+                        *id,
+                        if transaction.is_builtin() {
+                            TransactionType::Builtin
+                        } else {
+                            TransactionType::ProoflessExecution
+                        },
+                    )?;
                     self.builtin_map().insert(*id, transaction.clone())?;
                 }
                 Transaction::Deploy(..) => {
@@ -208,7 +216,9 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 TransactionType::Execute => self.execution_store().remove(transaction_id)?,
                 // Remove the fee transaction.
                 TransactionType::Fee => self.fee_store().remove(transaction_id)?,
-                TransactionType::Builtin => self.builtin_map().remove(transaction_id)?,
+                TransactionType::Builtin | TransactionType::ProoflessExecution => {
+                    self.builtin_map().remove(transaction_id)?
+                }
             }
             Ok(())
         })
@@ -281,13 +291,18 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
             // Return the execution transaction.
             TransactionType::Execute => self.execution_store().get_transaction(transaction_id),
             // Return the fee transaction.
-            TransactionType::Builtin => {
+            TransactionType::Builtin | TransactionType::ProoflessExecution => {
                 let tx = self
                     .builtin_map()
                     .get_confirmed(transaction_id)?
                     .ok_or_else(|| anyhow!("Missing built-in transaction '{transaction_id}'"))?;
                 ensure!(
-                    matches!(tx.as_ref(), Transaction::Builtin(id, _) if id == transaction_id),
+                    tx.id() == *transaction_id
+                        && matches!(
+                            (transaction_type, tx.as_ref()),
+                            (TransactionType::Builtin, Transaction::Builtin(..))
+                                | (TransactionType::ProoflessExecution, Transaction::ProoflessExecution(..))
+                        ),
                     "Corrupt built-in transaction '{transaction_id}'"
                 );
                 Ok(Some(tx.into_owned()))
@@ -403,7 +418,9 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Throw an error.
             TransactionType::Execute => bail!("Tried to get a deployment for execution transaction '{transaction_id}'"),
             // Throw an error.
-            TransactionType::Builtin => bail!("Built-in transaction '{transaction_id}' has no deployment"),
+            TransactionType::Builtin | TransactionType::ProoflessExecution => {
+                bail!("Built-in transaction '{transaction_id}' has no deployment")
+            }
             TransactionType::Fee => bail!("Tried to get a deployment for fee transaction '{transaction_id}'"),
         }
     }
@@ -421,7 +438,9 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Return the execution.
             TransactionType::Execute => self.storage.execution_store().get_execution(transaction_id),
             // Throw an error.
-            TransactionType::Builtin => bail!("Built-in transaction '{transaction_id}' has no execution"),
+            TransactionType::Builtin | TransactionType::ProoflessExecution => {
+                bail!("Built-in transaction '{transaction_id}' has no execution")
+            }
             TransactionType::Fee => bail!("Tried to get an execution for fee transaction '{transaction_id}'"),
         }
     }
@@ -443,7 +462,7 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Return 'None'.
             TransactionType::Execute => Ok(None),
             // Return 'None'.
-            TransactionType::Fee | TransactionType::Builtin => Ok(None),
+            TransactionType::Fee | TransactionType::Builtin | TransactionType::ProoflessExecution => Ok(None),
         }
     }
 
@@ -749,11 +768,11 @@ mod tests {
             network::TestnetV0,
             types::Field,
         };
-        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
 
         let rng = &mut TestRng::default();
         let key = PrivateKey::<TestnetV0>::new(rng)?;
-        let body = BuiltinBody::<TestnetV0> {
+        let body = IntentBody::<TestnetV0> {
             network: TestnetV0::ID,
             genesis: Field::<TestnetV0>::from_u64(1).into(),
             state_root: Field::<TestnetV0>::from_u64(2).into(),
@@ -762,14 +781,11 @@ mod tests {
             base_fee: 2_000,
             priority_fee: 0,
             signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
-            action: BuiltinAction::Transfer {
-                recipient: BuiltinAddress::Transparent(
+            action: IntentAction::transfer_public(BuiltinAddress::Transparent(
                     "aleo1q9axpncljesh6n5wqgulrv6cf0exsvfd6wn2qkzgwwwx3z4xpn57027eu2dnvxuh5z99fgp2727nuw0vssm39xhpl4lhtxckn8h26tlz6h9tpa".parse()?,
-                ),
-                amount: 100_000_000,
-            },
+                ), 100_000_000),
         };
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng)?)
+        Transaction::from_intent(SignedIntent::sign_legacy(body, &key, rng)?)
     }
 
     #[test]
@@ -781,12 +797,12 @@ mod tests {
         let transaction = builtin_transfer()?;
         let write =
             FinalizeOperation::UpdateKeyValue(Field::<TestnetV0>::from_u64(1), Field::from_u64(2), Field::from_u64(3));
-        let accepted = ConfirmedTransaction::accepted_builtin(5, transaction.clone(), vec![write])?;
-        let rejected = ConfirmedTransaction::rejected_builtin(5, transaction.clone(), vec![write])?;
-        for (tag, confirmed) in [(4, accepted), (5, rejected)] {
+        let accepted = ConfirmedTransaction::accepted_proofless_execution(5, transaction.clone(), vec![write; 3])?;
+        let rejected = ConfirmedTransaction::rejected_proofless_execution(5, transaction.clone(), vec![write])?;
+        for (tag, confirmed) in [(6, accepted), (7, rejected)] {
             let bytes = confirmed.to_bytes_le()?;
             assert_eq!(bytes[0], tag);
-            assert_eq!(confirmed.is_accepted(), tag == 4);
+            assert_eq!(confirmed.is_accepted(), tag == 6);
             assert_eq!(ConfirmedTransaction::from_bytes_le(&bytes)?, confirmed);
             assert_eq!(
                 serde_json::from_slice::<ConfirmedTransaction<TestnetV0>>(&serde_json::to_vec(&confirmed)?)?,
@@ -795,11 +811,13 @@ mod tests {
             assert_eq!(confirmed.to_unconfirmed_transaction_id()?, transaction.id());
             assert_eq!(confirmed.to_unconfirmed_transaction()?, transaction);
         }
-        assert!(ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![write, write]).is_err());
         assert!(
-            ConfirmedTransaction::accepted_builtin(0, transaction, vec![FinalizeOperation::InitializeMapping(
-                Field::zero()
-            )])
+            ConfirmedTransaction::rejected_proofless_execution(0, transaction.clone(), vec![write, write]).is_err()
+        );
+        assert!(
+            ConfirmedTransaction::accepted_proofless_execution(0, transaction, vec![
+                FinalizeOperation::InitializeMapping(Field::zero())
+            ])
             .is_err()
         );
         Ok(())

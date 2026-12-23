@@ -54,6 +54,8 @@ const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("aleo");
 pub(super) const ML_DSA_65: u8 = 0x01;
 pub(super) const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 pub(super) const P521: u8 = 0x02;
+/// Personalization for a variant-4 program call authorized by a short identity.
+const PROOFLESS_CALL_DOMAIN: &[u8; 16] = b"Aleo_Sig_PubCall";
 const BUILTIN_CALL_DOMAIN: &[u8; 16] = b"Aleo_Sig_BuiltIn";
 
 pub(super) fn personalized(domain: &[u8; 16], parts: &[&[u8]]) -> [u8; 64] {
@@ -412,6 +414,15 @@ impl IdentitySignature {
     const HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("signid");
     pub const ML_DSA_SIZE: usize = 1 + 1952 + 64 + 3309;
     pub const P521_SIZE: usize = 1 + 67 + 64 + 132;
+
+    pub fn sign_proofless_execution(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
+        Self::sign(key, kem, PROOFLESS_CALL_DOMAIN, body)
+    }
+
+    pub fn verify_proofless_execution(&self, address: TAddress, body: &[u8]) -> Result<()> {
+        ensure!(address == self.identity(), "Mismatched signing identity");
+        self.verify(PROOFLESS_CALL_DOMAIN, body)
+    }
 
     pub fn sign_builtin(key: ZSigningKey<'_>, kem: KemBinding, body: &[u8]) -> Result<Self> {
         Self::sign(key, kem, BUILTIN_CALL_DOMAIN, body)

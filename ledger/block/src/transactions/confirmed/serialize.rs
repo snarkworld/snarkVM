@@ -24,6 +24,9 @@ impl<N: Network> Serialize for ConfirmedTransaction<N> {
                 let kind = match self {
                     Self::AcceptedDeploy(..) | Self::RejectedDeploy(..) => "deploy",
                     Self::AcceptedExecute(..) | Self::RejectedExecute(..) => "execute",
+                    Self::AcceptedProoflessExecution(..) | Self::RejectedProoflessExecution(..) => {
+                        "proofless_execution"
+                    }
                     Self::AcceptedBuiltin(..) | Self::RejectedBuiltin(..) => "builtin",
                 };
                 let rejected = self.to_rejected();
@@ -108,6 +111,14 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                     (Some("rejected"), Some("builtin")) => {
                         let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         Self::rejected_builtin(index, transaction, finalize).map_err(de::Error::custom)
+                    }
+                    (Some("accepted"), Some("proofless_execution")) => {
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
+                        Self::accepted_proofless_execution(index, transaction, finalize).map_err(de::Error::custom)
+                    }
+                    (Some("rejected"), Some("proofless_execution")) => {
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
+                        Self::rejected_proofless_execution(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     _ => Err(de::Error::custom("Invalid confirmed transaction type")),
                 }

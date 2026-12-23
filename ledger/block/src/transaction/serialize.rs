@@ -52,11 +52,13 @@ impl<N: Network> Serialize for Transaction<N> {
                     transaction.serialize_field("fee", &fee)?;
                     transaction.end()
                 }
-                Self::Builtin(id, signed) => {
+                Self::Builtin(id, signed) | Self::ProoflessExecution(id, signed) => {
+                    self.check_intent_variant().map_err(ser::Error::custom)?;
+                    let name = if self.is_builtin() { "builtin" } else { "proofless_execution" };
                     let mut transaction = serializer.serialize_struct("Transaction", 3)?;
-                    transaction.serialize_field("type", "builtin")?;
+                    transaction.serialize_field("type", name)?;
                     transaction.serialize_field("id", &id)?;
-                    transaction.serialize_field("builtin", &signed.to_json().map_err(ser::Error::custom)?)?;
+                    transaction.serialize_field(name, &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
             },
@@ -108,16 +110,19 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                     // Construct the transaction.
                     Transaction::from_fee(fee).map_err(de::Error::custom)?
                 }
-                Some("builtin") => {
+                Some("builtin" | "proofless_execution") => {
                     if let Some(duplicate) = duplicate {
-                        return Err(de::Error::custom(format!("Duplicate built-in field '{duplicate}'")));
+                        return Err(de::Error::custom(format!("Duplicate signed intent field '{duplicate}'")));
                     }
-                    check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id" | "builtin"))?;
-                    let signed = SignedBuiltin::from_json::<D>(DeserializeExt::take_from_value::<D>(
-                        &mut transaction,
-                        "builtin",
-                    )?)?;
-                    Transaction::from_builtin(signed).map_err(de::Error::custom)?
+                    let name = if transaction["type"] == "builtin" { "builtin" } else { "proofless_execution" };
+                    check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id") || field == name)?;
+                    let signed =
+                        SignedIntent::from_json::<D>(DeserializeExt::take_from_value::<D>(&mut transaction, name)?)?;
+                    let tx = Transaction::from_intent(signed).map_err(de::Error::custom)?;
+                    if tx.is_builtin() != (name == "builtin") {
+                        return Err(de::Error::custom("Wrong intent type"));
+                    }
+                    tx
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
             };

@@ -16,6 +16,7 @@
 mod builtin;
 pub(crate) use builtin::serialize::{TransactionJson, check_fields};
 pub use builtin::*;
+use console::account::ProoflessDomain;
 
 mod deployment;
 pub use deployment::*;
@@ -60,7 +61,9 @@ pub enum Transaction<N: Network> {
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
     /// The built-in transaction authorizes a native public call and its fees.
-    Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
+    Builtin(N::TransactionID, Box<SignedIntent<N>>),
+    /// A signed public program call without a transition proof.
+    ProoflessExecution(N::TransactionID, Box<SignedIntent<N>>),
 }
 
 impl<N: Network> Transaction<N> {
@@ -113,11 +116,14 @@ impl<N: Network> Transaction<N> {
         Ok(Self::Fee(id.into(), fee))
     }
 
-    /// Initializes a built-in transaction from a verified signed intent.
-    pub fn from_builtin(signed: SignedBuiltin<N>) -> Result<Self> {
+    /// Constructs the transaction variant selected by the payload of a verified intent.
+    pub fn from_intent(signed: SignedIntent<N>) -> Result<Self> {
         signed.verify()?;
-        let id = *Self::builtin_tree(&signed.body)?.root();
-        Ok(Self::Builtin(id.into(), Box::new(signed)))
+        let id = *Self::intent_tree(&signed.body)?.root();
+        Ok(match signed.body.domain() {
+            ProoflessDomain::Builtin => Self::Builtin(id.into(), Box::new(signed)),
+            ProoflessDomain::Execution => Self::ProoflessExecution(id.into(), Box::new(signed)),
+        })
     }
 }
 
@@ -201,12 +207,48 @@ impl<N: Network> Transaction<N> {
         }
     }
 
+    /// The global state roots required before admission.
+    pub fn global_state_roots(&self) -> impl Iterator<Item = N::StateRoot> + use<N> {
+        let roots = match self {
+            Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.global_state_root()), None],
+            Self::Execute(_, _, execution, fee) => {
+                [Some(execution.global_state_root()), fee.as_ref().map(Fee::global_state_root)]
+            }
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => [Some(signed.body.state_root), None],
+        };
+        roots.into_iter().flatten()
+    }
+
     pub(crate) fn requires_strict_receipt(&self) -> bool {
-        self.builtin().is_some()
+        self.is_proofless()
+    }
+
+    pub const fn is_proofless_execution(&self) -> bool {
+        matches!(self, Self::ProoflessExecution(..))
+    }
+
+    pub const fn is_proofless(&self) -> bool {
+        self.is_builtin() || self.is_proofless_execution()
+    }
+
+    pub fn intent(&self) -> Option<&SignedIntent<N>> {
+        match self {
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => Some(signed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_intent_variant(&self) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Builtin(_,s) if s.body.domain()==ProoflessDomain::Builtin)
+                || matches!(self, Self::ProoflessExecution(_,s) if s.body.domain()==ProoflessDomain::Execution),
+            "Signed intent does not match transaction variant"
+        );
+        Ok(())
     }
 
     /// Returns the signed intent if the transaction is a built-in transaction.
-    pub fn builtin(&self) -> Option<&SignedBuiltin<N>> {
+    pub fn builtin(&self) -> Option<&SignedIntent<N>> {
         match self {
             Self::Builtin(_, signed) => Some(signed),
             _ => None,
@@ -219,7 +261,7 @@ impl<N: Network> Transaction<N> {
     pub fn protocol_vote(&self) -> Option<&ProtocolVote<N>> {
         match self {
             Self::Builtin(_, signed) => match &signed.body.action {
-                BuiltinAction::ProtocolVote(vote) => Some(vote),
+                IntentAction::ProtocolVote(vote) => Some(vote),
                 _ => None,
             },
             _ => None,
@@ -261,7 +303,7 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Deploy(id, ..) => *id,
             Self::Execute(id, ..) => *id,
-            Self::Fee(id, ..) | Self::Builtin(id, ..) => *id,
+            Self::Fee(id, ..) | Self::Builtin(id, ..) | Self::ProoflessExecution(id, ..) => *id,
         }
     }
 
@@ -272,7 +314,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.total_fee()?)),
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.total_fee()?)),
         }
     }
 
@@ -283,7 +325,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.base_fee)),
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.base_fee)),
         }
     }
 
@@ -294,7 +336,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.priority_fee)),
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.priority_fee)),
         }
     }
 
@@ -304,7 +346,7 @@ impl<N: Network> Transaction<N> {
             Self::Deploy(_, _, _, _, fee) => Some(fee.clone()),
             Self::Execute(_, _, _, fee) => fee.clone(),
             Self::Fee(_, fee) => Some(fee.clone()),
-            Self::Builtin(..) => None,
+            Self::Builtin(..) | Self::ProoflessExecution(..) => None,
         }
     }
 }
@@ -322,7 +364,7 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
-            Self::Builtin(..) => false,
+            Self::Builtin(..) | Self::ProoflessExecution(..) => false,
         }
     }
 
@@ -358,7 +400,7 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
-            Self::Builtin(..) => None,
+            Self::Builtin(..) | Self::ProoflessExecution(..) => None,
         }
     }
 
@@ -392,7 +434,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
             Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
+            Self::Builtin(..) | Self::ProoflessExecution(..) => IterWrap::SingleTransition(None.into_iter()),
         }
     }
 
@@ -460,7 +502,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
             Self::Fee(_, fee) => IterWrap::SingleTransition(Some(fee.into_transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::SingleTransition(None.into_iter()),
+            Self::Builtin(..) | Self::ProoflessExecution(..) => IterWrap::SingleTransition(None.into_iter()),
         }
     }
 

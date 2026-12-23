@@ -39,14 +39,19 @@ impl<N: Network> BuiltinAddress<N> {
     }
 }
 
-impl<N: Network> ToBytes for BuiltinBody<N> {
+impl<N: Network> ToBytes for IntentBody<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        let function = self.function().map_err(|e| error(e.to_string()))?;
         CALL_VERSION.write_le(&mut writer)?;
         self.network.write_le(&mut writer)?;
         self.genesis.write_le(&mut writer)?;
-        (function as u8).write_le(&mut writer)?;
-        self.action.write_arguments(&mut writer)?;
+        match &self.action {
+            IntentAction::ProtocolVote(vote) => {
+                vote.check_entries().map_err(error)?;
+                PROTOCOL_VOTE_TAG.write_le(&mut writer)?;
+                vote.write_arguments(&mut writer)?;
+            }
+            IntentAction::Call(call) => call.write_le(&mut writer)?,
+        }
         self.salt.write_le(&mut writer)?;
         self.state_root.write_le(&mut writer)?;
         self.expires_at.write_le(&mut writer)?;
@@ -57,24 +62,22 @@ impl<N: Network> ToBytes for BuiltinBody<N> {
     }
 }
 
-impl<N: Network> FromBytes for BuiltinBody<N> {
-    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
+impl<N: Network> IntentBody<N> {
+    pub fn read_body<R: Read>(domain: ProoflessDomain, mut reader: R) -> IoResult<Self> {
         if u8::read_le(&mut reader)? != CALL_VERSION {
             return Err(error("Invalid built-in call version"));
         }
         let network = u16::read_le(&mut reader)?;
         let genesis = N::BlockHash::read_le(&mut reader)?;
-        let function = match u8::read_le(&mut reader)? {
-            11 => BuiltinFunction::Transfer,
-            12 => BuiltinFunction::ProtocolVote,
-            3 => BuiltinFunction::BondValidator,
-            4 => BuiltinFunction::BondPublic,
-            5 => BuiltinFunction::UnbondPublic,
-            6 => BuiltinFunction::ClaimUnbondPublic,
-            7 => BuiltinFunction::SetValidatorState,
-            _ => return Err(error("Invalid built-in function tag")),
+        let action = match domain {
+            ProoflessDomain::Builtin => {
+                if u8::read_le(&mut reader)? != PROTOCOL_VOTE_TAG {
+                    return Err(error("Unknown built-in tag"));
+                }
+                IntentAction::ProtocolVote(Box::new(ProtocolVote::read_arguments(&mut reader)?))
+            }
+            ProoflessDomain::Execution => IntentAction::Call(ProoflessCall::read_le(&mut reader)?),
         };
-        let action = BuiltinAction::read_arguments(function, &mut reader)?;
         let salt = <[u8; 32]>::read_le(&mut reader)?;
         let state_root = N::StateRoot::read_le(&mut reader)?;
         let expires_at = u32::read_le(&mut reader)?;
@@ -82,89 +85,17 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
         let priority_fee = u64::read_le(&mut reader)?;
         let signer_kind = u8::read_le(&mut reader)?;
         let signer = BuiltinAddress::read_identity(signer_kind, reader)?;
-        let body = Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action };
-        if body.function().map_err(|e| error(e.to_string()))? != function {
-            return Err(error("Built-in function does not match the address kinds"));
-        }
-        Ok(body)
+        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action })
     }
 
-    fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
-        let body = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in built-in body");
+    pub fn from_body_bytes(domain: ProoflessDomain, mut bytes: &[u8]) -> Result<Self> {
+        let body = Self::read_body(domain, &mut bytes)?;
+        ensure!(bytes.is_empty(), "Trailing bytes in intent body");
         Ok(body)
-    }
-
-    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_le(bytes)
     }
 }
 
-impl<N: Network> BuiltinAction<N> {
-    fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::ProtocolVote(vote) => vote.write_arguments(writer),
-            Self::Transfer { recipient, amount } => {
-                recipient.kind().write_le(&mut writer)?;
-                recipient.write_identity(&mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::BondValidator { withdrawal, amount, commission } => {
-                withdrawal.kind().write_le(&mut writer)?;
-                withdrawal.write_identity(&mut writer)?;
-                amount.write_le(&mut writer)?;
-                commission.write_le(writer)
-            }
-            Self::SetValidatorState { is_open } => is_open.write_le(writer),
-            Self::BondPublic { validator, withdrawal, amount } => {
-                validator.kind().write_le(&mut writer)?;
-                validator.write_identity(&mut writer)?;
-                withdrawal.kind().write_le(&mut writer)?;
-                withdrawal.write_identity(&mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::UnbondPublic { staker, amount } => {
-                staker.kind().write_le(&mut writer)?;
-                staker.write_identity(&mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::ClaimUnbondPublic { staker } => {
-                staker.kind().write_le(&mut writer)?;
-                staker.write_identity(writer)
-            }
-        }
-    }
-
-    fn read_arguments<R: Read>(function: BuiltinFunction, mut reader: R) -> IoResult<Self> {
-        Ok(match function {
-            BuiltinFunction::ProtocolVote => Self::ProtocolVote(Box::new(ProtocolVote::read_arguments(reader)?)),
-            BuiltinFunction::Transfer => Self::Transfer {
-                recipient: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
-                amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::BondValidator => Self::BondValidator {
-                withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
-                amount: u64::read_le(&mut reader)?,
-                commission: u8::read_le(reader)?,
-            },
-            BuiltinFunction::SetValidatorState => Self::SetValidatorState { is_open: bool::read_le(reader)? },
-            BuiltinFunction::BondPublic => Self::BondPublic {
-                validator: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
-                withdrawal: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
-                amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::UnbondPublic => Self::UnbondPublic {
-                staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, &mut reader)?,
-                amount: u64::read_le(reader)?,
-            },
-            BuiltinFunction::ClaimUnbondPublic => {
-                Self::ClaimUnbondPublic { staker: BuiltinAddress::read_identity(u8::read_le(&mut reader)?, reader)? }
-            }
-        })
-    }
-}
-
-impl<N: Network> BuiltinAuthorization<N> {
+impl<N: Network> IntentAuthorization<N> {
     pub(super) fn read_le<R: Read>(signer: BuiltinAddress<N>, mut reader: R) -> IoResult<Self> {
         let tag = u8::read_le(&mut reader)?;
         match (tag, signer) {
@@ -201,33 +132,44 @@ impl<N: Network> BuiltinAuthorization<N> {
     }
 }
 
-impl<N: Network> SignedBuiltin<N> {
-    pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
-        let body = BuiltinBody::read_le(&mut reader)?;
-        let authorization = BuiltinAuthorization::read_le(body.signer, &mut reader)?;
+impl<N: Network> SignedIntent<N> {
+    pub(in crate::transaction) fn read_unverified<R: Read>(domain: ProoflessDomain, mut reader: R) -> IoResult<Self> {
+        let body = IntentBody::read_body(domain, &mut reader)?;
+        let authorization = IntentAuthorization::read_le(body.signer, &mut reader)?;
         Ok(Self { body, authorization })
     }
 }
 
-impl<N: Network> FromBytes for SignedBuiltin<N> {
-    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_unverified(reader)
-    }
-
-    fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
-        let signed = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in signed built-in call");
-        Ok(signed)
-    }
-
-    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_le(bytes)
-    }
-}
-
-impl<N: Network> ToBytes for SignedBuiltin<N> {
+impl<N: Network> ToBytes for SignedIntent<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
         self.authorization.write_le(self.body.signer, writer)
+    }
+}
+
+impl<N: Network> ToBytes for ProoflessCall<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        if self.inputs.len() > N::MAX_INPUTS {
+            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+        }
+        self.program_id.write_le(&mut writer)?;
+        self.edition.write_le(&mut writer)?;
+        self.function_name.write_le(&mut writer)?;
+        u8::try_from(self.inputs.len()).map_err(error)?.write_le(&mut writer)?;
+        self.inputs.iter().try_for_each(|input| input.write_le(&mut writer))
+    }
+}
+
+impl<N: Network> FromBytes for ProoflessCall<N> {
+    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
+        let program_id = ProgramID::read_le(&mut reader)?;
+        let edition = u16::read_le(&mut reader)?;
+        let function_name = Identifier::read_le(&mut reader)?;
+        let num_inputs = u8::read_le(&mut reader)?;
+        if usize::from(num_inputs) > N::MAX_INPUTS {
+            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+        }
+        let inputs = (0..num_inputs).map(|_| Plaintext::read_le(&mut reader)).collect::<IoResult<Vec<_>>>()?;
+        Ok(Self { program_id, edition, function_name, inputs })
     }
 }

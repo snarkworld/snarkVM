@@ -3930,7 +3930,7 @@ fn test_store_open_error_advice() {
 #[test]
 fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
     use console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey};
-    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+    use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
     let rng = &mut TestRng::fixed(40554);
     let crate::test_helpers::TestEnv { ledger, private_key, address, validators, .. } =
         crate::test_helpers::sample_test_env(rng);
@@ -3943,8 +3943,8 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
     let key = MlDsa65SigningKey::from_seed(&[32; 32]);
     let account =
         BuiltinAddress::Transparent(console::account::TAddress::from_ml_dsa_65_public_key(&key.public_key())?);
-    let body = |signer, action, salt| -> Result<BuiltinBody<CurrentNetwork>> {
-        let mut body = BuiltinBody {
+    let body = |signer, action, salt| -> Result<IntentBody<CurrentNetwork>> {
+        let mut body = IntentBody {
             network: CurrentNetwork::ID,
             genesis,
             state_root: ledger.latest_state_root(),
@@ -3959,8 +3959,8 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
         Ok(body)
     };
     let payment = |recipient, amount, salt, rng: &mut TestRng| {
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(
-            body(BuiltinAddress::Legacy(address), BuiltinAction::Transfer { recipient, amount }, salt)?,
+        Transaction::from_intent(SignedIntent::sign_legacy(
+            body(BuiltinAddress::Legacy(address), IntentAction::transfer_public(recipient, amount), salt)?,
             &private_key,
             rng,
         )?)
@@ -3974,12 +3974,12 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
     )?;
     ledger.check_next_block(&funding, rng)?;
     ledger.advance_to_next_block(&funding)?;
-    let mut drain = body(payer_id, BuiltinAction::Transfer { recipient, amount: 1 }, 3)?;
-    drain.action = BuiltinAction::Transfer { recipient, amount: 10_000_000 - drain.total_fee()? };
-    let drain = Transaction::from_builtin(SignedBuiltin::sign_legacy(drain, &payer, rng)?)?;
-    let retry = body(payer_id, BuiltinAction::Transfer { recipient, amount: 1 }, 4)?;
-    let first = Transaction::from_builtin(SignedBuiltin::sign_legacy(retry.clone(), &payer, rng)?)?;
-    let second = Transaction::from_builtin(SignedBuiltin::sign_legacy(retry, &payer, rng)?)?;
+    let mut drain = body(payer_id, IntentAction::transfer_public(recipient, 1), 3)?;
+    drain.action = IntentAction::transfer_public(recipient, 10_000_000 - drain.total_fee()?);
+    let drain = Transaction::from_intent(SignedIntent::sign_legacy(drain, &payer, rng)?)?;
+    let retry = body(payer_id, IntentAction::transfer_public(recipient, 1), 4)?;
+    let first = Transaction::from_intent(SignedIntent::sign_legacy(retry.clone(), &payer, rng)?)?;
+    let second = Transaction::from_intent(SignedIntent::sign_legacy(retry, &payer, rng)?)?;
     assert_eq!(first.id(), second.id());
     assert_ne!(first.to_bytes_le()?, second.to_bytes_le()?);
     let credit = payment(payer_id, 10_000_000, 5, rng)?;
@@ -3995,12 +3995,8 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
     ledger.check_next_block(&block, rng)?;
     ledger.advance_to_next_block(&block)?;
 
-    let bond = body(
-        account,
-        BuiltinAction::BondValidator { withdrawal: payer_id, amount: MIN_VALIDATOR_STAKE, commission: 0 },
-        6,
-    )?;
-    let bond = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(bond, &key)?)?;
+    let bond = body(account, IntentAction::bond_validator(payer_id, MIN_VALIDATOR_STAKE, 0), 6)?;
+    let bond = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(bond, &key)?)?;
     let block = prepare_quorum_block(&ledger, &validators, vec![], vec![bond], rng)?;
     assert_eq!(block.transactions().num_accepted(), 1);
     ledger.check_next_block(&block, rng)?;
@@ -4035,7 +4031,7 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
 #[test]
 fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     use console::account::{MlDsa65SigningKey, P521SigningKey, TAddress, p521_builtin_public_key};
-    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+    use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
     use snarkvm_synthesizer::program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait};
 
     const CREDIT: u64 = 1_000_000;
@@ -4065,7 +4061,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 
     let state_root = ledger.latest_state_root();
     let body = |signer, recipient, amount, salt| -> Result<_> {
-        let mut body = BuiltinBody {
+        let mut body = IntentBody {
             network: CurrentNetwork::ID,
             genesis: genesis.hash(),
             state_root,
@@ -4074,15 +4070,15 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             priority_fee: 11,
             salt: [salt; 32],
             signer,
-            action: BuiltinAction::Transfer { recipient, amount },
+            action: IntentAction::transfer_public(recipient, amount),
         };
         body.base_fee = body.minimum_base_fee()?;
         Ok(body)
     };
     let p521_in = body(legacy_signer, BuiltinAddress::Transparent(p521_first_address), 100 * CREDIT, 1)?;
     let pq_in = body(legacy_signer, BuiltinAddress::Transparent(pq_first_address), 100 * CREDIT, 2)?;
-    let p521_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(p521_in.clone(), &private_key, rng)?)?;
-    let pq_in_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(pq_in, &private_key, rng)?)?;
+    let p521_in_tx = Transaction::from_intent(SignedIntent::sign_legacy(p521_in.clone(), &private_key, rng)?)?;
+    let pq_in_tx = Transaction::from_intent(SignedIntent::sign_legacy(pq_in, &private_key, rng)?)?;
     let fee = |transaction: &Transaction<CurrentNetwork>| -> Result<u64> {
         Ok(*transaction.base_fee_amount()? + *transaction.priority_fee_amount()?)
     };
@@ -4151,7 +4147,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 
     let legacy_key = Plaintext::from(Literal::Address(address));
     let legacy_balance = balance(&ledger, ProgramID::credits(), &legacy_key)?;
-    let duplicate = Transaction::from_builtin(SignedBuiltin::sign_legacy(p521_in, &private_key, rng)?)?;
+    let duplicate = Transaction::from_intent(SignedIntent::sign_legacy(p521_in, &private_key, rng)?)?;
     assert_eq!(duplicate.id(), p521_in_tx.id());
     assert_ne!(duplicate.to_bytes_le()?, p521_in_tx.to_bytes_le()?);
     ledger.check_transaction_basic(&p521_in_tx, None, rng)?;
@@ -4160,7 +4156,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     assert!(activation_block.aborted_transaction_ids().is_empty());
     let json = activation_block.to_string();
     let (prefix, receipts) = json.split_once(r#""transactions":["#).context("Expected a transaction list")?;
-    let receipts = receipts.replacen(r#""amount":"#, r#""amount":1,"amount":"#, 1);
+    let receipts = receipts.replacen(r#""inputs":"#, r#""inputs":[],"inputs":"#, 1);
     let duplicate = format!(r#"{prefix}"transactions":[{receipts}"#);
     assert_ne!(duplicate, json);
     assert!(serde_json::from_str::<Block<CurrentNetwork>>(&duplicate).is_err());
@@ -4190,33 +4186,33 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let p521_second_account = BuiltinAddress::Transparent(p521_second_address);
     let pq_first_account = BuiltinAddress::Transparent(pq_first_address);
     let pq_second_account = BuiltinAddress::Transparent(pq_second_address);
-    let p521_transfer = Transaction::from_builtin(SignedBuiltin::sign_p521(
+    let p521_transfer = Transaction::from_intent(SignedIntent::sign_p521(
         body(p521_first_account, p521_second_account, 10 * CREDIT, 3)?,
         &p521_first,
     )?)?;
-    let pq_transfer = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+    let pq_transfer = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
         body(pq_first_account, pq_second_account, 10 * CREDIT, 4)?,
         &pq_first,
     )?)?;
-    let p521_out = Transaction::from_builtin(SignedBuiltin::sign_p521(
+    let p521_out = Transaction::from_intent(SignedIntent::sign_p521(
         body(p521_second_account, payout, CREDIT, 5)?,
         &p521_second,
     )?)?;
-    let pq_out = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+    let pq_out = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
         body(pq_second_account, payout, CREDIT, 6)?,
         &pq_second,
     )?)?;
-    let self_transfer = Transaction::from_builtin(SignedBuiltin::sign_p521(
+    let self_transfer = Transaction::from_intent(SignedIntent::sign_p521(
         body(p521_second_account, p521_second_account, CREDIT, 7)?,
         &p521_second,
     )?)?;
-    let rejected = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+    let rejected = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
         body(pq_second_account, payout, 100 * CREDIT, 8)?,
         &pq_second,
     )?)?;
     let unfunded = MlDsa65SigningKey::from_seed(&[9; 32]);
     let unpayable_address = TAddress::from_ml_dsa_65_public_key(&unfunded.public_key())?;
-    let unpayable = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+    let unpayable = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
         body(BuiltinAddress::Transparent(unpayable_address), payout, CREDIT, 9)?,
         &unfunded,
     )?)?;
@@ -4252,11 +4248,11 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 
     let mut expired_body = body(p521_first_account, payout, CREDIT, 10)?;
     expired_body.expires_at = activation + 3;
-    let expired = Transaction::from_builtin(SignedBuiltin::sign_p521(expired_body, &p521_first)?)?;
+    let expired = Transaction::from_intent(SignedIntent::sign_p521(expired_body, &p521_first)?)?;
     assert!(ledger.check_transaction_basic(&expired, None, rng).is_err());
     let mut wrong_chain_body = body(p521_first_account, payout, CREDIT, 11)?;
     wrong_chain_body.genesis = genesis.previous_hash();
-    let wrong_chain = Transaction::from_builtin(SignedBuiltin::sign_p521(wrong_chain_body, &p521_first)?)?;
+    let wrong_chain = Transaction::from_intent(SignedIntent::sign_p521(wrong_chain_body, &p521_first)?)?;
     assert!(ledger.check_transaction_basic(&wrong_chain, None, rng).is_err());
 
     let duplicate_block = prepare(vec![p521_in_tx.clone(), rejected.clone(), unpayable.clone()], rng)?;
@@ -4293,7 +4289,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     // Built-in transactions have no count limit of their own.
     let transfers = (100..165)
         .map(|salt| {
-            Transaction::from_builtin(SignedBuiltin::sign_p521(
+            Transaction::from_intent(SignedIntent::sign_p521(
                 body(p521_first_account, p521_second_account, CREDIT, salt)?,
                 &p521_first,
             )?)
@@ -4327,9 +4323,9 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut request = body(legacy_signer, payout, 0, salt)?;
-        request.action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries)?));
+        request.action = IntentAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries)?));
         request.base_fee = request.minimum_base_fee()?;
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(request, &private_key, rng)?)
+        Transaction::from_intent(SignedIntent::sign_legacy(request, &private_key, rng)?)
     };
     let disable = prepare(vec![vote(1, 0, 166, rng)?], rng)?;
     assert_eq!(disable.transactions().num_accepted(), 1);
@@ -4338,7 +4334,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
         assert!(!chain.vm.are_proofs_disabled_at(disable.height())?);
         assert!(chain.vm.are_proofs_disabled_at(disable.height() + 1)?);
     }
-    let payment = Transaction::from_builtin(SignedBuiltin::sign_p521(
+    let payment = Transaction::from_intent(SignedIntent::sign_p521(
         body(p521_first_account, p521_second_account, CREDIT, 167)?,
         &p521_first,
     )?)?;
@@ -4372,7 +4368,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
 #[ignore = "slow"]
 fn test_validator_registration_and_replay() -> Result<()> {
     use console::account::{KemBinding, MlDsa65SigningKey, TAddress, ZSigningKey};
-    use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+    use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
     let rng = &mut TestRng::fixed(4055);
     let crate::test_helpers::TestEnv { ledger, private_key, validators, .. } =
         crate::test_helpers::sample_test_env(rng);
@@ -4443,7 +4439,7 @@ fn test_validator_registration_and_replay() -> Result<()> {
     let deployment = ledger.vm.deploy(&private_key, &program, None, 0, None, rng)?;
     assert_eq!(advance(vec![deployment], rng)?.transactions().num_accepted(), 1);
     let sign = |action, legacy, salt, rng: &mut TestRng| -> Result<_> {
-        let mut body = BuiltinBody {
+        let mut body = IntentBody {
             network: CurrentNetwork::ID,
             genesis: genesis.hash(),
             state_root: ledger.latest_state_root(),
@@ -4456,22 +4452,17 @@ fn test_validator_registration_and_replay() -> Result<()> {
         };
         body.base_fee = body.minimum_base_fee()?;
         let signed = if legacy {
-            SignedBuiltin::sign_legacy(body, old, rng)?
+            SignedIntent::sign_legacy(body, old, rng)?
         } else {
-            SignedBuiltin::sign_identity(body, ZSigningKey::MlDsa65(&key), receiving.kem_binding())?
+            SignedIntent::sign_identity(body, ZSigningKey::MlDsa65(&key), receiving.kem_binding())?
         };
-        Transaction::from_builtin(signed)
+        Transaction::from_intent(signed)
     };
-    let fund = sign(
-        BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(validator), amount: 10_000_000 },
-        true,
-        1,
-        rng,
-    )?;
+    let fund = sign(IntentAction::transfer_public(BuiltinAddress::Transparent(validator), 10_000_000), true, 1, rng)?;
     {
         assert_eq!(advance(vec![fund], rng)?.transactions().num_accepted(), 1);
         let pay = |recipient, amount, salt, rng: &mut TestRng| {
-            sign(BuiltinAction::Transfer { recipient, amount }, false, salt, rng)
+            sign(IntentAction::transfer_public(recipient, amount), false, salt, rng)
         };
         let old_destination = pay(BuiltinAddress::Legacy(address), 1, 3, rng)?;
         ledger.check_transaction_basic(&old_destination, None, rng)?;
@@ -4502,21 +4493,14 @@ fn test_validator_registration_and_replay() -> Result<()> {
         }
     }
     let stake = sign(
-        BuiltinAction::Transfer {
-            recipient: BuiltinAddress::Transparent(validator),
-            amount: MIN_VALIDATOR_STAKE + 1_000_000,
-        },
+        IntentAction::transfer_public(BuiltinAddress::Transparent(validator), MIN_VALIDATOR_STAKE + 1_000_000),
         true,
         6,
         rng,
     )?;
     assert_eq!(advance(vec![stake], rng)?.transactions().num_accepted(), 1);
     let bond = sign(
-        BuiltinAction::BondValidator {
-            withdrawal: BuiltinAddress::Transparent(withdrawal),
-            amount: MIN_VALIDATOR_STAKE,
-            commission: 5,
-        },
+        IntentAction::bond_validator(BuiltinAddress::Transparent(withdrawal), MIN_VALIDATOR_STAKE, 5),
         false,
         7,
         rng,

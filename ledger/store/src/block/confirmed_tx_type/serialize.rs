@@ -26,7 +26,9 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
                     Self::RejectedDeploy(index, rejected) => ("RejectedDeploy", index, Some(rejected)),
                     Self::RejectedExecute(index, rejected) => ("RejectedExecute", index, Some(rejected)),
                     Self::AcceptedBuiltin(index) => ("AcceptedBuiltin", index, None),
+                    Self::AcceptedProoflessExecution(index) => ("AcceptedProoflessExecution", index, None),
                     Self::RejectedBuiltin(index) => ("RejectedBuiltin", index, None),
+                    Self::RejectedProoflessExecution(index) => ("RejectedProoflessExecution", index, None),
                 };
                 let mut object = serializer.serialize_struct("ConfirmedTxType", 2 + usize::from(rejected.is_some()))?;
                 object.serialize_field("type", kind)?;
@@ -63,10 +65,16 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                         &mut confirmed_tx_type,
                         "index",
                     )?)),
+                    "AcceptedProoflessExecution" => Ok(Self::AcceptedProoflessExecution(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")?,
+                    )),
                     "RejectedBuiltin" => Ok(Self::RejectedBuiltin(DeserializeExt::take_from_value::<D>(
                         &mut confirmed_tx_type,
                         "index",
                     )?)),
+                    "RejectedProoflessExecution" => Ok(Self::RejectedProoflessExecution(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")?,
+                    )),
                     "RejectedDeploy" => {
                         let index = DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?;

@@ -13,17 +13,153 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The proof switch vote: the message a validator signs off chain, and the built-in action that
-//! carries a set of those signatures on chain.
+//! The votes on the protocol controls: the message a validator signs off chain for each control,
+//! and the built-in action that carries a set of those signatures on chain. The controls are the
+//! deployment freeze and the switch of each proof system.
 
 use super::*;
-use console::program::{Identifier, Literal, Plaintext, Value};
+use console::{
+    account::{ValidatorIdentity, ValidatorSignature},
+    program::{Identifier, Literal, Plaintext, Value},
+};
 
-use console::account::{ValidatorIdentity, ValidatorSignature};
+/// The consensus version from which the proof switch is enforced and `protocol_vote` built-in
+/// transactions are accepted.
+pub const PROOF_SWITCH_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
+
+/// The consensus version from which a `protocol_vote` built-in transaction carries the deployment
+/// freeze vote. Once the tip is at this version, the VM refuses an execution of
+/// `aleo_protocol_controls.aleo`, whose `submit_votes` carries the vote until then.
+pub const DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
 
 /// The most `(address, signature)` entries a protocol vote carries. This is the length of the
 /// committee list that `aleo_protocol_controls.aleo/submit_votes` takes.
 pub const MAX_PROTOCOL_VOTE_ENTRIES: usize = 64;
+
+/// The key of the deployment freeze in `aleo_protocol_controls.aleo/freeze` and `nonce`. The switch
+/// of a proof system is under [`ProofSystem::control_key`].
+pub const DEPLOYMENT_FREEZE_KEY: u8 = 0;
+
+/// The number of blocks between a freeze passing and it taking effect.
+///
+/// It must exceed the BFT garbage-collection window (`MAX_GC_ROUNDS` = 100 rounds, which is 50
+/// blocks, because leaders are on even rounds), so that a deployment certified before the freeze
+/// passed is committed or dropped before the freeze starts. The 10 blocks above 50 are margin.
+pub const FREEZE_DELAY: u32 = 60;
+/// The maximum length of a freeze, in blocks (about 7 days).
+pub const MAX_FREEZE_BLOCKS: u32 = 201_600;
+
+/// The `action` of a freeze vote.
+pub const ACTION_FREEZE: u8 = 1;
+/// The `action` of a thaw vote. A thaw has duration `0`.
+pub const ACTION_THAW: u8 = 2;
+
+/// The `freeze_vote` payload a validator signs: a vote for one action on the current nonce, valid
+/// in blocks with `height < expires`.
+///
+/// Validators sign [`FreezeVote::literal`] with `snarkos account sign --message '<literal>'`, which
+/// signs the literal's fields. Those fields include the member names and their order, so a payload
+/// counts only in exactly the program's form, which [`FreezeVote::parse`] enforces.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FreezeVote {
+    /// The network ID.
+    pub network_id: u16,
+    /// [`ACTION_FREEZE`] or [`ACTION_THAW`].
+    pub action: u8,
+    /// The length of the freeze, in blocks. Zero for a thaw.
+    pub duration: u32,
+    /// The current `nonce[0u8]`.
+    pub nonce: u64,
+    /// The vote counts in blocks with `height < expires`.
+    pub expires: u32,
+}
+
+impl FreezeVote {
+    /// The members of the program's `freeze_vote` struct, in order. The first is a tag that is always
+    /// `true`; it ties a signature to this payload.
+    pub const MEMBERS: [&'static str; 6] =
+        ["aleo_protocol_controls", "network_id", "action", "duration", "nonce", "expires"];
+
+    /// Returns the payload as the one-line literal validators sign, with the members in the program's order.
+    pub fn literal(&self) -> String {
+        let Self { network_id, action, duration, nonce, expires } = self;
+        format!(
+            "{{ aleo_protocol_controls: true, network_id: {network_id}u16, action: {action}u8, duration: {duration}u32, nonce: {nonce}u64, expires: {expires}u32 }}"
+        )
+    }
+
+    /// Parses a payload literal. See [`FreezeVote::from_value`].
+    pub fn parse<N: Network>(literal: &str) -> Result<Self> {
+        let value = Value::<N>::from_str(literal.trim())
+            .map_err(|error| anyhow!("The payload is not an Aleo value: {error}"))?;
+        Self::from_value(&value)
+    }
+
+    /// Parses a payload value. It must be a struct with exactly the program's members, in order,
+    /// with the tag set to `true`.
+    pub fn from_value<N: Network>(value: &Value<N>) -> Result<Self> {
+        let Value::Plaintext(Plaintext::Struct(members, _)) = value else {
+            bail!("The payload is not a struct: {value}");
+        };
+        ensure!(
+            members.keys().map(ToString::to_string).eq(Self::MEMBERS),
+            "The payload members must be exactly {}, in that order",
+            Self::MEMBERS.join(", ")
+        );
+        let get = |name: &str| -> Result<&Literal<N>> {
+            match members.get(&Identifier::from_str(name)?) {
+                Some(Plaintext::Literal(literal, _)) => Ok(literal),
+                _ => bail!("The payload member '{name}' is not a literal"),
+            }
+        };
+        ensure!(
+            matches!(get("aleo_protocol_controls")?, Literal::Boolean(tag) if **tag),
+            "The payload member 'aleo_protocol_controls' must be true"
+        );
+        match (get("network_id")?, get("action")?, get("duration")?, get("nonce")?, get("expires")?) {
+            (
+                Literal::U16(network_id),
+                Literal::U8(action),
+                Literal::U32(duration),
+                Literal::U64(nonce),
+                Literal::U32(expires),
+            ) => Ok(Self {
+                network_id: **network_id,
+                action: **action,
+                duration: **duration,
+                nonce: **nonce,
+                expires: **expires,
+            }),
+            _ => bail!("The payload members have the wrong types"),
+        }
+    }
+
+    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
+        // The literal is built from typed members, so it parses.
+        Value::<N>::from_str(&self.literal())?.to_fields()
+    }
+
+    /// Checks the action and duration as the program does: a freeze lasts more than `FREEZE_DELAY`
+    /// and at most `MAX_FREEZE_BLOCKS` blocks, and a thaw has duration `0`.
+    pub fn validate(&self) -> Result<()> {
+        match self.action {
+            ACTION_FREEZE => {
+                ensure!(
+                    self.duration > FREEZE_DELAY,
+                    "The duration must be greater than FREEZE_DELAY ({FREEZE_DELAY} blocks)"
+                );
+                ensure!(
+                    self.duration <= MAX_FREEZE_BLOCKS,
+                    "The duration must be at most MAX_FREEZE_BLOCKS ({MAX_FREEZE_BLOCKS} blocks)"
+                );
+            }
+            ACTION_THAW => ensure!(self.duration == 0, "A thaw has duration 0"),
+            action => bail!("Unknown action {action}"),
+        }
+        Ok(())
+    }
+}
 
 /// A proof system that the software supports. Validators disable and enable each system by name
 /// with a [`ProofSwitchVote`].
@@ -84,7 +220,7 @@ impl Display for ProofSystem {
 /// the system's current `aleo_protocol_controls.aleo/nonce[k]`, valid in blocks with
 /// `height < expires`. `k` is the system's control key.
 ///
-/// Legacy validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
+/// Validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
 /// which signs the fields of the literal parsed as a value. Those fields include the member names
 /// and their order, so a signature counts only over exactly this form, which
 /// [`ProofSwitchVote::parse`] enforces. The first member is a tag that is always `true`; it differs
@@ -96,7 +232,7 @@ pub struct ProofSwitchVote {
     pub network_id: u16,
     /// The proof system the vote disables or enables.
     pub system: ProofSystem,
-    /// A proof switch or deployment control action.
+    /// [`ProofSwitchVote::ACTION_DISABLE`] or [`ProofSwitchVote::ACTION_ENABLE`].
     pub action: u8,
     /// The system's current `nonce[k]`.
     pub nonce: u64,
@@ -109,10 +245,6 @@ impl ProofSwitchVote {
     pub const ACTION_DISABLE: u8 = 1;
     /// The `action` that restores the acceptance of the system's proofs.
     pub const ACTION_ENABLE: u8 = 2;
-    /// Freezes deployments for the ARC-48 maximum duration.
-    pub const ACTION_FREEZE: u8 = 3;
-    /// Clears the pending or active deployment freeze.
-    pub const ACTION_THAW: u8 = 4;
     /// The members of the vote message, in order.
     pub const MEMBERS: [&'static str; 6] = ["aleo_proof_switch", "network_id", "system", "action", "nonce", "expires"];
     /// The number of fields that [`ProofSwitchVote::to_fields`] returns. Every member has a fixed size, so
@@ -176,37 +308,14 @@ impl ProofSwitchVote {
         Value::<N>::from_str(&self.literal())?.to_fields()
     }
 
-    /// The identity vote transcript is the function tag and the 16-byte argument, without the entry count.
-    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut message = Vec::with_capacity(17);
-        message.push(BuiltinFunction::ProtocolVote as u8);
-        self.write_vote(&mut message)?;
-        Ok(message)
-    }
-
-    fn write_vote<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        self.network_id.write_le(&mut writer)?;
-        self.system.control_key().write_le(&mut writer)?;
-        self.action.write_le(&mut writer)?;
-        self.nonce.write_le(&mut writer)?;
-        self.expires.write_le(writer)
-    }
-
-    /// Returns the mapping key for the control that this action changes.
-    pub const fn control_key(&self) -> u8 {
-        match self.action {
-            Self::ACTION_FREEZE | Self::ACTION_THAW => 0,
-            _ => self.system.control_key(),
-        }
-    }
-
-    /// Checks the action and the system it addresses.
+    /// Checks the action: a disable or an enable. Other values are reserved.
     pub fn validate(&self) -> Result<()> {
-        match self.action {
-            Self::ACTION_ENABLE | Self::ACTION_DISABLE => Ok(()),
-            Self::ACTION_FREEZE | Self::ACTION_THAW if self.system == ProofSystem::Varuna => Ok(()),
-            _ => bail!("Unknown protocol vote action {}", self.action),
-        }
+        ensure!(
+            self.action == Self::ACTION_DISABLE || self.action == Self::ACTION_ENABLE,
+            "Unknown proof switch action {}",
+            self.action
+        );
+        Ok(())
     }
 
     /// Returns `true` if the vote stops the acceptance of the system's proofs.
@@ -215,19 +324,129 @@ impl ProofSwitchVote {
     }
 }
 
+/// The vote message of a protocol vote: a vote on one protocol control.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProtocolVoteMessage {
+    /// A vote on the deployment freeze, the control under [`DEPLOYMENT_FREEZE_KEY`].
+    DeploymentFreeze(FreezeVote),
+    /// A vote on the switch of a proof system, the control under [`ProofSystem::control_key`].
+    ProofSwitch(ProofSwitchVote),
+}
+
+impl ProtocolVoteMessage {
+    /// Returns the key of the control in `aleo_protocol_controls.aleo/freeze` and `nonce`.
+    pub const fn control_key(&self) -> u8 {
+        match self {
+            Self::DeploymentFreeze(..) => DEPLOYMENT_FREEZE_KEY,
+            Self::ProofSwitch(vote) => vote.system.control_key(),
+        }
+    }
+
+    /// Returns the consensus version from which a `protocol_vote` built-in transaction carries this message.
+    pub const fn consensus_version(&self) -> ConsensusVersion {
+        match self {
+            Self::DeploymentFreeze(..) => DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+            Self::ProofSwitch(..) => PROOF_SWITCH_CONSENSUS_VERSION,
+        }
+    }
+
+    /// Returns the message as the one-line literal validators sign.
+    pub fn literal(&self) -> String {
+        match self {
+            Self::DeploymentFreeze(vote) => vote.literal(),
+            Self::ProofSwitch(vote) => vote.literal(),
+        }
+    }
+
+    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
+        match self {
+            Self::DeploymentFreeze(vote) => vote.to_fields(),
+            Self::ProofSwitch(vote) => vote.to_fields(),
+        }
+    }
+}
+
+impl From<FreezeVote> for ProtocolVoteMessage {
+    fn from(vote: FreezeVote) -> Self {
+        Self::DeploymentFreeze(vote)
+    }
+}
+
+impl From<ProofSwitchVote> for ProtocolVoteMessage {
+    fn from(vote: ProofSwitchVote) -> Self {
+        Self::ProofSwitch(vote)
+    }
+}
+
+impl ProofSwitchVote {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        ProtocolVoteMessage::from(*self).signing_bytes()
+    }
+}
+
+impl ProtocolVoteMessage {
+    pub const fn nonce(&self) -> u64 {
+        match self {
+            Self::ProofSwitch(v) => v.nonce,
+            Self::DeploymentFreeze(v) => v.nonce,
+        }
+    }
+
+    pub const fn expires(&self) -> u32 {
+        match self {
+            Self::ProofSwitch(v) => v.expires,
+            Self::DeploymentFreeze(v) => v.expires,
+        }
+    }
+
+    /// The identity transcript includes the action tag and the exact vote bytes, excluding the entries.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(21);
+        bytes.push(PROTOCOL_VOTE_TAG);
+        self.write_vote(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn write_vote<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        match *self {
+            ProtocolVoteMessage::DeploymentFreeze(FreezeVote { network_id, action, duration, nonce, expires }) => {
+                network_id.write_le(&mut writer)?;
+                DEPLOYMENT_FREEZE_KEY.write_le(&mut writer)?;
+                action.write_le(&mut writer)?;
+                duration.write_le(&mut writer)?;
+                nonce.write_le(&mut writer)?;
+                expires.write_le(&mut writer)?;
+            }
+            ProtocolVoteMessage::ProofSwitch(ProofSwitchVote { network_id, system, action, nonce, expires }) => {
+                network_id.write_le(&mut writer)?;
+                system.control_key().write_le(&mut writer)?;
+                action.write_le(&mut writer)?;
+                nonce.write_le(&mut writer)?;
+                expires.write_le(&mut writer)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// A vote contains legacy Schnorr signatures and self-contained identity signatures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolVote<N: Network> {
     /// The vote message the entries sign.
-    pub vote: ProofSwitchVote,
+    pub vote: ProtocolVoteMessage,
     /// The validators' addresses and their signatures over the vote message.
     pub entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>,
 }
 
 impl<N: Network> ProtocolVote<N> {
     /// Returns a protocol vote with at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries.
-    pub fn new(vote: ProofSwitchVote, entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>) -> Result<Self> {
-        let vote = Self { vote, entries };
+    pub fn new(
+        vote: impl Into<ProtocolVoteMessage>,
+        entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>,
+    ) -> Result<Self> {
+        let vote = Self { vote: vote.into(), entries };
         vote.check_entries()?;
         Ok(vote)
     }
@@ -287,13 +506,24 @@ impl<N: Network> ProtocolVote<N> {
     /// Reads the vote message and the entries. A control key of no proof system is an error.
     pub(super) fn read_arguments<R: Read>(mut reader: R) -> IoResult<Self> {
         let network_id = u16::read_le(&mut reader)?;
-        let system = ProofSystem::from_control_key(u8::read_le(&mut reader)?).map_err(|e| error(e.to_string()))?;
-        let vote = ProofSwitchVote {
-            network_id,
-            system,
-            action: u8::read_le(&mut reader)?,
-            nonce: u64::read_le(&mut reader)?,
-            expires: u32::read_le(&mut reader)?,
+        let vote = match u8::read_le(&mut reader)? {
+            DEPLOYMENT_FREEZE_KEY => ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                network_id,
+                action: u8::read_le(&mut reader)?,
+                duration: u32::read_le(&mut reader)?,
+                nonce: u64::read_le(&mut reader)?,
+                expires: u32::read_le(&mut reader)?,
+            }),
+            key => {
+                let system = ProofSystem::from_control_key(key).map_err(|e| error(e.to_string()))?;
+                ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                    network_id,
+                    system,
+                    action: u8::read_le(&mut reader)?,
+                    nonce: u64::read_le(&mut reader)?,
+                    expires: u32::read_le(&mut reader)?,
+                })
+            }
         };
         let count = usize::from(u8::read_le(&mut reader)?);
         if count > MAX_PROTOCOL_VOTE_ENTRIES {
@@ -412,12 +642,7 @@ mod tests {
             assert!(ProofSwitchVote::parse::<CurrentNetwork>(message).is_err(), "{message}");
         }
 
-        for action in [3, 4] {
-            let freeze = ProofSwitchVote { action, ..vote };
-            assert!(freeze.validate().is_ok());
-            assert_eq!(freeze.control_key(), 0);
-        }
-        for action in [0, 5, u8::MAX] {
+        for action in [0, 3, 4, 5, u8::MAX] {
             assert!(ProofSwitchVote { action, ..vote }.validate().is_err(), "action {action}");
         }
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..vote };

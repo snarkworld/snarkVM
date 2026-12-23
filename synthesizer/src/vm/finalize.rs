@@ -217,12 +217,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // A duplicate native transmission can share an ID with a confirmed intent.
         let mut reported_builtins: HashSet<_> =
-            confirmed_transactions.iter().filter(|tx| tx.is_builtin()).map(|tx| tx.id()).collect();
+            confirmed_transactions.iter().filter(|tx| tx.is_proofless()).map(|tx| tx.id()).collect();
         let builtin_ids: HashSet<_> = verification_aborted_transactions
             .iter()
             .map(|(tx, _)| *tx)
             .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
-            .filter(|tx| tx.is_builtin())
+            .filter(|tx| tx.is_proofless())
             .map(Transaction::id)
             .collect();
         for id in &builtin_ids {
@@ -644,24 +644,31 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
-                // An aborted built-in does not consume the block's compute budget.
-                if let Transaction::Builtin(id, signed) = &transaction {
-                    let failure = if !builtin_ids.insert(*id) {
-                        Some("Duplicate built-in transaction ID")
-                    } else if Self::ensure_builtin_active(signed, state.block_height()).is_err() {
-                        Some("Built-in action is inactive at this height")
-                    } else if self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())? {
-                        Some("Duplicate built-in transaction ID")
-                    } else if !self.can_pay_builtin_fee(signed).map_err(|e| e.to_string())? {
-                        Some("Insufficient public fee balance")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = failure {
-                        aborted.push((transaction, reason.to_string()));
+                // Abort invalid or unpayable intents before accounting for their spend.
+                let intent_future = if let Transaction::Builtin(id, signed)
+                | Transaction::ProoflessExecution(id, signed) = &transaction
+                {
+                    if !builtin_ids.insert(*id)
+                        || self.block_store().contains_transaction_id(id).map_err(|e| e.to_string())?
+                    {
+                        aborted.push((transaction, "Duplicate signed transaction ID".to_string()));
                         continue 'outer;
                     }
-                }
+                    let future = match self.check_intent_payload(signed, state.block_height()) {
+                        Ok(future) => future,
+                        Err(error) => {
+                            aborted.push((transaction, error.to_string()));
+                            continue 'outer;
+                        }
+                    };
+                    if !self.can_pay_builtin_fee(signed).map_err(|e| e.to_string())? {
+                        aborted.push((transaction, "Insufficient public fee balance".to_string()));
+                        continue 'outer;
+                    }
+                    future
+                } else {
+                    None
+                };
                 // Determine whether to skip this transaction.
                 let is_unverified = match self.should_abort_transaction(
                     &transaction,
@@ -883,9 +890,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             }
                         }
                     }
-                    Transaction::Builtin(_, signed) => {
+                    Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => {
                         let confirmed = match self
-                            .finalize_builtin_with_committee(signed, state, &mut vote_committee)
+                            .finalize_evaluated_intent(signed, state, &mut vote_committee, intent_future)
                             .map_err(|e| e.to_string())?
                         {
                             BuiltinOutcome::UnpayableFee => {
@@ -893,12 +900,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 continue 'outer;
                             }
                             BuiltinOutcome::Accepted(operations) => {
-                                ConfirmedTransaction::accepted_builtin(counter, transaction.clone(), operations)
+                                (if transaction.is_builtin() {
+                                    ConfirmedTransaction::accepted_builtin
+                                } else {
+                                    ConfirmedTransaction::accepted_proofless_execution
+                                })(counter, transaction.clone(), operations)
                             }
                             BuiltinOutcome::Rejected(fee_operation) => {
-                                ConfirmedTransaction::rejected_builtin(counter, transaction.clone(), vec![
-                                    fee_operation,
-                                ])
+                                (if transaction.is_builtin() {
+                                    ConfirmedTransaction::rejected_builtin
+                                } else {
+                                    ConfirmedTransaction::rejected_proofless_execution
+                                })(counter, transaction.clone(), vec![fee_operation])
                             }
                         };
                         confirmed.map_err(|e| e.to_string())
@@ -1233,7 +1246,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                         Ok(())
                     }
-                    ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
+                    ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize)
+                    | ConfirmedTransaction::AcceptedProoflessExecution(
+                        _,
+                        Transaction::ProoflessExecution(_, signed),
+                        finalize,
+                    ) => {
                         match self
                             .finalize_builtin_with_committee(signed, state, &mut vote_committee)
                             .map_err(|e| e.to_string())?
@@ -1242,7 +1260,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
                         }
                     }
-                    ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
+                    ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize)
+                    | ConfirmedTransaction::RejectedProoflessExecution(
+                        _,
+                        Transaction::ProoflessExecution(id, signed),
+                        finalize,
+                    ) => {
                         match self
                             .finalize_builtin_with_committee(signed, state, &mut vote_committee)
                             .map_err(|e| e.to_string())?
@@ -1603,7 +1626,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let mut builtin_ids = HashSet::new();
         for transaction in transactions.iter() {
             // A subdag assigns the intent to its first transmission, including an aborted one.
-            if let Transaction::Builtin(id, _) = transaction
+            if let Transaction::Builtin(id, _) | Transaction::ProoflessExecution(id, _) = transaction
                 && !builtin_ids.insert(*id)
             {
                 aborted_transactions.push((*transaction, "Duplicate built-in transaction ID".to_string()));
@@ -2754,7 +2777,7 @@ finalize transfer_public:
             account::{MlDsa65SigningKey, TAddress},
             types::U32,
         };
-        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
 
         let rng = &mut TestRng::fixed(240);
         let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
@@ -2812,26 +2835,22 @@ finalize transfer_public:
                 (
                     "bond_public",
                     [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")],
-                    BuiltinAction::BondPublic {
-                        validator: BuiltinAddress::Transparent(native_target),
-                        withdrawal: BuiltinAddress::Transparent(native_address),
-                        amount: MIN_DELEGATOR_STAKE,
-                    },
+                    IntentAction::bond_public(
+                        BuiltinAddress::Transparent(native_target),
+                        BuiltinAddress::Transparent(native_address),
+                        MIN_DELEGATOR_STAKE,
+                    ),
                 )
             } else {
                 (
                     "bond_validator",
                     [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()],
-                    BuiltinAction::BondValidator {
-                        withdrawal: BuiltinAddress::Transparent(native_target),
-                        amount: MIN_VALIDATOR_STAKE,
-                        commission: 0,
-                    },
+                    IntentAction::bond_validator(BuiltinAddress::Transparent(native_target), MIN_VALIDATOR_STAKE, 0),
                 )
             };
             let inputs = inputs.iter().map(|value| value.parse()).collect::<Result<Vec<Value<CurrentNetwork>>>>()?;
             let legacy_tx = vm.execute(&legacy_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
-            let mut body = BuiltinBody {
+            let mut body = IntentBody {
                 network: CurrentNetwork::ID,
                 genesis: vm.block_store().get_block_hash(0)?.context("Missing genesis")?,
                 state_root: vm.block_store().current_state_root(),
@@ -2843,8 +2862,8 @@ finalize transfer_public:
                 action,
             };
             body.base_fee = body.minimum_base_fee()?;
-            let signed = SignedBuiltin::sign_ml_dsa_65(body, &native_key)?;
-            let native_tx = Transaction::from_builtin(signed.clone())?;
+            let signed = SignedIntent::sign_ml_dsa_65(body, &native_key)?;
+            let native_tx = Transaction::from_intent(signed.clone())?;
 
             for (vm, native_first) in [(vm, false), (prepare_vm(rng)?, true)] {
                 vm.check_transaction(&legacy_tx, None, rng)?;
@@ -2895,7 +2914,7 @@ finalize transfer_public:
     #[ignore = "slow"]
     fn test_mixed_legacy_bond_exclusivity_follows_candidate_order() -> Result<()> {
         use console::account::{MlDsa65SigningKey, TAddress};
-        use snarkvm_ledger_block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin};
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
 
         let rng = &mut TestRng::fixed(1200);
         let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
@@ -2931,8 +2950,8 @@ finalize transfer_public:
             vm.check_transaction(&legacy_tx, None, rng)?;
 
             let genesis = vm.block_store().get_block_hash(0)?.context("Missing genesis")?;
-            let body = |signer, action, salt| -> Result<BuiltinBody<CurrentNetwork>> {
-                let mut body = BuiltinBody {
+            let body = |signer, action, salt| -> Result<IntentBody<CurrentNetwork>> {
+                let mut body = IntentBody {
                     network: CurrentNetwork::ID,
                     genesis,
                     state_root: vm.block_store().current_state_root(),
@@ -2946,35 +2965,35 @@ finalize transfer_public:
                 body.base_fee = body.minimum_base_fee()?;
                 Ok(body)
             };
-            let registration = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(
+            let registration = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
                 body(
                     BuiltinAddress::Transparent(validator),
-                    BuiltinAction::BondValidator {
-                        withdrawal: BuiltinAddress::Transparent(validator_withdrawal),
-                        amount: MIN_VALIDATOR_STAKE,
-                        commission: 12,
-                    },
+                    IntentAction::bond_validator(
+                        BuiltinAddress::Transparent(validator_withdrawal),
+                        MIN_VALIDATOR_STAKE,
+                        12,
+                    ),
                     1,
                 )?,
                 &validator_key,
             )?)?;
-            let native_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
+            let native_tx = Transaction::from_intent(SignedIntent::sign_legacy(
                 body(
                     BuiltinAddress::Legacy(staker),
-                    BuiltinAction::BondPublic {
-                        validator: BuiltinAddress::Transparent(validator),
-                        withdrawal: BuiltinAddress::Legacy(staker),
-                        amount: MIN_DELEGATOR_STAKE,
-                    },
+                    IntentAction::bond_public(
+                        BuiltinAddress::Transparent(validator),
+                        BuiltinAddress::Legacy(staker),
+                        MIN_DELEGATOR_STAKE,
+                    ),
                     2,
                 )?,
                 &staker_key,
                 rng,
             )?)?;
-            let unbond_tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(
+            let unbond_tx = Transaction::from_intent(SignedIntent::sign_legacy(
                 body(
                     BuiltinAddress::Legacy(staker),
-                    BuiltinAction::UnbondPublic { staker: BuiltinAddress::Legacy(staker), amount: MIN_DELEGATOR_STAKE },
+                    IntentAction::unbond_public(BuiltinAddress::Legacy(staker), MIN_DELEGATOR_STAKE),
                     3,
                 )?,
                 &staker_key,

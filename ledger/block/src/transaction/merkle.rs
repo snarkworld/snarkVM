@@ -89,13 +89,18 @@ impl<N: Network> Transaction<N> {
                 // Error if the transition ID was not found.
                 bail!("Transition ID not found in fee transaction");
             }
-            Self::Builtin(_, signed) => {
+            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => {
+                self.check_intent_variant()?;
                 let intent = signed.body.intent_field()?;
                 ensure!(
                     *id == intent,
                     "Built-in transactions have no execution transitions. Expected the intent field"
                 );
-                Ok(TransactionLeaf::new_builtin(intent))
+                Ok(if self.is_builtin() {
+                    TransactionLeaf::new_builtin(intent)
+                } else {
+                    TransactionLeaf::new_proofless_execution(intent)
+                })
             }
         }
     }
@@ -119,7 +124,10 @@ impl<N: Network> Transaction<N> {
             }
             // Compute the fee tree.
             Transaction::Fee(_, fee) => Self::fee_tree(fee),
-            Transaction::Builtin(_, signed) => Self::builtin_tree(&signed.body),
+            Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => {
+                self.check_intent_variant()?;
+                Self::intent_tree(&signed.body)
+            }
         }
     }
 }
@@ -202,9 +210,13 @@ impl<N: Network> Transaction<N> {
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 
-    /// Returns the single-leaf Merkle tree for a built-in transaction.
-    pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
-        let leaf = TransactionLeaf::new_builtin(body.intent_field()?).to_bits_le();
+    /// Returns the single-leaf Merkle tree for a signed intent.
+    pub fn intent_tree(body: &IntentBody<N>) -> Result<TransactionTree<N>> {
+        let leaf = match body.domain() {
+            ProoflessDomain::Builtin => TransactionLeaf::new_builtin(body.intent_field()?),
+            ProoflessDomain::Execution => TransactionLeaf::new_proofless_execution(body.intent_field()?),
+        }
+        .to_bits_le();
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 

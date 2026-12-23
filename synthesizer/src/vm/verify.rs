@@ -16,6 +16,7 @@
 use console::network::varuna_version_from_consensus;
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
+    DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
     is_built_in_program,
     protocol_controls_program_id,
@@ -285,16 +286,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
-    /// Returns an error if `transaction` uses the built-in freeze program before
-    /// [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`]: if it has a transition of the program, including a
-    /// nested or dynamic call, or deploys a program that imports it.
-    ///
-    /// Every process loads the program, but before that version a node must behave as one without it.
-    /// `consensus_version` is the version at the current tip.
+    /// A V24 tip allows the program vote. Later tips allow imports and refuse all transitions of the program.
     pub(super) fn ensure_protocol_controls_program_is_active(
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<()> {
+        if consensus_version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION {
+            let program_id = protocol_controls_program_id::<N>();
+            ensure!(
+                transaction.transitions().all(|transition| transition.program_id() != &program_id),
+                "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}', whose votes are 'protocol_vote' built-in transactions",
+                transaction.id()
+            );
+            return Ok(());
+        }
         if consensus_version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION {
             return Ok(());
         }
@@ -339,7 +344,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             bail!("Transaction '{}' already exists in the ledger", transaction.id())
         }
 
-        if let Transaction::Builtin(id, signed) = transaction {
+        if let Transaction::Builtin(id, signed) | Transaction::ProoflessExecution(id, signed) = transaction {
             ensure!(rejected_id.is_none(), "Built-in transaction '{id}' has an unexpected rejected ID");
             let height = current_block_height.checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
             return self.check_builtin_at(transaction, signed, height);
@@ -791,7 +796,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
             }
             Transaction::Fee(..) => { /* no-op */ }
-            Transaction::Builtin(..) => bail!("Unexpected built-in during process verification"),
+            Transaction::Builtin(..) | Transaction::ProoflessExecution(..) => {
+                bail!("Unexpected built-in during process verification")
+            }
         }
 
         // Because the Stacks in the Process may have changed, recreate the cache key.
@@ -893,7 +900,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     ensure!(!is_fee_required, "Transaction '{id}' is missing a fee (execution)");
                 }
             }
-            Transaction::Builtin(id, signed) => {
+            Transaction::Builtin(id, signed) | Transaction::ProoflessExecution(id, signed) => {
                 ensure!(rejected_id.is_none(), "Built-in transaction '{id}' has an unexpected rejected ID");
                 let height = current_height.checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
                 self.check_builtin_at(transaction, signed, height)?;

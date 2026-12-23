@@ -241,7 +241,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
-        Transaction::Builtin(_, signed) => signed.body.finalize_cost(),
+        Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => signed.body.finalize_cost(),
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
@@ -1940,10 +1940,10 @@ finalize verify:
     fn test_builtin_costs_match_credits_and_opcodes() -> Result<()> {
         use console::account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, TAddress, p521_builtin_public_key};
         use snarkvm_ledger_block::{
-            BuiltinAction::{self, *},
             BuiltinAddress::{self, Legacy, Transparent},
-            BuiltinBody,
-            SignedBuiltin,
+            IntentAction,
+            IntentBody,
+            SignedIntent,
         };
 
         type N = MainnetV0;
@@ -1957,33 +1957,21 @@ finalize verify:
         let p521_key = P521SigningKey::from_slice(&scalar)?;
         let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_key))?;
 
-        let mut cases: Vec<(BuiltinAddress<N>, BuiltinAction<N>, &str)> = vec![
-            (Legacy(legacy), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
-            (Legacy(legacy), Transfer { recipient: Transparent(ml_dsa), amount: 1 }, "transfer_public"),
-            (Transparent(ml_dsa), Transfer { recipient: Transparent(p521), amount: 1 }, "transfer_public"),
-            (Transparent(p521), Transfer { recipient: Legacy(legacy), amount: 1 }, "transfer_public"),
-            (
-                Transparent(ml_dsa),
-                BondValidator { withdrawal: Transparent(p521), amount: 1, commission: 0 },
-                "bond_validator",
-            ),
-            (
-                Transparent(p521),
-                BondPublic { validator: Transparent(ml_dsa), withdrawal: Transparent(p521), amount: 1 },
-                "bond_public",
-            ),
-            (Transparent(p521), UnbondPublic { staker: Transparent(p521), amount: 1 }, "unbond_public"),
-            (Transparent(p521), ClaimUnbondPublic { staker: Transparent(p521) }, "claim_unbond_public"),
-            (Transparent(ml_dsa), SetValidatorState { is_open: false }, "set_validator_state"),
+        let mut cases: Vec<(BuiltinAddress<N>, IntentAction<N>, &str)> = vec![
+            (Legacy(legacy), IntentAction::transfer_public(Legacy(legacy), 1), "transfer_public"),
+            (Legacy(legacy), IntentAction::transfer_public(Transparent(ml_dsa), 1), "transfer_public"),
+            (Transparent(ml_dsa), IntentAction::transfer_public(Transparent(p521), 1), "transfer_public"),
+            (Transparent(p521), IntentAction::transfer_public(Legacy(legacy), 1), "transfer_public"),
+            (Transparent(ml_dsa), IntentAction::bond_validator(Transparent(p521), 1, 0), "bond_validator"),
+            (Transparent(p521), IntentAction::bond_public(Transparent(ml_dsa), Transparent(p521), 1), "bond_public"),
+            (Transparent(p521), IntentAction::unbond_public(Transparent(p521), 1), "unbond_public"),
+            (Transparent(p521), IntentAction::claim_unbond_public(Transparent(p521)), "claim_unbond_public"),
+            (Transparent(ml_dsa), IntentAction::set_validator_state(false), "set_validator_state"),
         ];
         cases.extend([
-            (
-                Legacy(legacy),
-                BondPublic { validator: Transparent(ml_dsa), withdrawal: Legacy(legacy), amount: 1 },
-                "bond_public",
-            ),
-            (Transparent(p521), UnbondPublic { staker: Legacy(legacy), amount: 1 }, "unbond_public"),
-            (Legacy(legacy), ClaimUnbondPublic { staker: Legacy(legacy) }, "claim_unbond_public"),
+            (Legacy(legacy), IntentAction::bond_public(Transparent(ml_dsa), Legacy(legacy), 1), "bond_public"),
+            (Transparent(p521), IntentAction::unbond_public(Legacy(legacy), 1), "unbond_public"),
+            (Legacy(legacy), IntentAction::claim_unbond_public(Legacy(legacy)), "claim_unbond_public"),
         ]);
 
         let process = Process::<N>::load()?;
@@ -1991,7 +1979,7 @@ finalize verify:
         let version = ConsensusVersion::latest();
         let mut mismatches = Vec::new();
         for (signer, action, function) in cases {
-            let mut body = BuiltinBody {
+            let mut body = IntentBody {
                 network: N::ID,
                 genesis: Default::default(),
                 state_root: Default::default(),
@@ -2018,11 +2006,11 @@ finalize verify:
             }
 
             let signed = match signer {
-                Legacy(_) => SignedBuiltin::sign_legacy(body.clone(), &legacy_key, rng)?,
-                Transparent(address) if address == ml_dsa => SignedBuiltin::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
-                Transparent(_) => SignedBuiltin::sign_p521(body.clone(), &p521_key)?,
+                Legacy(_) => SignedIntent::sign_legacy(body.clone(), &legacy_key, rng)?,
+                Transparent(address) if address == ml_dsa => SignedIntent::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
+                Transparent(_) => SignedIntent::sign_p521(body.clone(), &p521_key)?,
             };
-            let transaction = Transaction::from_builtin(signed)?;
+            let transaction = Transaction::from_intent(signed)?;
             let n = transaction.to_bytes_le()?.len() as u64;
             assert_eq!(body.storage_cost(scheme)?, if n > 5000 { n * n / 5000 } else { n }, "{name}");
             assert_eq!(

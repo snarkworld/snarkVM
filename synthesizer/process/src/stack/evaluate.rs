@@ -15,6 +15,7 @@
 
 use super::*;
 use snarkvm_synthesizer_error::*;
+use snarkvm_utilities::try_vm_runtime;
 
 use std::sync::OnceLock;
 
@@ -124,6 +125,123 @@ impl<N: Network> Stack<N> {
 
         drop(timer);
         outputs
+    }
+
+    /// Evaluates the body of the function `function_name` for a call by `signer` that no request
+    /// authorizes and no proof covers, and returns the future that the body creates for its finalize
+    /// scope. The caller of this method is responsible for the authorization of `signer`.
+    ///
+    /// `inputs` holds the inputs of the function in order, each public. The call is a root call:
+    /// `self.signer` and `self.caller` are `signer`. The registers hold no transition view key, so an
+    /// instruction that reads it fails.
+    ///
+    /// This refuses a function that cannot run this way: one with an input or an output that is not
+    /// public (its future aside), with a `call` or a `call.dynamic` instruction, without a finalize
+    /// scope, or without exactly one `async` instruction.
+    ///
+    /// An error is either such a refusal, inputs that do not match the inputs of the function in
+    /// number, order or type, or an instruction that fails or halts, such as an assertion or an overflow.
+    pub fn evaluate_function_without_request<A: circuit::Aleo<Network = N>>(
+        &self,
+        function_name: &Identifier<N>,
+        signer: Plaintext<N>,
+        inputs: &[Plaintext<N>],
+    ) -> Result<Future<N>, StackEvalError> {
+        let timer = timing_span!("Stack::evaluate_function_without_request").entered();
+
+        let program_id = self.program.id();
+        let function = self.get_function(function_name)?;
+
+        // Ensure the function has a finalize scope: the effect of a call without a transition is its finalize.
+        if function.finalize_logic().is_none() {
+            return Err(anyhow!("Function '{program_id}/{function_name}' has no finalize scope").into());
+        }
+        // Ensure the inputs are public and match the input types, in number, order and type.
+        let input_types = function.input_types();
+        if input_types.len() != inputs.len() {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' expects {} inputs, but {} were provided.",
+                input_types.len(),
+                inputs.len()
+            )
+            .into());
+        }
+        for (index, (input, input_type)) in inputs.iter().zip_eq(&input_types).enumerate() {
+            let ValueType::Public(plaintext_type) = input_type else {
+                return Err(anyhow!(
+                    "Function '{program_id}/{function_name}' takes input {index} as '{input_type}', which is not public"
+                )
+                .into());
+            };
+            self.matches_plaintext(input, plaintext_type).map_err(|error| {
+                anyhow!("Function '{program_id}/{function_name}' expects input {index} as '{input_type}': {error}")
+            })?;
+        }
+        // Ensure each output is public, or is the future of the function.
+        if let Some(output_type) = function
+            .output_types()
+            .into_iter()
+            .find(|output_type| !matches!(output_type, ValueType::Public(_) | ValueType::Future(_)))
+        {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' has the output '{output_type}', which is not public"
+            )
+            .into());
+        }
+        // Ensure the body calls no function, and creates exactly one future.
+        let mut futures = Vec::with_capacity(1);
+        for instruction in function.instructions() {
+            match instruction {
+                Instruction::Call(_) | Instruction::CallDynamic(_) => {
+                    return Err(anyhow!("Function '{program_id}/{function_name}' calls another function").into());
+                }
+                Instruction::Async(async_) => futures.extend(async_.destinations()),
+                _ => (),
+            }
+        }
+        let [future] = futures.as_slice() else {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' has {} 'async' instructions, and must have one",
+                futures.len()
+            )
+            .into());
+        };
+        timing_event!("Check the function and the inputs");
+
+        // Initialize the registers. No instruction of a function without a call reads the call stack.
+        let call_stack = CallStack::Evaluate(Authorization::try_from((vec![], vec![]))?);
+        let mut registers = Registers::<N, A>::new(call_stack, self.get_register_types(function.name())?.clone());
+        self.matches_plaintext(&signer, &PlaintextType::Literal(console::program::LiteralType::Address))?;
+        registers.public_signer = Some(signer);
+
+        // Store the inputs.
+        function
+            .inputs()
+            .iter()
+            .map(|i| i.register())
+            .zip_eq(inputs)
+            .try_for_each(|(register, input)| registers.store(self, register, Value::Plaintext(input.clone())))?;
+
+        // Evaluate the instructions. A console operation halts by panicking, for example on an overflow. No
+        // request was checked against a circuit here, so a halt is an error of the call, as a failed instruction is.
+        for (ix, instruction) in function.instructions().iter().enumerate() {
+            match try_vm_runtime(|| instruction.evaluate(self, &mut registers)) {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => {
+                    return Err(IndexedInstructionError::new(ix, format!("{instruction}"), error.into()).into());
+                }
+                Err(_) => return Err(anyhow!("Instruction ({instruction}) at index {ix} halted").into()),
+            }
+        }
+        timing_event!("Evaluate the instructions");
+
+        // Load the future that the `async` instruction stored.
+        let result = match registers.load(self, &Operand::Register(future.clone()))? {
+            Value::Future(future) => Ok(future),
+            _ => Err(anyhow!("Function '{program_id}/{function_name}' did not create a future").into()),
+        };
+        drop(timer);
+        result
     }
 
     /// Evaluates a program function on the given inputs.

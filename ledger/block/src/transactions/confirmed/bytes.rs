@@ -19,7 +19,7 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
     /// Reads the confirmed transaction from a buffer, either with or without checking the data.
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         let variant = u8::read_le(&mut reader)?;
-        if variant > 5 {
+        if variant > 7 {
             return Err(error(format!("Failed to decode confirmed transaction variant {variant}")));
         }
         let index = u32::read_le(&mut reader)?;
@@ -30,8 +30,8 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
         };
         let count = usize::from(NumFinalizeSize::read_le(&mut reader)?);
         match variant {
-            4 => Self::check_builtin_operation_count(&transaction, count).map_err(error)?,
-            5 if count != 1 => return Err(error("Expected one built-in fee debit")),
+            4 | 6 => Self::check_intent_operation_count(&transaction, count).map_err(error)?,
+            5 | 7 if count != 1 => return Err(error("Expected one built-in fee debit")),
             _ if count > N::MAX_COMMANDS => {
                 return Err(error(format!(
                     "Too many confirmed transaction finalize operations ({count} > {})",
@@ -46,6 +46,8 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
             (1, None) => Self::accepted_execute(index, transaction, finalize),
             (2, Some(rejected)) => Self::rejected_deploy(index, transaction, rejected, finalize),
             (3, Some(rejected)) => Self::rejected_execute(index, transaction, rejected, finalize),
+            (6, None) => Self::accepted_proofless_execution(index, transaction, finalize),
+            (7, None) => Self::rejected_proofless_execution(index, transaction, finalize),
             (4, None) => Self::accepted_builtin(index, transaction, finalize),
             (5, None) => Self::rejected_builtin(index, transaction, finalize),
             _ => return Err(error("Invalid confirmed transaction payload")),
@@ -98,6 +100,8 @@ impl<N: Network> ToBytes for ConfirmedTransaction<N> {
             Self::RejectedExecute(..) => 3,
             Self::AcceptedBuiltin(..) => 4,
             Self::RejectedBuiltin(..) => 5,
+            Self::AcceptedProoflessExecution(..) => 6,
+            Self::RejectedProoflessExecution(..) => 7,
         };
         variant.write_le(&mut writer)?;
         self.index().write_le(&mut writer)?;

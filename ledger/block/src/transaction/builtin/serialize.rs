@@ -64,7 +64,7 @@ impl<'de> Visitor<'de> for TransactionObject {
         while let Some(key) = map.next_key::<String>()? {
             let nested = match (&self, key.as_str()) {
                 (Self::Receipt, "transaction") => Some(Self::Transaction),
-                (Self::Transaction, "builtin") => Some(Self::Builtin),
+                (Self::Transaction, "builtin" | "proofless_execution") => Some(Self::Builtin),
                 (Self::Builtin, "body") => Some(Self::Body),
                 (Self::Body, "vote") => Some(Self::Vote),
                 _ => None,
@@ -120,7 +120,7 @@ impl<N: Network> BuiltinAddress<N> {
     }
 }
 
-impl<N: Network> SignedBuiltin<N> {
+impl<N: Network> SignedIntent<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
         let mut authorization = Vec::with_capacity(self.scheme().authorization_size());
@@ -137,9 +137,27 @@ impl<N: Network> SignedBuiltin<N> {
             "signer": body.signer.canonical_string(),
         });
         match body.action {
-            BuiltinAction::ProtocolVote(ref vote) => {
-                let ProofSwitchVote { network_id, system, action, nonce, expires } = vote.vote;
-                fields["vote"] = json!({"network_id":network_id,"system":system.name(),"action":action,"nonce":nonce,"expires":expires});
+            IntentAction::ProtocolVote(ref vote) => {
+                fields["vote"] = match vote.vote {
+                    ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                        network_id,
+                        system,
+                        action,
+                        nonce,
+                        expires,
+                    }) => {
+                        json!({"network_id":network_id,"system":system.name(),"action":action,"nonce":nonce,"expires":expires})
+                    }
+                    ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                        network_id,
+                        duration,
+                        action,
+                        nonce,
+                        expires,
+                    }) => {
+                        json!({"network_id":network_id,"duration":duration,"action":action,"nonce":nonce,"expires":expires})
+                    }
+                };
                 fields["signatures"] = vote
                     .entries
                     .iter()
@@ -151,26 +169,11 @@ impl<N: Network> SignedBuiltin<N> {
                     })
                     .collect();
             }
-            BuiltinAction::Transfer { recipient, amount } => {
-                fields["recipient"] = json!(recipient.canonical_string());
-                fields["amount"] = json!(amount);
+            IntentAction::Call(ref call) => {
+                fields["program"] = json!(call.program_id);
+                fields["edition"] = json!(call.edition);
+                fields["inputs"] = json!(call.inputs);
             }
-            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
-                fields["withdrawal"] = json!(withdrawal.canonical_string());
-                fields["amount"] = json!(amount);
-                fields["commission"] = json!(commission);
-            }
-            BuiltinAction::SetValidatorState { is_open } => fields["is_open"] = json!(is_open),
-            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
-                fields["validator"] = json!(validator.canonical_string());
-                fields["withdrawal"] = json!(withdrawal.canonical_string());
-                fields["amount"] = json!(amount);
-            }
-            BuiltinAction::UnbondPublic { staker, amount } => {
-                fields["staker"] = json!(staker.canonical_string());
-                fields["amount"] = json!(amount);
-            }
-            BuiltinAction::ClaimUnbondPublic { staker } => fields["staker"] = json!(staker.canonical_string()),
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
     }
@@ -179,9 +182,9 @@ impl<N: Network> SignedBuiltin<N> {
         let mut fields: Value = DeserializeExt::take_from_value::<D>(&mut value, "body")?;
         let signer: String = DeserializeExt::take_from_value::<D>(&mut fields, "signer")?;
         let function: String = DeserializeExt::take_from_value::<D>(&mut fields, "function")?;
-        let action = BuiltinAction::from_json::<D>(&function, &mut fields)?;
+        let action = IntentAction::from_json::<D>(&function, &mut fields)?;
         check_fields::<D::Error>(&value, |field| matches!(field, "body" | "authorization"))?;
-        let body = BuiltinBody {
+        let body = IntentBody {
             network: DeserializeExt::take_from_value::<D>(&mut fields, "network")?,
             genesis: DeserializeExt::take_from_value::<D>(&mut fields, "genesis")?,
             state_root: DeserializeExt::take_from_value::<D>(&mut fields, "state_root")?,
@@ -197,7 +200,7 @@ impl<N: Network> SignedBuiltin<N> {
         }
         let bytes: Vec<u8> = DeserializeExt::take_from_value::<D>(&mut value, "authorization")?;
         let mut reader = bytes.as_slice();
-        let authorization = BuiltinAuthorization::read_le(body.signer, &mut reader).map_err(de::Error::custom)?;
+        let authorization = IntentAuthorization::read_le(body.signer, &mut reader).map_err(de::Error::custom)?;
         if !reader.is_empty() {
             return Err(de::Error::custom("Invalid built-in authorization size"));
         }
@@ -205,21 +208,27 @@ impl<N: Network> SignedBuiltin<N> {
     }
 }
 
-impl<N: Network> BuiltinAction<N> {
+impl<N: Network> IntentAction<N> {
     fn from_json<'de, D: Deserializer<'de>>(function: &str, fields: &mut Value) -> Result<Self, D::Error> {
         let (action, arguments): (_, &[_]) = match function {
             "protocol_vote" => {
                 let mut vote: Value = DeserializeExt::take_from_value::<D>(fields, "vote")?;
+                let freeze = vote.get("duration").is_some();
                 check_fields::<D::Error>(&vote, |key| {
-                    matches!(key, "network_id" | "system" | "action" | "nonce" | "expires")
+                    matches!(key, "network_id" | "action" | "nonce" | "expires")
+                        || key == if freeze { "duration" } else { "system" }
                 })?;
-                let system: String = DeserializeExt::take_from_value::<D>(&mut vote, "system")?;
-                let message = ProofSwitchVote {
-                    network_id: DeserializeExt::take_from_value::<D>(&mut vote, "network_id")?,
-                    system: ProofSystem::from_name(&system).map_err(de::Error::custom)?,
-                    action: DeserializeExt::take_from_value::<D>(&mut vote, "action")?,
-                    nonce: DeserializeExt::take_from_value::<D>(&mut vote, "nonce")?,
-                    expires: DeserializeExt::take_from_value::<D>(&mut vote, "expires")?,
+                let network_id = DeserializeExt::take_from_value::<D>(&mut vote, "network_id")?;
+                let action = DeserializeExt::take_from_value::<D>(&mut vote, "action")?;
+                let nonce = DeserializeExt::take_from_value::<D>(&mut vote, "nonce")?;
+                let expires = DeserializeExt::take_from_value::<D>(&mut vote, "expires")?;
+                let message = if freeze {
+                    let duration = DeserializeExt::take_from_value::<D>(&mut vote, "duration")?;
+                    ProtocolVoteMessage::DeploymentFreeze(FreezeVote { network_id, action, duration, nonce, expires })
+                } else {
+                    let system: String = DeserializeExt::take_from_value::<D>(&mut vote, "system")?;
+                    let system = ProofSystem::from_name(&system).map_err(de::Error::custom)?;
+                    ProtocolVoteMessage::ProofSwitch(ProofSwitchVote { network_id, action, system, nonce, expires })
                 };
                 let signatures: Vec<Value> = DeserializeExt::take_from_value::<D>(fields, "signatures")?;
                 if signatures.len() > MAX_PROTOCOL_VOTE_ENTRIES {
@@ -250,65 +259,22 @@ impl<N: Network> BuiltinAction<N> {
                     "signatures",
                 ])
             }
-            "transfer_public" => (
-                Self::Transfer {
-                    recipient: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
-                        fields,
-                        "recipient",
-                    )?)
-                    .map_err(de::Error::custom)?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                },
-                &["recipient", "amount"],
-            ),
-            "bond_validator" => (
-                Self::BondValidator {
-                    withdrawal: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
-                        fields,
-                        "withdrawal",
-                    )?)
-                    .map_err(de::Error::custom)?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                    commission: DeserializeExt::take_from_value::<D>(fields, "commission")?,
-                },
-                &["withdrawal", "amount", "commission"],
-            ),
-            "set_validator_state" => {
-                (Self::SetValidatorState { is_open: DeserializeExt::take_from_value::<D>(fields, "is_open")? }, &[
-                    "is_open",
-                ])
+            _ => {
+                let program: String = DeserializeExt::take_from_value::<D>(fields, "program")?;
+                let program_id = canonical_str::<D::Error, ProgramID<N>>(&program, "program")?;
+                let function_name = canonical_str::<D::Error, Identifier<N>>(function, "function")?;
+                let edition = DeserializeExt::take_from_value::<D>(fields, "edition")?;
+                let inputs: Vec<String> = DeserializeExt::take_from_value::<D>(fields, "inputs")?;
+                if inputs.len() > N::MAX_INPUTS {
+                    return Err(de::Error::custom("Too many proof-less inputs"));
+                }
+                let inputs = inputs
+                    .iter()
+                    .map(|s| canonical_str::<D::Error, Plaintext<N>>(s, "inputs"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let call = ProoflessCall::new(program_id, edition, function_name, inputs).map_err(de::Error::custom)?;
+                (Self::Call(call), &["program", "edition", "inputs"])
             }
-            "bond_public" => {
-                let withdrawal: String = DeserializeExt::take_from_value::<D>(fields, "withdrawal")?;
-                (
-                    Self::BondPublic {
-                        validator: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(
-                            fields,
-                            "validator",
-                        )?)
-                        .map_err(de::Error::custom)?,
-                        withdrawal: BuiltinAddress::from_canonical_string(&withdrawal).map_err(de::Error::custom)?,
-                        amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                    },
-                    &["validator", "withdrawal", "amount"],
-                )
-            }
-            "unbond_public" => (
-                Self::UnbondPublic {
-                    staker: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(fields, "staker")?)
-                        .map_err(de::Error::custom)?,
-                    amount: DeserializeExt::take_from_value::<D>(fields, "amount")?,
-                },
-                &["staker", "amount"],
-            ),
-            "claim_unbond_public" => (
-                Self::ClaimUnbondPublic {
-                    staker: BuiltinAddress::from_canonical_string(&String::take_from_value::<D>(fields, "staker")?)
-                        .map_err(de::Error::custom)?,
-                },
-                &["staker"],
-            ),
-            _ => return Err(de::Error::custom("Invalid built-in function")),
         };
         check_fields::<D::Error>(fields, |field| {
             matches!(
@@ -326,4 +292,16 @@ impl<N: Network> BuiltinAction<N> {
         })?;
         Ok(action)
     }
+}
+
+/// Parses `encoded` and refuses a spelling other than its canonical one. The error names `field`.
+fn canonical_str<E: de::Error, T: FromStr + Display>(encoded: &str, field: &str) -> Result<T, E>
+where
+    T::Err: Display,
+{
+    let value: T = encoded.parse().map_err(de::Error::custom)?;
+    if value.to_string() != encoded {
+        return Err(de::Error::custom(format!("Noncanonical proof-less transaction value in '{field}'")));
+    }
+    Ok(value)
 }
