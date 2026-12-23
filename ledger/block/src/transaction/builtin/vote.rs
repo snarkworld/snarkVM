@@ -462,8 +462,27 @@ mod tests {
         assert!(!signature.verify(&address, &other_fields));
     }
 
-    /// A signature made the way `snarkos account sign --message '<literal>'` makes it verifies over
-    /// `to_fields`, and not under another address or over another message.
+    /// A legacy vote uses the same packed fields as the zero-padded raw payload.
+    #[test]
+    fn test_legacy_vote_byte_packing() -> Result<()> {
+        let rng = &mut TestRng::fixed(31);
+        let key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let vote = vote_message(ProofSwitchVote::ACTION_DISABLE, 5, 25_000_000);
+        let fields = vote.to_fields::<CurrentNetwork>()?;
+        let mut bits = Vec::new();
+        for field in &fields {
+            bits.extend_from_slice(&field.to_bits_le()[..Field::<CurrentNetwork>::size_in_data_bits()]);
+        }
+        assert!(bits[136 * 8..].iter().all(|b| !b));
+        let packed = snarkvm_utilities::bytes_from_bits_le(&bits[..136 * 8]);
+        let signature = key.sign_bytes(&packed, rng)?;
+        let address = Address::try_from(&key)?;
+        assert!(signature.verify(&address, &fields));
+        assert!(!signature.verify_bytes(&address, &vote.signing_bytes()?));
+        Ok(())
+    }
+
+    /// Legacy account signing accepts the field encoding of the typed vote.
     #[test]
     fn test_account_sign_literal_verifies_over_fields() {
         let rng = &mut TestRng::default();

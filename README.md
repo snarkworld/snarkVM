@@ -4,7 +4,7 @@ This development branch prototypes the first short-address release in [snarkVM i
 
 ## Activation and validator migration
 
-V25 activates short identities, built-in transfers, staking, protocol votes, signed public fees, validator signatures and address pricing together. The default development schedule starts V25 at block 28. Development networks can override that schedule with `CONSENSUS_VERSION_HEIGHTS`. Mainnet and testnet have no V25 date.
+The first V25 block accepts short identities, built-in transfers, staking, protocol votes and validator signatures. Address pricing changes in that block. A signature can authorize a separate `fee_public` once the committed tip is V25. On the default development schedule these heights are 28 and 29 respectively. Proved fees remain valid. Development networks can override that schedule with `CONSENSUS_VERSION_HEIGHTS`. Mainnet and testnet have no V25 date.
 
 Both kinds of address can send and receive public credits through `transfer_public` (11). V25 prices every address at 65 bytes in finalize. The transfer charge is 1,596 microcredits, plus storage and 1,000 for authorization. A transfer between two legacy accounts occupies 389 bytes and costs at least 2,985 microcredits. A transfer between two short identities with ML-DSA-65 occupies 5,686 bytes and costs at least 9,062 microcredits. The 2,694-microcredit fixture below checks wire compatibility only.
 
@@ -32,7 +32,7 @@ The default view seed also reveals the serial key. For independent keys, supply 
 
 A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. A built-in transaction ID covers the body and stays the same for either signature.
 
-Every identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. The signature occupies 5,326 bytes for ML-DSA-65 and 264 bytes for P-521. P-521 is a classical option. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
+A standalone identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. The signature occupies 5,326 bytes for ML-DSA-65 and 264 bytes for P-521. P-521 is a classical option. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
 
 Use a different validator key on each network. A proposal signs the 32-byte little-endian batch ID under `Aleo_Sig_Propose`. An endorsement signs the same bytes under `Aleo_Sig_Endorse`. A version 2 header includes the genesis hash in its batch ID preimage. A legacy header retains its original ID even in a mixed certificate. A validator signs the handshake transcript under `Aleo_Sig_BftPeer` and the two peer nonces under `Aleo_Sig_P2pPeer`.
 
@@ -45,6 +45,8 @@ These are the prototype's choices for the open layout questions in the draft. Al
 | Committee | Version byte 2, committee ID, starting round (u64), member count (u16), ordered members, total stake (u64). Each member has a tagged address, stake (u64), open flag (one byte) and commission (u8). |
 | Batch header | Version byte 2, genesis hash, batch ID, kind 1 and short identity, round (u64), timestamp (i64), committee ID, transmission count (u32) and IDs, previous certificate count (u16) and IDs, full identity signature. |
 | Batch certificate | Version byte 2, genesis hash, complete header, endorsement count (u16), endorsements. A legacy author retains a version 1 header even in a mixed certificate. A legacy endorsement uses byte 0 and 128 signature bytes. A new endorsement starts with the signature's scheme byte. |
+
+A subdag with one typed certificate uses version 2. With two or more it uses version 3. In version 3 the first signature for each distinct combination of scheme, public key and receive hash carries all three. Later occurrences carry byte 3, a zero-based u16 index in first-use order, and the bare signature (3,309 bytes for ML-DSA-65 or 132 for P-521). The table resets for each subdag. A reference saves bytes and confers no authority. Validators still check membership, quorum, genesis and signatures. Start a fresh devnet if your ledger contains version 2 subdags with multiple typed certificates.
 
 All voters approve the same five values. Legacy validators sign the five field elements of the ARC-53 literal with members in this order — `aleo_proof_switch: true`, `network_id: u16`, `system: 'varuna'`, `action: u8`, `nonce: u64`, `expires: u32`. New identities sign the 17 bytes starting at the function tag in the transaction. The count and entries follow the signed message.
 
@@ -61,11 +63,17 @@ authorization   = tagged payer address || payer signature
 
 The short form in a digest is exactly 65 bytes, including the version byte. The payer digest above applies to a new identity. A legacy payer signs the domain, length and packed body fields with `sign_builtin`. The transaction ID commits to the body, including all voter signatures. It excludes the payer authorization. Changing the payer signature alone preserves the ID. Changing an embedded vote signature changes the body and requires the payer to sign again.
 
+Keep legacy validator keys separate from general message signing. The legacy vote has no separate signing domain. Its five fields can also encode a 136-byte message.
+
 The Varuna system byte is 1. Actions 1 and 2 disable and enable proofs. This development branch also uses actions 3 and 4 for deployment freeze and thaw. The expiry is exclusive. The [wire test](ledger/block/tests/builtin_transfer.rs) checks `0c010001010000000000000000a4010000` for a disable vote on network 1 with nonce 0 and expiry 420. A vote can carry up to 64 entries. With 64 legacy entries and a legacy payer it occupies 10,669 bytes. Forty ML-DSA-65 entries alone occupy 215,680 bytes.
 
 ## Programs and private value
 
 Finalize code can store, compare, hash and commit to short addresses, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
+
+For byte-oriented raw hashes and signature messages, an input containing a short identity uses 65 bytes per address. A legacy slot holds a zero byte, the original address bits in little-endian order and zero padding. Other members keep their raw bits. The last byte is zero-padded. All-legacy inputs keep their original bit packing. This is a prototype encoding rule. Static byte-alignment checks still apply to the declared type.
+
+Program restrictions use the committed tip for both built-ins and proved calls. A built-in has no transition outputs, so an active restriction on a function output disables that built-in. Its fee is a direct debit from the public balance before the action runs.
 
 Only legacy accounts can deploy programs or authorize Varuna calls. A short identity cannot sign a program message, receive a payment from a proved call, own a legacy record or make a general proofless program call. The proved deployment freeze vote requires a legacy committee. The native `protocol_vote` path accepts mixed committees and uses control key 0 for deployment-only votes. A freeze starts 60 blocks after approval and ends 201,600 blocks after approval. Renewal preserves the start. A thaw clears the pending or active freeze.
 

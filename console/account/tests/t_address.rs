@@ -240,6 +240,39 @@ fn p521_accepts_both_s_forms_and_rejects_malformed_signatures() -> Result<()> {
 }
 
 #[test]
+fn malformed_ml_dsa_hint_and_norm_boundaries() -> Result<()> {
+    use snarkvm_console_account::{IdentitySignature, KemBinding, ZSigningKey};
+    let key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let signature = IdentitySignature::sign_builtin(ZSigningKey::MlDsa65(&key), KemBinding::NONE, CALL_BODY)?;
+    let valid = signature.to_bytes_le()?;
+    assert_eq!(IdentitySignature::from_bytes_le(&valid)?, signature);
+    // ML-DSA-65 ends with 55 hint positions and six cumulative counts (FIPS 204, HintBitUnpack).
+    for (positions, cuts) in [
+        ([1, 3], [2, 1, 2, 2, 2, 2]),
+        ([0, 0], [0, 0, 0, 0, 0, 56]),
+        ([1, 0], [0, 0, 0, 0, 0, 0]),
+        ([1, 1], [2, 2, 2, 2, 2, 2]),
+    ] {
+        let mut bad = valid.clone();
+        let hints = &mut bad[IdentitySignature::ML_DSA_SIZE - 61..];
+        hints.fill(0);
+        hints[..2].copy_from_slice(&positions);
+        hints[55..].copy_from_slice(&cuts);
+        assert!(IdentitySignature::from_bytes_le(&bad).is_err());
+    }
+    // The first 20-bit z coefficient follows the 48-byte challenge. The packed value is gamma1 - z.
+    for (packed, accepted) in [(196u8, false), (197, true)] {
+        let mut candidate = valid.clone();
+        let start = IdentitySignature::ML_DSA_SIZE - 3309 + 48;
+        candidate[start] = packed;
+        candidate[start + 1] = 0;
+        candidate[start + 2] &= 0xf0;
+        assert_eq!(IdentitySignature::from_bytes_le(&candidate).is_ok(), accepted);
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_vote_signature_vectors() -> Result<()> {
     use snarkvm_console_account::{IdentitySignature, KemBinding, ZSigningKey};
     // Network 1, Varuna disable, nonce 0, exclusive expiry 420. The first byte is the function tag.

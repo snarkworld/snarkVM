@@ -255,20 +255,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             matches!(balance, Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance),_))) if *balance >= fee),
             "Insufficient confirmed public fee balance"
         );
+        // Both proved and built-in calls evaluate restriction ranges at the committed tip.
+        let tip = self.block_store().current_block_height();
         if matches!(body.action, BuiltinAction::ProtocolVote(_)) {
             ensure!(
                 !self.restrictions.restricts_builtin(
                     protocol_controls_program_id(),
                     "protocol_vote".parse()?,
                     &[],
-                    height
+                    tip
                 ),
                 "Restricted protocol vote"
             );
         }
         if let Some(arguments) = credits_inputs(&body.action)? {
             ensure!(
-                !self.restrictions.restricts_builtin(program, body.function_name()?.parse()?, &arguments, height),
+                !self.restrictions.restricts_builtin(program, body.function_name()?.parse()?, &arguments, tip),
                 "Restricted built-in credits call"
             );
         }

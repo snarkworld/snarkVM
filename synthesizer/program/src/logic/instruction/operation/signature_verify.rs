@@ -237,7 +237,7 @@ fn message_bytes<N: Network>(opcode: Opcode, plaintext: &Plaintext<N>) -> Result
     }
 
     // Otherwise, read the bytes from the raw bits.
-    let bits = plaintext.to_bits_raw_le();
+    let bits = plaintext.to_bits_raw_for_bytes();
     ensure!(
         bits.len().is_multiple_of(8),
         "Instruction '{opcode}' expects the message to be a multiple of 8 bits, found {} bits",
@@ -646,6 +646,45 @@ mod tests {
         assert!(evaluate_signature_verification(variant, &[&signature, &public_key, &message]).is_err());
         let operands = [&signature, &public_key, &message, &message];
         assert!(evaluate_signature_verification(SignatureVerifyVariant::MLDSA65, &operands).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_mixed_raw_addresses() -> Result<()> {
+        use console::{
+            account::{MlDsa65SigningKey, TAddress},
+            types::Address,
+        };
+        let old = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(17));
+        let short = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[42; 32]).public_key())?;
+        let opcode = SignatureVerifyVariant::MLDSA65.opcode();
+        for n in 0..=8 {
+            let mut expected = Vec::new();
+            let mut elements = Vec::new();
+            for i in 0..8 {
+                if i < n {
+                    expected.extend_from_slice(short.as_bytes());
+                    elements.push(Plaintext::from(Literal::Transparent(short)));
+                } else {
+                    expected.push(0);
+                    old.write_le(&mut expected)?;
+                    expected.extend_from_slice(&[0; 32]);
+                    elements.push(Plaintext::from(Literal::Address(old)));
+                }
+            }
+            let input = Plaintext::Array(elements, Default::default());
+            if n == 0 {
+                expected = bytes_from_bits_le(&input.to_bits_raw_le());
+                assert_eq!(expected.len(), 253);
+            }
+            assert_eq!(message_bytes(opcode, &input)?, expected);
+            let hash = crate::evaluate_hash(
+                crate::HashVariant::HashKeccak256NativeRaw,
+                &Value::Plaintext(input),
+                &PlaintextType::from_str("[boolean; 256u32]")?,
+            )?;
+            assert_eq!(hash.to_bits_raw_le(), CurrentNetwork::hash_keccak256(&expected.to_bits_le())?);
+        }
         Ok(())
     }
 

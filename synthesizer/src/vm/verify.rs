@@ -1029,8 +1029,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Retrieve the block height.
         let block_height = self.block_store().current_block_height();
 
-        // Determine which Varuna version to use.
-        let consensus_version = N::transaction_fee_version(block_height)?;
+        // Authorization uses the committed tip, including on a cache hit. Prices use the candidate block.
+        let consensus_version = N::CONSENSUS_VERSION(block_height)?;
+        ensure!(
+            fee.signature().is_none() || N::identities_active(block_height),
+            "Signature-authorized fees require a committed V25 block"
+        );
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
         let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
@@ -1119,6 +1123,11 @@ mod tests {
         assert!(vm.check_fee_internal(&signed, id, false).is_err());
         vm.check_fee_internal(&proven, id, false)?;
         test_helpers::advance_vm_to_height(&mut vm, payer, height - 1, rng);
+        assert!(vm.check_fee_internal(&signed, id, false).is_err());
+        assert!(vm.check_fee_internal(&signed, id, true).is_err());
+        vm.check_fee_internal(&proven, id, false)?;
+        assert!(CurrentNetwork::transaction_fee_version(height - 1)?.prices_identities());
+        test_helpers::advance_vm_to_height(&mut vm, payer, height, rng);
         for fee in [signed, proven] {
             let replay = Fee::from_bytes_le(&fee.to_bytes_le()?)?;
             assert_eq!(fee, replay);

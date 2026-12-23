@@ -459,6 +459,12 @@ mod tests {
         assert!(restrictions.is_argument_restricted(&transition, 15));
         assert!(!restrictions.is_argument_restricted(&transition, 20));
         assert!(!restrictions.is_argument_restricted(&transition, 25));
+        for tip in [9, 10, 19, 20] {
+            assert_eq!(
+                restrictions.restricts_builtin(program_id, function_id, &inputs, tip),
+                restrictions.is_argument_restricted(&transition, tip),
+            );
+        }
     }
 
     /// **Attention**: This method is used to auto-generate the restrictions lists for each network

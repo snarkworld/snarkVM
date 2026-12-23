@@ -4016,7 +4016,15 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
         let decoded = Block::from_bytes_le(&block.to_bytes_le()?)?;
         ledger.check_next_block(&decoded, rng)?;
         ledger.advance_to_next_block(&decoded)?;
-        if matches!(decoded.authority(), Authority::Quorum(dag) if dag.has_typed_certificate()) {
+        if let Authority::Quorum(dag) = decoded.authority()
+            && dag.has_typed_certificate()
+        {
+            for certificate in dag.certificates() {
+                let cached =
+                    ledger.get_batch_certificate(&certificate.id())?.ok_or_else(|| anyhow!("Missing certificate"))?;
+                assert_eq!(cached.to_bytes_le()?, certificate.to_bytes_le()?);
+                cached.verify_signatures(ledger.genesis_block.hash())?;
+            }
             return Ok(());
         }
     }

@@ -15,6 +15,36 @@
 
 use super::*;
 
+impl<N: Network> Plaintext<N> {
+    /// The byte-oriented raw opcodes use the original bit packing for legacy inputs.
+    /// In a value containing a short identity, each address occupies 65 bytes. An old
+    /// address has version zero, its little-endian bits, and zeroes through byte 65.
+    pub fn to_bits_raw_for_bytes(&self) -> Vec<bool> {
+        if !self.contains_identity() {
+            return self.to_bits_raw_le();
+        }
+        let mut bits = Vec::new();
+        self.write_identity_slots(&mut bits);
+        // Other members of a struct can end partway through the last byte.
+        bits.resize(bits.len().next_multiple_of(8), false);
+        bits
+    }
+
+    fn write_identity_slots(&self, bits: &mut Vec<bool>) {
+        match self {
+            Self::Literal(Literal::Address(address), _) => {
+                let end = bits.len() + 520;
+                0u8.write_bits_le(bits);
+                address.write_bits_le(bits);
+                bits.resize(end, false);
+            }
+            Self::Literal(literal, _) => literal.write_bits_le(bits),
+            Self::Struct(members, _) => members.values().for_each(|member| member.write_identity_slots(bits)),
+            Self::Array(elements, _) => elements.iter().for_each(|element| element.write_identity_slots(bits)),
+        }
+    }
+}
+
 impl<N: Network> ToBitsRaw for Plaintext<N> {
     /// Returns this plaintext as a list of **little-endian** bits without variant or identifier bits.
     fn write_bits_raw_le(&self, vec: &mut Vec<bool>) {

@@ -341,6 +341,21 @@ fn transparent_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> {
     assert!(CurrentTransaction::from_bytes_le_unchecked(&mismatched).is_err());
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
 
+    // Both P-521 authorization encodings name the same transaction.
+    let high_s = [
+        1, 55, 60, 159, 59, 197, 197, 14, 184, 143, 230, 55, 193, 182, 191, 233, 185, 232, 136, 26, 4, 217, 74, 68,
+        246, 220, 206, 94, 5, 194, 205, 67, 6, 179, 216, 250, 72, 173, 174, 151, 132, 48, 195, 55, 253, 126, 224, 150,
+        180, 114, 36, 237, 172, 53, 54, 1, 225, 243, 244, 233, 239, 190, 55, 182, 171, 165,
+    ];
+    let mut alternate = wire.clone();
+    alternate[wire.len() - high_s.len()..].copy_from_slice(&high_s);
+    assert_ne!(alternate, wire);
+    let decoded = CurrentTransaction::from_bytes_le(&alternate)?;
+    let Transaction::Builtin(id, signed) = &decoded else { bail!("Expected a built-in transfer") };
+    signed.verify()?;
+    assert_eq!(*id, transaction.id());
+    assert_eq!(decoded.to_bytes_le()?, alternate);
+
     body.signer = BuiltinAddress::Transparent(ml_dsa_address);
     body.action = BuiltinAction::Transfer { recipient: BuiltinAddress::Transparent(p521_address), amount: 100_000_000 };
     body.base_fee = body.minimum_base_fee_for(BuiltinScheme::MlDsa65)?;

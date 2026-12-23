@@ -250,7 +250,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::execute_fee_authorization_raw").entered();
 
         // Determine the consensus version.
-        let consensus_version = N::transaction_fee_version(query.current_block_height()?)?;
+        let consensus_version = N::CONSENSUS_VERSION(query.current_block_height()?)?;
         // Check whether the authorization is for a valid program edition.
         authorization.check_valid_edition(&self.process, consensus_version)?;
         // Check whether the authorization is creating valid records.
