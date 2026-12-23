@@ -68,22 +68,6 @@ impl<N: Network> ToBytes for ConfirmedTxType<N> {
                 // Write the index.
                 index.write_le(&mut writer)
             }
-            Self::AcceptedBuiltin(index) => {
-                4u8.write_le(&mut writer)?;
-                index.write_le(&mut writer)
-            }
-            Self::AcceptedProoflessExecution(index) => {
-                6u8.write_le(&mut writer)?;
-                index.write_le(&mut writer)
-            }
-            Self::RejectedBuiltin(index) => {
-                5u8.write_le(&mut writer)?;
-                index.write_le(&mut writer)
-            }
-            Self::RejectedProoflessExecution(index) => {
-                7u8.write_le(&mut writer)?;
-                index.write_le(&mut writer)
-            }
             Self::RejectedDeploy(index, rejected) => {
                 // Write the variant.
                 2u8.write_le(&mut writer)?;
@@ -99,6 +83,30 @@ impl<N: Network> ToBytes for ConfirmedTxType<N> {
                 index.write_le(&mut writer)?;
                 // Write the rejected transaction.
                 rejected.write_le(&mut writer)
+            }
+            Self::AcceptedBuiltin(index) => {
+                // Write the variant.
+                4u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
+            }
+            Self::RejectedBuiltin(index) => {
+                // Write the variant.
+                5u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
+            }
+            Self::AcceptedProoflessExecution(index) => {
+                // Write the variant.
+                6u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
+            }
+            Self::RejectedProoflessExecution(index) => {
+                // Write the variant.
+                7u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
             }
         }
     }

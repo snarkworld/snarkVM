@@ -19,12 +19,12 @@ impl<N: Network> Transaction<N> {
     /// The maximum number of transitions allowed in a transaction.
     pub const MAX_TRANSITIONS: usize = usize::pow(2, TRANSACTION_DEPTH as u32);
 
-    /// Returns the root of the transaction Merkle tree.
+    /// Returns the transaction root, by computing the root for a Merkle tree of the transition IDs.
     pub fn to_root(&self) -> Result<Field<N>> {
         Ok(*self.to_tree()?.root())
     }
 
-    /// Returns the transaction leaf for the given function, transition, or built-in intent ID.
+    /// Returns the Merkle leaf for the given ID of a function, transition or proof-less intent in the transaction.
     pub fn to_leaf(&self, id: &Field<N>) -> Result<TransactionLeaf<N>> {
         match self {
             Self::Deploy(_, _, _, deployment, fee) => {
@@ -89,18 +89,17 @@ impl<N: Network> Transaction<N> {
                 // Error if the transition ID was not found.
                 bail!("Transition ID not found in fee transaction");
             }
-            Self::Builtin(_, signed) | Self::ProoflessExecution(_, signed) => {
-                self.check_intent_variant()?;
+            Self::Builtin(_, signed) => {
+                // The only leaf of a built-in transaction holds its intent field.
                 let intent = signed.body.intent_field()?;
-                ensure!(
-                    *id == intent,
-                    "Built-in transactions have no execution transitions. Expected the intent field"
-                );
-                Ok(if self.is_builtin() {
-                    TransactionLeaf::new_builtin(intent)
-                } else {
-                    TransactionLeaf::new_proofless_execution(intent)
-                })
+                ensure!(*id == intent, "Built-in transaction has no transition; expected the intent field");
+                Ok(TransactionLeaf::new_builtin(intent))
+            }
+            Self::ProoflessExecution(_, signed) => {
+                // The only leaf of a proof-less execution holds its intent field.
+                let intent = signed.body.intent_field()?;
+                ensure!(*id == intent, "Proof-less execution has no transition; expected the intent field");
+                Ok(TransactionLeaf::new_proofless_execution(intent))
             }
         }
     }
@@ -111,7 +110,7 @@ impl<N: Network> Transaction<N> {
         self.to_tree()?.prove(leaf.index() as usize, &leaf.to_bits_le())
     }
 
-    /// Returns the transaction Merkle tree.
+    /// The Merkle tree of transition IDs for the transaction.
     pub fn to_tree(&self) -> Result<TransactionTree<N>> {
         match self {
             // Compute the deployment tree.
@@ -124,10 +123,10 @@ impl<N: Network> Transaction<N> {
             }
             // Compute the fee tree.
             Transaction::Fee(_, fee) => Self::fee_tree(fee),
-            Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => {
-                self.check_intent_variant()?;
-                Self::intent_tree(&signed.body)
-            }
+            // Compute the built-in tree.
+            Transaction::Builtin(_, signed) => Self::builtin_tree(&signed.body),
+            // Compute the proof-less execution tree.
+            Transaction::ProoflessExecution(_, signed) => Self::proofless_execution_tree(&signed.body),
         }
     }
 }
@@ -210,14 +209,20 @@ impl<N: Network> Transaction<N> {
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 
-    /// Returns the single-leaf Merkle tree for a signed intent.
-    pub fn intent_tree(body: &IntentBody<N>) -> Result<TransactionTree<N>> {
-        let leaf = match body.domain() {
-            ProoflessDomain::Builtin => TransactionLeaf::new_builtin(body.intent_field()?),
-            ProoflessDomain::Execution => TransactionLeaf::new_proofless_execution(body.intent_field()?),
-        }
-        .to_bits_le();
-        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
+    /// Returns the Merkle tree for the given built-in body: one leaf holding its intent field.
+    pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
+        Self::intent_tree(&TransactionLeaf::new_builtin(body.intent_field()?))
+    }
+
+    /// Returns the Merkle tree for the given proof-less execution body: one leaf holding its intent field.
+    pub fn proofless_execution_tree(body: &ProoflessBody<N>) -> Result<TransactionTree<N>> {
+        Self::intent_tree(&TransactionLeaf::new_proofless_execution(body.intent_field()?))
+    }
+
+    /// Returns the Merkle tree of a proof-less transaction: `leaf`, which holds the intent field of the
+    /// body under the variant of the transaction, is its only leaf.
+    fn intent_tree(leaf: &TransactionLeaf<N>) -> Result<TransactionTree<N>> {
+        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf.to_bits_le()])
     }
 
     /// Returns `true` if the deployment is within the size bounds.

@@ -134,10 +134,10 @@ impl<N: Network> Process<N> {
             (true, _) => Some(self.verify_fee_private_transition(consensus_version, &fee)?),
             (false, FeeAuthorization::Signature(signature)) => {
                 let (signature, tvk) = signature.as_ref();
-                // A signature authorizes a `fee_public` transition from identity activation.
+                // A signature authorizes a `fee_public` transition from `ConsensusVersion::V25`.
                 ensure!(
-                    consensus_version.prices_identities(),
-                    "A signature-authorized fee is not accepted before identity activation"
+                    consensus_version >= ConsensusVersion::V25,
+                    "A signature-authorized fee is not accepted before consensus version V25"
                 );
                 Self::verify_fee_public_signature(fee, signature, *tvk)?;
                 None
@@ -317,6 +317,9 @@ impl<N: Network> Process<N> {
     fn verify_fee_public_signature(fee: &Fee<N>, signature: &Signature<N>, tvk: Field<N>) -> Result<()> {
         let timer = timing_span!("Process::verify_fee_public_signature").entered();
 
+        // The global state root is not zero, as the verifier of a fee proof requires.
+        ensure!(fee.global_state_root() != N::StateRoot::default(), "The fee global state root must not be zero");
+
         // Verify the inputs and the output. This recomputes the input IDs and the output ID from the plaintexts.
         let function_id = Self::check_fee_public_structure(fee)?;
 
@@ -361,10 +364,10 @@ impl<N: Network> Process<N> {
             let Input::Public(id, Some(_)) = input else { bail!("The fee inputs must be public plaintexts") };
             message.push(*id);
         }
-        ensure!(signature.verify(&signer, &message), "The fee signature is invalid");
         // The transition public key is `r * G`, which the signature determines as `response * G + challenge * pk_sig`.
-        let tpk =
-            (signature.compute_key().pk_sig() * signature.challenge()) + N::g_scalar_multiply(&signature.response());
+        let Some(tpk) = signature.verify_and_recover_nonce(&signer, &message) else {
+            bail!("The fee signature is invalid")
+        };
         ensure!(*fee.tpk() == tpk, "The fee transition public key does not match the signature");
         timing_event!("Verify the fee signature");
         drop(timer);
@@ -446,9 +449,8 @@ mod tests {
                     let verifier_inputs = (verifying_key, vec![inputs]);
                     Trace::verify_fee_proof(VarunaVersion::V1, InclusionVersion::V0, verifier_inputs, &fee).unwrap();
                 }
-                Transaction::Builtin(id, _) | Transaction::ProoflessExecution(id, _) => {
-                    panic!("Built-in transaction '{id}' has no fee transition")
-                }
+                Transaction::Builtin(id, _) => panic!("Built-in transaction '{id}' has no fee transition"),
+                Transaction::ProoflessExecution(id, _) => panic!("Proof-less execution '{id}' has no fee transition"),
             }
         }
     }
@@ -583,6 +585,11 @@ mod tests {
         process.verify_fee(consensus_version, VarunaVersion::V1, InclusionVersion::V0, fee, id)
     }
 
+    /// Returns a global state root that is not zero.
+    fn nonzero_state_root() -> <MainnetV0 as Network>::StateRoot {
+        Field::<MainnetV0>::one().into()
+    }
+
     /// Returns a public input with the given plaintext and a recomputed input ID.
     fn public_input(
         function_id: Field<MainnetV0>,
@@ -635,7 +642,7 @@ mod tests {
         Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone())
     }
 
-    /// A signed `fee_public` verifies natively from identity activation, and a proof `fee_public` verifies before and from identity activation.
+    /// A signed `fee_public` verifies natively from V25, and a proof `fee_public` verifies before and from V25.
     #[test]
     fn test_verify_fee_public_signature() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -645,11 +652,11 @@ mod tests {
         assert!(fee.signature().is_some());
         verify_at(&process, ConsensusVersion::V25, &fee)?;
 
-        // A signed fee is refused before identity activation.
+        // A signed fee is refused before V25.
         let error = verify_at(&process, ConsensusVersion::V24, &fee).unwrap_err();
-        assert_eq!(error.to_string(), "A signature-authorized fee is not accepted before identity activation");
+        assert_eq!(error.to_string(), "A signature-authorized fee is not accepted before consensus version V25");
 
-        // A proof `fee_public` is accepted before identity activation and from it.
+        // A proof `fee_public` is accepted before V25 and from it.
         let Transaction::Fee(_, proof_fee) = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng) else {
             bail!("Expected a fee transaction")
         };
@@ -691,7 +698,7 @@ mod tests {
             private_fee.global_state_root(),
             signature_fee.authorization().clone(),
         );
-        let error = verify_at(&process, ConsensusVersion::latest(), &fee).unwrap_err();
+        let error = verify_at(&process, ConsensusVersion::V25, &fee).unwrap_err();
         assert_eq!(error.to_string(), "A 'fee_private' transition cannot be authorized by a signature");
         Ok(())
     }
@@ -699,9 +706,6 @@ mod tests {
     /// Every native check of a signed `fee_public` refuses a transition that it does not cover.
     #[test]
     fn test_verify_fee_signature_rejects_tampering() -> Result<()> {
-        if !ConsensusVersion::latest().prices_identities() {
-            return Ok(());
-        }
         let rng = &mut TestRng::default();
         let process = Process::load()?;
 
@@ -724,7 +728,7 @@ mod tests {
         // The rebuilt transition equals the sampled one.
         let rebuilt = with_transition(&fee, inputs(base, priority, id), output(payer, base + priority), tpk, scm);
         assert_eq!(rebuilt, fee);
-        verify_at(&process, ConsensusVersion::latest(), &rebuilt)?;
+        verify_at(&process, ConsensusVersion::V25, &rebuilt)?;
 
         let other_address = Address::try_from(PrivateKey::<MainnetV0>::new(rng)?)?;
         let cases: Vec<(&str, Fee<MainnetV0>, &str)> = vec![
@@ -807,7 +811,7 @@ mod tests {
             ),
         ];
         for (name, tampered, expected) in cases {
-            let error = verify_at(&process, ConsensusVersion::latest(), &tampered)
+            let error = verify_at(&process, ConsensusVersion::V25, &tampered)
                 .err()
                 .unwrap_or_else(|| panic!("Expected the '{name}' case to be refused"));
             assert_eq!(error.to_string(), expected, "case '{name}'");
@@ -820,20 +824,26 @@ mod tests {
             fee.global_state_root(),
             FeeAuthorization::new_signature(*signature, *tvk + Field::one()),
         );
-        let error = verify_at(&process, ConsensusVersion::latest(), &tampered).unwrap_err();
+        let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
         assert_eq!(error.to_string(), "The fee transition commitment does not match the signature");
+
+        // A zero global state root is refused.
+        assert_ne!(fee.global_state_root(), Default::default());
+        let tampered = Fee::from_unchecked(fee.transition().clone(), Default::default(), fee.authorization().clone());
+        let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
+        assert_eq!(error.to_string(), "The fee global state root must not be zero");
 
         // The signature of another request does not authorize this transition.
         let other = snarkvm_ledger_test_helpers::sample_fee_public_signature(Field::rand(rng), rng);
         assert_ne!(other.transition().id(), fee.transition().id());
         let tampered =
             Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), other.authorization().clone());
-        let error = verify_at(&process, ConsensusVersion::latest(), &tampered).unwrap_err();
+        let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
         assert_eq!(error.to_string(), "The fee transition commitment does not match the signature");
 
         // A signed `fee_public` without its authorization is a proofless fee.
         let tampered = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), FeeAuthorization::None);
-        assert!(verify_at(&process, ConsensusVersion::latest(), &tampered).is_err());
+        assert!(verify_at(&process, ConsensusVersion::V25, &tampered).is_err());
         Ok(())
     }
 
@@ -889,7 +899,7 @@ mod tests {
             let transition = Transition::new(program_id, function_name, inputs, outputs, self.tpk, self.tcm, self.scm)?;
             Ok(Fee::from_unchecked(
                 transition,
-                Default::default(),
+                nonzero_state_root(),
                 FeeAuthorization::new_signature(self.signature, self.tvk),
             ))
         }
@@ -899,9 +909,6 @@ mod tests {
     /// produces, a native evaluation produces the same transition, and a change to any one field is refused.
     #[test]
     fn test_verify_fee_signature_matches_circuit() -> Result<()> {
-        if !ConsensusVersion::latest().prices_identities() {
-            return Ok(());
-        }
         let rng = &mut TestRng::default();
         let process = Process::load()?;
         let block_store = BlockStore::<MainnetV0, BlockMemory<_>>::open(StorageMode::new_test(None))?;
@@ -931,10 +938,10 @@ mod tests {
             // The native check accepts the transition of the circuit with the signature and `tvk` of the request.
             let fee = Fee::from(
                 transition.clone(),
-                Default::default(),
+                nonzero_state_root(),
                 FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
             )?;
-            verify_at(&process, ConsensusVersion::latest(), &fee)?;
+            verify_at(&process, ConsensusVersion::V25, &fee)?;
 
             // A native evaluation gives the transition of the circuit: the input IDs, the output future and its
             // ID, `tpk`, `tcm` and `scm`.
@@ -948,7 +955,7 @@ mod tests {
                 trace.prepare(&Query::from(&block_store))?;
                 let proof_fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng)?;
                 assert_eq!(proof_fee.transition(), &transition);
-                verify_at(&process, ConsensusVersion::latest(), &proof_fee)?;
+                verify_at(&process, ConsensusVersion::V25, &proof_fee)?;
                 let signed_fee = trace.sign_fee(&request)?;
                 assert_eq!(signed_fee.transition(), &transition);
                 assert_eq!(signed_fee.authorization(), fee.authorization());
@@ -1039,7 +1046,7 @@ mod tests {
             for (name, tampered, expected) in cases {
                 let tampered = tampered.to_fee()?;
                 assert_ne!(tampered, fee, "case '{name}'");
-                let error = verify_at(&process, ConsensusVersion::latest(), &tampered)
+                let error = verify_at(&process, ConsensusVersion::V25, &tampered)
                     .err()
                     .unwrap_or_else(|| panic!("Expected the '{name}' case of iteration {iteration} to be refused"));
                 assert_eq!(error.to_string(), expected, "case '{name}' of iteration {iteration}");
@@ -1047,13 +1054,7 @@ mod tests {
 
             // The transition of the circuit does not pay for another deployment or execution.
             let error = process
-                .verify_fee(
-                    ConsensusVersion::latest(),
-                    VarunaVersion::V1,
-                    InclusionVersion::V0,
-                    &fee,
-                    id + Field::one(),
-                )
+                .verify_fee(ConsensusVersion::V25, VarunaVersion::V1, InclusionVersion::V0, &fee, id + Field::one())
                 .unwrap_err();
             assert_eq!(error.to_string(), "Incorrect deployment or execution ID in the fee transition");
         }
@@ -1064,9 +1065,6 @@ mod tests {
     /// carries a valid request signature over those inputs. The first case is a control that both accept.
     #[test]
     fn test_verify_fee_signature_refuses_what_circuit_refuses() -> Result<()> {
-        if !ConsensusVersion::latest().prices_identities() {
-            return Ok(());
-        }
         let rng = &mut TestRng::default();
         let process = Process::load()?;
         let program_id = ProgramID::from_str("credits.aleo")?;
@@ -1117,8 +1115,7 @@ mod tests {
             )?;
             assert!(request.verify(&input_types, true, None), "case '{name}'");
             let fee = FeeParts::evaluate(&request, base, priority, id)?.to_fee()?;
-            let result =
-                process.verify_fee(ConsensusVersion::latest(), VarunaVersion::V1, InclusionVersion::V0, &fee, id);
+            let result = process.verify_fee(ConsensusVersion::V25, VarunaVersion::V1, InclusionVersion::V0, &fee, id);
             assert_eq!(result.err().map(|error| error.to_string()).as_deref(), expected, "case '{name}'");
         }
         Ok(())

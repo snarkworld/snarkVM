@@ -179,7 +179,10 @@ fn golden_legacy_transfer_in() -> Result<()> {
         "id": id,
         "proofless_execution": {
             "body": {
+                "program": "credits.aleo",
+                "edition": 0,
                 "function": "transfer_public",
+                "inputs": [recipient.to_string(), "100000000u64"],
                 "network": 1,
                 "genesis": body.genesis,
                 "state_root": body.state_root,
@@ -188,7 +191,6 @@ fn golden_legacy_transfer_in() -> Result<()> {
                 "priority_fee": 7,
                 "salt": body.salt,
                 "signer": signer.to_string(),
-                "program":"credits.aleo", "edition":0, "inputs":[recipient.to_string(),"100000000u64"],
             },
             "authorization": authorization,
         },
@@ -205,7 +207,7 @@ fn golden_legacy_transfer_in() -> Result<()> {
             .to_leaf(&CurrentField::zero())
             .expect_err("Built-ins have no transitions")
             .to_string()
-            .contains("no execution transitions")
+            .contains("has no transition")
     );
     assert_eq!(transaction.transitions().next_back(), None);
     assert_eq!(transaction.fee_transition(), None);
@@ -409,13 +411,18 @@ fn private_settlement_is_not_a_builtin_function() -> Result<()> {
     header.push(240);
     let error = IntentBody::<CurrentNetwork>::from_body_bytes(ProoflessDomain::Builtin, &header)
         .expect_err("Unexpected private transfer tag");
-    assert_eq!(error.to_string(), "Unknown built-in tag");
+    assert_eq!(error.to_string(), "Invalid built-in action tag");
 
     let tx = CurrentTransaction::from_intent(SignedIntent::sign_legacy(body, &key, &mut TestRng::fixed(4055))?)?;
     let mut json = serde_json::to_value(tx)?;
     json["proofless_execution"]["body"]["function"] = json!("z_transfer");
     let error = serde_json::from_value::<CurrentTransaction>(json).expect_err("Unexpected private transfer function");
-    assert!(error.to_string().contains("not enabled"), "{error}");
+    assert!(error.to_string().contains("Invalid legacy proof-less transaction signature"), "{error}");
+    let (mut body, _) = golden_body()?;
+    let IntentAction::Call(ref mut call) = body.action else { bail!("Expected a call") };
+    call.function_name = "z_transfer".parse()?;
+    assert!(call.function().is_err());
+    assert!(SignedIntent::sign_legacy(body, &key, &mut TestRng::fixed(4055)).is_err());
     Ok(())
 }
 
@@ -471,13 +478,10 @@ fn bad_builtin_frames_and_tampered_intents_are_rejected() -> Result<()> {
 
     let mut bad_signature = wire.clone();
     bad_signature[330] ^= 1;
-    for decoded in [
-        CurrentTransaction::from_bytes_le(&bad_signature)?,
-        CurrentTransaction::from_bytes_le_unchecked(&bad_signature)?,
-    ] {
-        let Transaction::ProoflessExecution(_, signed) = decoded else { bail!("Expected a built-in") };
-        assert!(signed.verify().is_err());
-    }
+    assert!(CurrentTransaction::from_bytes_le(&bad_signature).is_err());
+    let decoded = CurrentTransaction::from_bytes_le_unchecked(&bad_signature)?;
+    let Transaction::ProoflessExecution(_, signed_call) = decoded else { bail!("Expected a proof-less execution") };
+    assert!(signed_call.verify().is_err());
 
     assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
     for (offset, byte) in [
@@ -897,7 +901,11 @@ fn protocol_vote_id_covers_entries_and_excludes_payer_authorization() -> Result<
     let changed = transaction(&mut rng)?;
     assert_ne!(first.id(), changed.id());
     let CurrentTransaction::Builtin(_, signed) = &first else { bail!("Expected a built-in") };
-    let resigned = CurrentTransaction::from_intent(SignedIntent::sign_legacy(signed.body.clone(), &payer, &mut rng)?)?;
+    let resigned = CurrentTransaction::from_builtin(snarkvm_ledger_block::SignedBuiltin::sign_legacy(
+        signed.body.clone(),
+        &payer,
+        &mut rng,
+    )?)?;
     assert_eq!(first.id(), resigned.id());
     let wire = first.to_bytes_le()?;
     assert_ne!(wire, resigned.to_bytes_le()?);

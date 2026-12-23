@@ -18,6 +18,8 @@ pub use helpers::*;
 
 mod authorize;
 mod builtin;
+mod proofless_execution;
+pub use snarkvm_ledger_block::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 mod deploy;
 mod deployment_freeze;
 mod execute;
@@ -85,10 +87,12 @@ use snarkvm_synthesizer_process::{
     InclusionVersion,
     Process,
     Trace,
+    builtin_compute_spend_in_microcredits,
     deploy_compute_cost_in_microcredits,
     deployment_cost,
     execute_compute_cost_in_microcredits,
     execution_cost,
+    proofless_execution_compute_spend_in_microcredits,
     transaction_compute_spend_in_microcredits,
 };
 use snarkvm_synthesizer_program::{
@@ -120,6 +124,12 @@ use rayon::prelude::*;
 // This is because program upgrades, amendments and consensus version changes can change verification behavior.
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
 
+// The key for the verified-fees cache.
+// The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
+// the consensus version and the inclusion version. These fix every argument of `Trace::verify_fee_proof`.
+// The consensus version fixes the Varuna version.
+type FeeCacheKey = ([u8; 32], ConsensusVersion, InclusionVersion);
+
 #[derive(Clone)]
 pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The process.
@@ -130,6 +140,8 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
+    /// A cache containing the list of recent fees whose proof is verified.
+    verified_fees: Arc<RwLock<LruCache<FeeCacheKey, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
     /// The list of rejection reasons for pending confirmed transactions.
@@ -146,7 +158,14 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// because the sequential worker speculates on its own clone of the VM.
     #[cfg(test)]
     protocol_vote_committee_builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, before the VM finalizes the next block that it adds. Shared with the sequential worker.
+    #[cfg(any(test, feature = "test-helpers"))]
+    finalize_entry_hook: Arc<snarkvm_utilities::locks::Mutex<Option<FinalizeEntryHook>>>,
 }
+
+/// A hook that [`VM::set_finalize_entry_hook`] sets.
+#[cfg(any(test, feature = "test-helpers"))]
+type FinalizeEntryHook = Box<dyn FnOnce() + Send>;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Initializes the VM from storage.
@@ -238,6 +257,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             partially_verified_transactions: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
             ))),
+            verified_fees: Arc::new(RwLock::new(LruCache::new(
+                // `MAX_TRANSACTIONS` is `2^TRANSACTIONS_DEPTH - 1`, which is not zero.
+                NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
+            ))),
             restrictions: Restrictions::load()?,
             sequential_ops_tx: Default::default(),
             pending_rejected_reasons: Default::default(),
@@ -246,6 +269,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
             #[cfg(test)]
             protocol_vote_committee_builds: Default::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            finalize_entry_hook: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -287,6 +312,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
     ) -> Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>> {
         self.partially_verified_transactions.clone()
+    }
+
+    /// Clears the verified fees.
+    #[inline]
+    pub fn clear_verified_fees(&self) {
+        self.verified_fees.write().clear();
     }
 
     /// Returns the restrictions.
@@ -528,6 +559,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         )?;
 
         self.check_builtins_for_finalize(block.height(), block.transactions())?;
+        self.check_proofless_executions_for_finalize(block.height(), block.transactions())?;
         let expected_finalize_root = (N::identities_active(block.height())
             && !N::identities_active(block.height().saturating_sub(1))
             || block.transactions().iter().any(|tx| tx.is_proofless()))
@@ -562,6 +594,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return Err(insert_error);
         };
 
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let finalize_entry_hook = self.finalize_entry_hook.lock().take();
+            if let Some(finalize_entry_hook) = finalize_entry_hook {
+                finalize_entry_hook();
+            }
+        }
+
         // Next, finalize the transactions.
         let finalize_result = self
             .atomic_finalize(
@@ -583,7 +623,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Append the block to the live block tree and write the paused batch.
                 #[cfg(feature = "rocks")]
                 self.block_store().commit_paused_writes_and_publish_block_tree(&block)?;
-                // If the block advances to a new consensus version, clear the partial verification cache.
+                // If the block advances to a new consensus version, clear the verification caches.
                 if N::CONSENSUS_VERSION_HEIGHTS().iter().rev().any(|(_, height)| {
                     if block.height() < *height {
                         // If the block height is less than the consensus version height, break early.
@@ -592,6 +632,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     height == &block.height()
                 }) {
                     self.partially_verified_transactions().write().clear();
+                    self.clear_verified_fees();
                 }
                 Ok(())
             }

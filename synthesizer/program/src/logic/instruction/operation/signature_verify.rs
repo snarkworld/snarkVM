@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use crate::{
     FinalizeRegistersState,
     FinalizeStoreTrait,
@@ -188,20 +190,30 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
     pub fn contains_external_struct(&self) -> bool {
         false
     }
-}
 
-/// Returns the number of leaves of `plaintext`, read along its first elements.
-/// For an array of `u8`s, flat or nested, this is its number of bytes.
-fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
-    let mut num_leaves = 1usize;
-    while let Plaintext::Array(elements, _) = plaintext {
-        num_leaves = num_leaves.saturating_mul(elements.len());
-        match elements.first() {
-            Some(first) => plaintext = first,
-            None => break,
-        }
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
     }
-    num_leaves
+
+    /// Returns the number of raw bits of a message of the given type.
+    /// Each struct member resolves in the program that declares its struct.
+    pub fn message_size_in_bits<S: StackTrait<N>>(stack: &S, message_type: &PlaintextType<N>) -> Result<usize> {
+        // The context is the external stack that declares the struct being sized, or `None` for `stack`.
+        message_type.size_in_bits_raw_with_context(
+            &None,
+            &|context: &Option<Arc<S>>| *context.as_deref().unwrap_or(stack).program_id(),
+            &|context: &Option<Arc<S>>, name: &Identifier<N>| {
+                context.as_deref().unwrap_or(stack).program().get_struct(name).cloned()
+            },
+            &|context: &Option<Arc<S>>, locator: &Locator<N>| {
+                let external = context.as_deref().unwrap_or(stack).get_external_stack(locator.program_id())?;
+                let definition = external.program().get_struct(locator.resource())?.clone();
+                Ok((Some(external), definition))
+            },
+        )
+    }
 }
 
 /// Returns the bytes of `plaintext`, if it has the exact type `expected`, a flat array of `u8`s.
@@ -231,7 +243,7 @@ fn message_bytes<N: Network>(opcode: Opcode, plaintext: &Plaintext<N>) -> Result
     }
 
     // The raw bits of an array of `u8`s are the bits of its elements in order, so read the elements directly.
-    let mut bytes = Vec::with_capacity(num_leaves(plaintext));
+    let mut bytes = Vec::new();
     if append_u8_leaves(plaintext, &mut bytes).is_some() {
         return Ok(bytes);
     }
@@ -383,13 +395,7 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
                 input_types[2]
             )
         };
-        // A helper to get a struct declaration.
-        let get_struct = |identifier: &Identifier<N>| stack.program().get_struct(identifier).cloned();
-        // A helper to get an external struct declaration.
-        let get_external_struct = |locator: &Locator<N>| {
-            stack.get_external_stack(locator.program_id())?.program().get_struct(locator.resource()).cloned()
-        };
-        let size_in_bits = message_type.size_in_bits_raw(&get_struct, &get_external_struct)?;
+        let size_in_bits = Self::message_size_in_bits(stack, message_type)?;
         ensure!(
             size_in_bits % 8 == 0,
             "Instruction '{}' expects the message to be a multiple of 8 bits, found {size_in_bits} bits",
@@ -565,6 +571,20 @@ mod tests {
         evaluate_signature_verification(variant, &operands[..variant.num_operands()])
     }
 
+    /// Returns the number of leaves of `plaintext`, read along its first elements.
+    /// For an array of `u8`s, flat or nested, this is its number of bytes.
+    fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
+        let mut num_leaves = 1usize;
+        while let Plaintext::Array(elements, _) = plaintext {
+            num_leaves = num_leaves.saturating_mul(elements.len());
+            match elements.first() {
+                Some(first) => plaintext = first,
+                None => break,
+            }
+        }
+        num_leaves
+    }
+
     #[test]
     fn test_parse_display_and_bytes() -> Result<()> {
         for (variant, opcode) in VARIANTS {
@@ -646,6 +666,27 @@ mod tests {
         assert!(evaluate_signature_verification(variant, &[&signature, &public_key, &message]).is_err());
         let operands = [&signature, &public_key, &message, &message];
         assert!(evaluate_signature_verification(SignatureVerifyVariant::MLDSA65, &operands).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_uneven_arrays() -> Result<()> {
+        // 16 levels of 16 elements, where only the first element of each level is an array.
+        let uneven = (0..16).fold(Plaintext::from(Literal::U8(U8::new(0))), |first, _| {
+            let mut elements = vec![first];
+            elements.extend(std::iter::repeat_n(Plaintext::from(Literal::U8(U8::new(0))), 15));
+            Plaintext::Array(elements, Default::default())
+        });
+        let uneven = Value::Plaintext(uneven);
+        let message = Value::Plaintext(byte_array(b"message"));
+        for (variant, _) in VARIANTS {
+            let signature = Value::Plaintext(filled(&variant.signature_type()?, 0));
+            let public_key = Value::Plaintext(filled(&variant.public_key_type()?, 0));
+            assert!(evaluate(variant, &uneven, &public_key, &message).is_err());
+            assert!(evaluate(variant, &signature, &uneven, &message).is_err());
+            // The raw bits of the message are those of its 241 `u8`s, and the signature does not parse.
+            assert!(!evaluate(variant, &signature, &public_key, &uneven)?);
+        }
         Ok(())
     }
 

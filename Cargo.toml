@@ -441,6 +441,8 @@ default-features = false
 [workspace.dependencies.primeorder]
 version = "=0.14.0"
 default-features = false
+[workspace.dependencies.blake2b_simd]
+version = "1.0"
 
 [workspace.dependencies.blake2s_simd]
 version = "1.0"

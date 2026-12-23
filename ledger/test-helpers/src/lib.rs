@@ -35,20 +35,21 @@ use console::{
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{
     Block,
-    BuiltinAddress,
+    BuiltinAction,
+    BuiltinBody,
     Deployment,
     Execution,
     Fee,
     Input,
-    IntentAction,
-    IntentBody,
     Output,
     ProofSwitchVote,
     ProofSystem,
+    ProoflessBody,
     ProoflessCall,
+    ProoflessExecution,
     ProtocolVote,
     Rejected,
-    SignedIntent,
+    SignedBuiltin,
     Transaction,
     Transactions,
     Transition,
@@ -496,7 +497,7 @@ pub fn sample_fee_public_signature(
     deployment_or_execution_id: Field<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Fee<CurrentNetwork> {
-    sample_fee_public_pair(deployment_or_execution_id, rng).1
+    sample_fee_public_kinds(deployment_or_execution_id, false, rng).1
 }
 
 /// Samples a public fee authorized by a proof and the same fee authorized by a signature, over one transition.
@@ -505,6 +506,18 @@ pub fn sample_fee_public_pair(
     deployment_or_execution_id: Field<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> (Fee<CurrentNetwork>, Fee<CurrentNetwork>) {
+    let (proof_fee, signature_fee) = sample_fee_public_kinds(deployment_or_execution_id, true, rng);
+    // The proof fee is present, because the call asks for it.
+    (proof_fee.unwrap(), signature_fee)
+}
+
+/// Samples a public fee authorized by a signature. If `with_proof` is set, also returns the same fee authorized by
+/// a proof, over the same transition.
+fn sample_fee_public_kinds(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    with_proof: bool,
+    rng: &mut TestRng,
+) -> (Option<Fee<CurrentNetwork>>, Fee<CurrentNetwork>) {
     // Sample the genesis block, transaction, and private key.
     let (block, _, private_key) = crate::sample_genesis_block_and_components(rng);
     // Sample a base fee in microcredits.
@@ -537,14 +550,15 @@ pub fn sample_fee_public_pair(
 
     // Prepare the assignments.
     trace.prepare(&Query::from(block_store)).unwrap();
-    // Compute the proof and construct the fee.
-    let proof_fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+    // Compute the proof and construct the fee, if requested.
+    let proof_fee = with_proof.then(|| trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap());
     // Sign the fee.
     let signature_fee = trace.sign_fee(&request).unwrap();
 
     // Convert the fees.
     // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-    (Fee::from_str(&proof_fee.to_string()).unwrap(), Fee::from_str(&signature_fee.to_string()).unwrap())
+    let proof_fee = proof_fee.map(|fee| Fee::from_str(&fee.to_string()).unwrap());
+    (proof_fee, Fee::from_str(&signature_fee.to_string()).unwrap())
 }
 
 /******************************************** Program *********************************************/
@@ -799,9 +813,9 @@ pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction
 /// the given inputs.
 #[inline]
 pub fn sample_credits_call(function_name: &str, inputs: Vec<Literal<CurrentNetwork>>) -> ProoflessCall<CurrentNetwork> {
-    let function_name = Identifier::from_str(function_name).expect("Valid generated test intent");
+    let function_name = Identifier::from_str(function_name).unwrap();
     let inputs = inputs.into_iter().map(Plaintext::from).collect();
-    ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).expect("Valid generated test intent")
+    ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap()
 }
 
 /// Returns a proof-less call of `credits.aleo/bond_validator`.
@@ -861,49 +875,42 @@ pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwo
         nonce: rng.random(),
         expires: rng.random(),
     };
-    let fields = vote.to_fields::<CurrentNetwork>().expect("Valid generated test intent");
+    let fields = vote.to_fields::<CurrentNetwork>().unwrap();
     let entries = (0..2)
         .map(|_| {
-            let key = PrivateKey::<CurrentNetwork>::new(rng).expect("Valid generated test intent");
-            (
-                console::account::ValidatorIdentity::Legacy(Address::try_from(&key).expect("Generated test key")),
-                console::account::ValidatorSignature::Legacy(key.sign(&fields, rng).expect("Valid vote fields")),
-            )
+            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
         })
         .collect();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
-    let action =
-        IntentAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).expect("Valid generated test intent")));
-    crate::sample_signed_intent(genesis, state_root, action, rng)
+    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, entries).unwrap()));
+    crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
 }
 
-/// Samples a signed intent for `action` from a random signer, for the given genesis hash and global state
+/// Samples a built-in transaction of `action` from a random signer, for the given genesis hash and global state
 /// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
 #[inline]
-pub fn sample_signed_intent(
+pub fn sample_builtin_transaction_of(
     genesis: <CurrentNetwork as Network>::BlockHash,
     state_root: <CurrentNetwork as Network>::StateRoot,
-    action: IntentAction<CurrentNetwork>,
+    action: BuiltinAction<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    let key = PrivateKey::<CurrentNetwork>::new(rng).expect("Valid generated test intent");
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let expires_at = rng.random_range(1_000..u32::MAX);
     let priority_fee = rng.random_range(0..1_000_000);
-    let mut body = IntentBody {
+    let body = BuiltinBody::new(
         genesis,
         state_root,
         expires_at,
         priority_fee,
-        network: CurrentNetwork::ID,
-        base_fee: 0,
-        salt: rng.random(),
-        signer: BuiltinAddress::Legacy(Address::try_from(&key).expect("Generated test key")),
+        rng.random(),
+        Address::try_from(&key).unwrap(),
         action,
-    };
-    body.base_fee = body.minimum_base_fee().expect("Valid signed test intent");
-    Transaction::from_intent(SignedIntent::sign_legacy(body, &key, rng).expect("Valid generated test intent"))
-        .expect("Valid generated test intent")
+    )
+    .unwrap();
+    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for
@@ -925,7 +932,20 @@ pub fn sample_proofless_execution_transaction_of(
     call: ProoflessCall<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    sample_signed_intent(genesis, state_root, IntentAction::Call(call), rng)
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let expires_at = rng.random_range(1_000..u32::MAX);
+    let priority_fee = rng.random_range(0..1_000_000);
+    let body = ProoflessBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        rng.random(),
+        Address::try_from(&key).unwrap(),
+        call,
+    )
+    .unwrap();
+    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /****************************************** Transactions ******************************************/

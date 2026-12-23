@@ -45,15 +45,15 @@ impl<N: Network> FeeAuthorization<N> {
     }
 
     /// Returns the proof, if the authorization is a proof.
-    pub fn proof(&self) -> Option<&Proof<N>> {
+    pub const fn proof(&self) -> Option<&Proof<N>> {
         match self {
-            Self::Proof(proof) => Some(proof),
+            Self::Proof(proof) => Some(&**proof),
             _ => None,
         }
     }
 
     /// Returns the signature and the transition view key, if the authorization is a signature.
-    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+    pub const fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
         match self {
             Self::Signature(signature) => Some((&signature.0, &signature.1)),
             _ => None,
@@ -238,12 +238,12 @@ impl<N: Network> Fee<N> {
     }
 
     /// Returns the proof, if the fee is authorized by a proof.
-    pub fn proof(&self) -> Option<&Proof<N>> {
+    pub const fn proof(&self) -> Option<&Proof<N>> {
         self.authorization.proof()
     }
 
     /// Returns the signature and the transition view key, if the fee is authorized by a signature.
-    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+    pub const fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
         self.authorization.signature()
     }
 }
@@ -386,7 +386,7 @@ pub mod test_helpers {
         deployment_or_execution_id: Field<CurrentNetwork>,
         rng: &mut TestRng,
     ) -> Fee<CurrentNetwork> {
-        sample_fee_public_pair(deployment_or_execution_id, rng).1
+        sample_fee_public_kinds(deployment_or_execution_id, false, rng).1
     }
 
     /// Samples a public fee authorized by a proof and the same fee authorized by a signature, over one transition.
@@ -394,6 +394,18 @@ pub mod test_helpers {
         deployment_or_execution_id: Field<CurrentNetwork>,
         rng: &mut TestRng,
     ) -> (Fee<CurrentNetwork>, Fee<CurrentNetwork>) {
+        let (proof_fee, signature_fee) = sample_fee_public_kinds(deployment_or_execution_id, true, rng);
+        // The proof fee is present, because the call asks for it.
+        (proof_fee.unwrap(), signature_fee)
+    }
+
+    /// Samples a public fee authorized by a signature. If `with_proof` is set, also returns the same fee authorized by
+    /// a proof, over the same transition.
+    fn sample_fee_public_kinds(
+        deployment_or_execution_id: Field<CurrentNetwork>,
+        with_proof: bool,
+        rng: &mut TestRng,
+    ) -> (Option<Fee<CurrentNetwork>>, Fee<CurrentNetwork>) {
         // Sample the genesis block and private key.
         let (block, _, private_key) = crate::test_helpers::sample_genesis_block_and_components(rng);
         // Set the base fee amount.
@@ -426,14 +438,15 @@ pub mod test_helpers {
 
         // Prepare the assignments.
         trace.prepare(&Query::from(block_store)).unwrap();
-        // Compute the proof and construct the fee.
-        let proof_fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+        // Compute the proof and construct the fee, if requested.
+        let proof_fee = with_proof.then(|| trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap());
         // Sign the fee.
         let signature_fee = trace.sign_fee(&request).unwrap();
 
         // Convert the fees.
         // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-        (Fee::from_str(&proof_fee.to_string()).unwrap(), Fee::from_str(&signature_fee.to_string()).unwrap())
+        let proof_fee = proof_fee.map(|fee| Fee::from_str(&fee.to_string()).unwrap());
+        (proof_fee, Fee::from_str(&signature_fee.to_string()).unwrap())
     }
 }
 

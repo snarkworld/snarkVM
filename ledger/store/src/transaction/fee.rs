@@ -102,8 +102,19 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         self.transition_store().finish_atomic()
     }
 
+    /// Marks the storage as one that may hold a fee that a signature authorizes, so that builds which
+    /// cannot read such a fee refuse to open it. Storage without a schema version does nothing.
+    fn allow_signed_fees(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stores the given `(transaction ID, fee)` pair into storage.
     fn insert(&self, transaction_id: N::TransactionID, fee: &Fee<N>) -> Result<()> {
+        // Mark the storage before it holds the first fee that a signature authorizes.
+        if fee.authorization().is_signature() {
+            self.allow_signed_fees()?;
+        }
+
         atomic_batch_scope!(self, {
             // Store the fee.
             self.fee_map()
@@ -301,6 +312,51 @@ mod tests {
             // Ensure the fee does not exist.
             let candidate = fee_store.get_fee(&transaction_id).unwrap();
             assert_eq!(None, candidate);
+        }
+    }
+
+    /// A fee of each kind survives a reopen of the RocksDB fee store, and so does its removal.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[ignore]
+    fn test_insert_get_remove_rocksdb() {
+        use crate::helpers::rocksdb::{FeeDB, TransitionDB};
+        use std::sync::Arc;
+
+        let rng = &mut TestRng::default();
+
+        // Sample the fee transactions.
+        let transaction_0 = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let transaction_1 = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let transaction_2 = snarkvm_ledger_test_helpers::sample_fee_public_signature_transaction(rng);
+        let transactions = vec![transaction_0, transaction_1, transaction_2];
+
+        for transaction in transactions {
+            let (transaction_id, fee) = match transaction {
+                Transaction::Fee(id, fee) => (id, fee),
+                _ => unreachable!("Invalid transaction type - expected a fee transaction"),
+            };
+
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            let open = || {
+                let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
+                FeeDB::open(transition_store).unwrap()
+            };
+
+            // Insert the fee transaction.
+            let fee_store = open();
+            assert_eq!(None, fee_store.get_fee(&transaction_id).unwrap());
+            fee_store.insert(transaction_id, &fee).unwrap();
+            drop(fee_store);
+
+            // Retrieve the fee after a reopen, and remove the fee transaction.
+            let fee_store = open();
+            assert_eq!(Some(fee), fee_store.get_fee(&transaction_id).unwrap());
+            fee_store.remove(&transaction_id).unwrap();
+            drop(fee_store);
+
+            // Ensure the fee does not exist after a reopen.
+            assert_eq!(None, open().get_fee(&transaction_id).unwrap());
         }
     }
 

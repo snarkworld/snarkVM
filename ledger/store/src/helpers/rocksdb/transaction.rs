@@ -49,7 +49,9 @@ use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 pub struct TransactionDB<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: DataMap<N::TransactionID, TransactionType>,
-    /// Signed built-in transactions.
+    /// The mapping of `transaction ID` to `proof-less execution`.
+    proofless_execution_map: DataMap<N::TransactionID, Transaction<N>>,
+    /// The mapping of `transaction ID` to `built-in transaction`.
     builtin_map: DataMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentDB<N>>,
@@ -64,6 +66,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionDB<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
     type IDMap = DataMap<N::TransactionID, TransactionType>;
+    type ProoflessExecutionMap = DataMap<N::TransactionID, Transaction<N>>;
     type BuiltinMap = DataMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentDB<N>;
     type ExecutionStorage = ExecutionDB<N>;
@@ -79,10 +82,11 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         // Initialize the execution store.
         let execution_store = ExecutionStore::<N, ExecutionDB<N>>::open(fee_store.clone())?;
         // Return the transaction storage.
-        let mode = execution_store.storage_mode();
+        let storage_mode = execution_store.storage_mode().clone();
         Ok(Self {
-            id_map: rocksdb::RocksDB::open_map(N::ID, mode.clone(), MapID::Transaction(TransactionMap::ID))?,
-            builtin_map: rocksdb::RocksDB::open_map(N::ID, mode.clone(), MapID::Transaction(TransactionMap::Builtin))?,
+            id_map: rocksdb::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::Transaction(TransactionMap::ID))?,
+            proofless_execution_map: rocksdb::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::Transaction(TransactionMap::ProoflessExecution))?,
+            builtin_map: rocksdb::RocksDB::open_map(N::ID, storage_mode, MapID::Transaction(TransactionMap::Builtin))?,
             deployment_store,
             execution_store,
             fee_store,
@@ -94,8 +98,24 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         &self.id_map
     }
 
+    /// Returns the proof-less execution map.
+    fn proofless_execution_map(&self) -> &Self::ProoflessExecutionMap {
+        &self.proofless_execution_map
+    }
+
+    /// Returns the built-in map.
     fn builtin_map(&self) -> &Self::BuiltinMap {
         &self.builtin_map
+    }
+
+    /// Stamps the database with the version that a proof-less execution needs.
+    fn allow_proofless_executions(&self) -> Result<()> {
+        self.proofless_execution_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    }
+
+    /// Stamps the database with the version that a built-in transaction needs.
+    fn allow_builtins(&self) -> Result<()> {
+        self.builtin_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 
     /// Returns the deployment store.
@@ -378,5 +398,10 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
     /// Returns the transition store.
     fn transition_store(&self) -> &TransitionStore<N, Self::TransitionStorage> {
         &self.transition_store
+    }
+
+    /// Stamps the database with the version that a fee authorized by a signature needs.
+    fn allow_signed_fees(&self) -> Result<()> {
+        self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 }

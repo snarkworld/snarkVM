@@ -382,6 +382,7 @@ pub(crate) fn transparent_staker_key<N: Network>(address: TAddress) -> Plaintext
     Plaintext::from(Literal::Transparent(address))
 }
 
+#[cfg(test)]
 pub(crate) fn mixed_staker_key<N: Network>(address: BuiltinAddress<N>) -> Result<Plaintext<N>> {
     Ok(match address {
         BuiltinAddress::Transparent(address) => transparent_staker_key(address),

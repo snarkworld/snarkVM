@@ -155,7 +155,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Returns a new fee for the given authorization.
     ///
-    /// A `fee_public` authorization is signed from identity activation and proven before; a `fee_private`
+    /// A `fee_public` authorization is signed from `ConsensusVersion::V25` and proven before; a `fee_private`
     /// authorization is always proven.
     pub fn execute_fee_authorization<R: Rng + CryptoRng>(
         &self,
@@ -257,9 +257,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         authorization.check_valid_records(consensus_version)?;
         // Determine which Varuna version to use.
         let varuna_version = varuna_version_from_consensus(consensus_version);
-        // Retrieve the signed request of a `fee_public` from identity activation, which signs the fee. The
+        // Retrieve the signed request of a `fee_public` from `ConsensusVersion::V25`, which signs the fee. The
         // execution below consumes the authorization.
-        let request = match authorization.is_fee_public() && consensus_version.prices_identities() {
+        let request = match authorization.is_fee_public() && consensus_version >= ConsensusVersion::V25 {
             true => Some(authorization.peek_next()?),
             false => None,
         };

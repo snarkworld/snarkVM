@@ -102,7 +102,14 @@ pub enum ConsensusVersion {
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///      Increases the maximum number of array elements to 8192.
-    ///      Activates short identities, built-in payments, staking, protocol votes and identity pricing.
+    ///      Activates short identities, typed validator signatures and identity pricing.
+    ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
+    ///      committed subdag is aborted without being verified.
+    ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
+    ///      place of a Varuna proof; a proof-authorized one stays valid.
+    ///      Activates proof-less executions, the built-in transaction of the protocol vote, and the proof
+    ///      switch: while `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted,
+    ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
 }
 
@@ -195,7 +202,8 @@ pub const MAINNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V22, 22_962_000),
     // Target: December 8, 2026 at ~16:00 UTC (8 AM PST)
     (ConsensusVersion::V23, 24_602_000),
-    (ConsensusVersion::V24, u32::MAX),
+    // Target: December 16, 2026 at ~00:00 UTC (December 15 at 4 PM PST)
+    (ConsensusVersion::V24, 24_951_000),
     (ConsensusVersion::V25, u32::MAX),
 ];
 

@@ -33,15 +33,15 @@ use super::*;
 
 use console::account::{Signature, ViewKey};
 use snarkvm_ledger_block::{
+    BuiltinAction,
+    BuiltinBody,
     Header,
-    IntentAction,
-    IntentBody,
     Metadata,
     ProofSwitchVote,
     ProofSystem,
     ProtocolVote,
     ProtocolVoteMessage,
-    SignedIntent,
+    SignedBuiltin,
     Transactions,
 };
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
@@ -191,12 +191,8 @@ impl Env {
 
     fn previous_block(&self) -> Block<CurrentNetwork> {
         let vm = &self.vm;
-        let block_hash = vm
-            .block_store()
-            .get_block_hash(vm.block_store().max_height().expect("Test ledger has a tip"))
-            .expect("Test ledger has a tip")
-            .expect("Test ledger has a tip");
-        vm.block_store().get_block(&block_hash).expect("Test ledger has a tip").expect("Test ledger has a tip")
+        let block_hash = vm.block_store().get_block_hash(vm.block_store().max_height().unwrap()).unwrap().unwrap();
+        vm.block_store().get_block(&block_hash).unwrap().unwrap()
     }
 
     /// Assembles the next block from the given parts, which a caller may have tampered with.
@@ -212,7 +208,7 @@ impl Env {
         let previous_block = self.previous_block();
         let state = self.next_state();
         let height = state.block_height();
-        let timestamp = state.block_timestamp().expect("Test ledger has a tip");
+        let timestamp = state.block_timestamp().unwrap();
         let metadata = Metadata::new(
             CurrentNetwork::ID,
             previous_block.round() + 1,
@@ -425,21 +421,18 @@ impl Env {
         submitter: Address<CurrentNetwork>,
         vote: ProtocolVote<CurrentNetwork>,
         salt: u8,
-    ) -> IntentBody<CurrentNetwork> {
+    ) -> BuiltinBody<CurrentNetwork> {
         let block_store = self.vm.block_store();
-        let mut body = IntentBody {
-            network: CurrentNetwork::ID,
-            genesis: block_store.get_block_hash(0).expect("Genesis block query").expect("Initialized test ledger"),
-            state_root: block_store.current_state_root(),
-            expires_at: self.height() + 11,
-            priority_fee: 0,
-            base_fee: 0,
-            salt: [salt; 32],
-            signer: snarkvm_ledger_block::BuiltinAddress::Legacy(submitter),
-            action: IntentAction::ProtocolVote(Box::new(vote)),
-        };
-        body.base_fee = body.minimum_base_fee().expect("Valid protocol vote");
-        body
+        BuiltinBody::new(
+            block_store.get_block_hash(0).unwrap().unwrap(),
+            block_store.current_state_root(),
+            self.height() + 11,
+            0,
+            [salt; 32],
+            submitter,
+            BuiltinAction::ProtocolVote(Box::new(vote)),
+        )
+        .unwrap()
     }
 
     /// Returns a signed `protocol_vote` built-in from `submitter`, valid for ten blocks, that carries
@@ -452,18 +445,9 @@ impl Env {
         salt: u8,
         rng: &mut TestRng,
     ) -> Transaction<CurrentNetwork> {
-        let entries = entries
-            .into_iter()
-            .map(|(a, s)| {
-                (console::account::ValidatorIdentity::Legacy(a), console::account::ValidatorSignature::Legacy(s))
-            })
-            .collect();
-        let vote = ProtocolVote::new(vote, entries).expect("Valid test entries");
-        let body = self.vote_body(Address::try_from(submitter).expect("Test key has an address"), vote, salt);
-        Transaction::from_intent(
-            SignedIntent::sign_legacy(body, submitter, rng).expect("Valid deployment freeze test fixture"),
-        )
-        .expect("Valid deployment freeze test fixture")
+        let vote = ProtocolVote::new_legacy(vote, entries).unwrap();
+        let body = self.vote_body(Address::try_from(submitter).unwrap(), vote, salt);
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, submitter, rng).unwrap()).unwrap()
     }
 
     /// Returns a signed `protocol_vote` built-in from validator 0 that carries the signatures of
@@ -482,9 +466,7 @@ impl Env {
 
     /// Returns the answer of `check_protocol_vote` on the vote of `transaction` for the next block.
     pub(super) fn would_pass(&self, transaction: &Transaction<CurrentNetwork>) -> bool {
-        self.vm
-            .check_protocol_vote(transaction.protocol_vote().expect("Valid test transaction"), self.height() + 1)
-            .expect("Valid test transaction")
+        self.vm.check_protocol_vote(transaction.protocol_vote().unwrap(), self.height() + 1).unwrap()
     }
 
     /// Writes `freeze[key]` and `nonce[key]` directly into committed state, bypassing every vote.
@@ -495,19 +477,14 @@ impl Env {
         store
             .update_key_value(
                 program_id,
-                Identifier::from_str(FREEZE_MAPPING).expect("Valid deployment freeze test fixture"),
+                Identifier::from_str(FREEZE_MAPPING).unwrap(),
                 control_key(key),
-                window.to_value().expect("Valid deployment freeze test fixture"),
+                window.to_value().unwrap(),
             )
-            .expect("Valid deployment freeze test fixture");
+            .unwrap();
         store
-            .update_key_value(
-                program_id,
-                Identifier::from_str(NONCE_MAPPING).expect("Valid nonce"),
-                control_key(key),
-                nonce,
-            )
-            .expect("Valid deployment freeze test fixture");
+            .update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), control_key(key), nonce)
+            .unwrap();
     }
 
     /// Reads the committed `freeze[key]` and `nonce[key]`.
@@ -798,9 +775,7 @@ pub(super) fn confirmed<'a>(
     block
         .transactions()
         .iter()
-        .find(|confirmed| {
-            confirmed.to_unconfirmed_transaction_id().expect("Valid test transaction") == transaction.id()
-        })
+        .find(|confirmed| confirmed.to_unconfirmed_transaction_id().unwrap() == transaction.id())
         .unwrap_or_else(|| panic!("Transaction {} is not confirmed in block {}", transaction.id(), block.height()))
 }
 
@@ -848,11 +823,7 @@ fn test_freeze_version_is_test_height_27() {
     // The built-in vote starts one block later, so block 28 is the one block that extends a tip of
     // the freeze version before the built-in vote.
     assert_eq!(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION, ConsensusVersion::V25);
-    assert_eq!(
-        CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
-            .expect("Valid deployment freeze test fixture"),
-        28
-    );
+    assert_eq!(CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION).unwrap(), 28);
 }
 
 /// The rule end to end, with a real signed vote in a built-in transaction: the vote, FREEZE_DELAY,
@@ -1220,11 +1191,9 @@ fn test_deployment_freeze_activation() {
     let late = env.submit_unproven_with(&env.committee_list(), 4, &QUORUM, &literal, rng);
     let error = env.vm.check_transaction(&late, None, rng).unwrap_err();
     assert!(error.to_string().contains("whose votes are 'protocol_vote' built-in transactions"), "{error}");
-    let importer = env
-        .vm
-        .deploy(&env.keys[2], &importing_program("freeze_test_late_importer"), None, 0, None, rng)
-        .expect("Valid test deployment");
-    env.vm.check_transaction(&importer, None, rng).expect("Valid test transaction");
+    let importer =
+        env.vm.deploy(&env.keys[2], &importing_program("freeze_test_late_importer"), None, 0, None, rng).unwrap();
+    env.vm.check_transaction(&importer, None, rng).unwrap();
     let (block, _) = env.next_block_unverified(&[late.clone(), importer.clone()], rng);
     assert_eq!(outcome(&block, &late), "aborted");
     assert_eq!(outcome(&block, &importer), "accepted");
@@ -1272,11 +1241,7 @@ impl SubmitVotes {
 
     /// The setup on an env whose tip is the activation block.
     fn from_env(env: Env) -> Self {
-        assert_eq!(
-            env.height(),
-            CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
-                .expect("Valid deployment freeze test fixture")
-        );
+        assert_eq!(env.height(), CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION).unwrap());
         assert_eq!(env.nonce(), 0);
         let list = env.committee_list();
         let height = env.height();
@@ -1328,8 +1293,8 @@ fn test_deployment_freeze_submit_votes_threshold_and_replay() {
     // An outsider is funded before the activation block, so that it can submit in block 28.
     let env = Env::new(rng);
     env.advance_to(25, rng);
-    let outsider = PrivateKey::<CurrentNetwork>::new(rng).expect("Generated validator key");
-    let outsider_address = Address::try_from(&outsider).expect("Generated validator key");
+    let outsider = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let outsider_address = Address::try_from(&outsider).unwrap();
     let funding = env.credits(
         &env.keys[0],
         "transfer_public",
@@ -1547,8 +1512,7 @@ fn test_deployment_freeze_submit_votes_stake_changes() {
 
     // The votes signed before the delegation are tallied against the stake after it.
     let [at_threshold, below_threshold] = [at_threshold, below_threshold].map(|(mask, signatures)| {
-        env.try_submit_unproven_raw(&env.keys[0], &list, 4, mask, &signatures, &literal, rng)
-            .expect("Well-formed vote literal")
+        env.try_submit_unproven_raw(&env.keys[0], &list, 4, mask, &signatures, &literal, rng).unwrap()
     });
     let block = env.add_block_unchecked(&[at_threshold.clone(), below_threshold.clone()], rng);
     assert_eq!(block.height(), 28);
@@ -1743,7 +1707,8 @@ fn varuna_switch(env: &Env) -> (Option<Value<CurrentNetwork>>, Option<Value<Curr
 /// The built-in vote: a freeze passes at the threshold and fails one microcredit below. A stale
 /// nonce, a non-member, a duplicate member, a bad signature, signatures over another message and a
 /// vote without entries are rejected with the fee charged. The same signatures cannot pass again,
-/// and a renewal passes.
+/// and a renewal passes. `test_apply_freeze_vote_matches_submit_votes_finalize` in the process crate
+/// holds every failure on the message.
 #[test]
 #[ignore = "slow"]
 fn test_deployment_freeze_vote_threshold_and_failures() {
@@ -1756,12 +1721,9 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
     // The failing votes, in one block. Every one is rejected and charged, and nothing changes.
     let good = env.freeze_vote(Some(200));
     let literal = good.literal();
-    let outsider = PrivateKey::<CurrentNetwork>::new(rng).expect("Generated validator key");
+    let outsider = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let mut with_outsider = env.vote_entries(&QUORUM, &literal, rng);
-    with_outsider.push((
-        Address::try_from(&outsider).expect("Well-formed vote literal"),
-        sign_literal(&outsider, &literal, rng),
-    ));
+    with_outsider.push((Address::try_from(&outsider).unwrap(), sign_literal(&outsider, &literal, rng)));
     let mut duplicate = env.vote_entries(&[0, 1, 2, 0], &literal, rng);
     duplicate.truncate(4);
     let mut bad_signature = env.vote_entries(&QUORUM, &literal, rng);
@@ -1787,7 +1749,7 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
         env.builtin_vote_with(&env.keys[0], good, switch_signatures, 7, rng),
         env.builtin_vote(&[], good, 8, rng),
     ];
-    let fees: u64 = failing.iter().map(|transaction| *transaction.fee_amount().expect("Valid test transaction")).sum();
+    let fees: u64 = failing.iter().map(|transaction| *transaction.fee_amount().unwrap()).sum();
     let balance_before = env.public_balance(submitter);
     // The read-only tally refuses each of them, as finalize does.
     for (index, transaction) in failing.iter().enumerate() {
@@ -1801,10 +1763,10 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
         assert!(matches!(confirmed, ConfirmedTransaction::RejectedBuiltin(..)));
         assert_eq!(confirmed.num_finalize(), 1);
         assert_eq!(
-            env.vm.finalize_store().get_rejected_reason(&transaction.id()).expect("Valid test transaction"),
+            env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
             Some(RejectedReason::VM(
                 Some((protocol_controls_program_id(), 0)),
-                Some(Identifier::from_str("protocol_vote").expect("Valid test vote"))
+                Some(Identifier::from_str("protocol_vote").unwrap())
             )),
             "vote {index}"
         );
@@ -1818,7 +1780,7 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
     let good = FreezeVote { expires: env.height() + 2, ..good };
     let entries = env.vote_entries(&QUORUM, &good.literal(), rng);
     let passing = env.builtin_vote_with(&env.keys[3], good, entries.clone(), 15, rng);
-    let fee = *passing.fee_amount().expect("Valid test fee");
+    let fee = *passing.fee_amount().unwrap();
     let balance_before = env.public_balance(env.address(3));
     assert!(env.would_pass(&passing));
     let block = env.add_block(std::slice::from_ref(&passing), rng);
@@ -1832,12 +1794,12 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
     let freeze = FreezeWindow { start: passed_at + FREEZE_DELAY, end: passed_at + 200 };
     assert_eq!(env.freeze_value(), Some(freeze));
     assert_eq!(env.nonce(), 1);
-    assert_eq!(env.vm.deployment_freeze_policy_at(passed_at + 1).expect("Valid test deployment"), Some(freeze));
-    assert!(!env.vm.is_deployment_frozen_at(freeze.start - 1).expect("Valid test deployment"));
-    assert!(env.vm.is_deployment_frozen_at(freeze.start).expect("Valid test deployment"));
+    assert_eq!(env.vm.deployment_freeze_policy_at(passed_at + 1).unwrap(), Some(freeze));
+    assert!(!env.vm.is_deployment_frozen_at(freeze.start - 1).unwrap());
+    assert!(env.vm.is_deployment_frozen_at(freeze.start).unwrap());
     // The vote touches no key of the proof switch.
     assert_eq!(varuna_switch(&env), (None, None));
-    assert!(!env.vm.are_proofs_disabled_at(passed_at + 1).expect("Readable switch state"));
+    assert!(!env.vm.are_proofs_disabled_at(passed_at + 1).unwrap());
 
     // The same signatures cannot pass again. A renewal on the new nonce passes, and keeps the start.
     let good = FreezeVote { expires: env.height() + 1_000, ..good };
@@ -1940,14 +1902,8 @@ fn test_deployment_freeze_vote_beside_proof_switch_vote() {
     assert_eq!(env.freeze_value(), Some(FreezeWindow { start: 28 + FREEZE_DELAY, end: 28 + 200 }));
     assert_eq!(env.nonce(), 1);
     let disabled = FreezeWindow { start: 29, end: u32::MAX };
-    assert_eq!(
-        varuna_switch(&env),
-        (
-            Some(disabled.to_value().expect("Valid deployment freeze test fixture")),
-            Some(Value::from_str("1u64").expect("Valid deployment freeze test fixture"))
-        )
-    );
-    assert!(env.vm.are_proofs_disabled_at(29).expect("Readable switch state"));
+    assert_eq!(varuna_switch(&env), (Some(disabled.to_value().unwrap()), Some(Value::from_str("1u64").unwrap())));
+    assert!(env.vm.are_proofs_disabled_at(29).unwrap());
 
     // Proofs are disabled. A thaw and a second disable are tallied: the thaw passes on `nonce[0u8]`, and
     // the disable changes nothing, so it is rejected.
@@ -1959,13 +1915,7 @@ fn test_deployment_freeze_vote_beside_proof_switch_vote() {
     assert_eq!(outcome(&block, &again), "rejected");
     assert_eq!(env.freeze_value(), Some(FreezeWindow { start: 0, end: 0 }));
     assert_eq!(env.nonce(), 2);
-    assert_eq!(
-        varuna_switch(&env),
-        (
-            Some(disabled.to_value().expect("Valid deployment freeze test fixture")),
-            Some(Value::from_str("1u64").expect("Valid deployment freeze test fixture"))
-        )
-    );
+    assert_eq!(varuna_switch(&env), (Some(disabled.to_value().unwrap()), Some(Value::from_str("1u64").unwrap())));
 }
 
 /// The built-in vote is a faithful port of `submit_votes`. A submission and a built-in vote carry
@@ -1974,6 +1924,8 @@ fn test_deployment_freeze_vote_beside_proof_switch_vote() {
 /// rejected, and when they are accepted they write the same finalize operations: the window, then
 /// the nonce. The cases are a new freeze, the replacement of a freeze that has ended, a thaw, a
 /// renewal, an expired vote, a signed stake below the threshold, and a nonce at its greatest value.
+/// `test_apply_freeze_vote_matches_submit_votes_finalize` in the process crate compares every rule
+/// of the message and the window.
 #[test]
 #[ignore = "slow"]
 fn test_deployment_freeze_vote_matches_submit_votes() {

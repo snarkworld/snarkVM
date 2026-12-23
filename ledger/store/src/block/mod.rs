@@ -71,18 +71,6 @@ fn to_confirmed_tuple<N: Network>(
     confirmed: ConfirmedTransaction<N>,
 ) -> Result<(ConfirmedTxType<N>, Transaction<N>, Vec<FinalizeOperation<N>>)> {
     match confirmed {
-        ConfirmedTransaction::AcceptedBuiltin(index, tx, operations) => {
-            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, operations))
-        }
-        ConfirmedTransaction::AcceptedProoflessExecution(index, tx, operations) => {
-            Ok((ConfirmedTxType::AcceptedProoflessExecution(index), tx, operations))
-        }
-        ConfirmedTransaction::RejectedBuiltin(index, tx, operations) => {
-            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, operations))
-        }
-        ConfirmedTransaction::RejectedProoflessExecution(index, tx, operations) => {
-            Ok((ConfirmedTxType::RejectedProoflessExecution(index), tx, operations))
-        }
         ConfirmedTransaction::AcceptedDeploy(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::AcceptedDeploy(index), tx, finalize_operations))
@@ -99,6 +87,22 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::AcceptedProoflessExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedProoflessExecution(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedProoflessExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedProoflessExecution(index), tx, finalize_operations))
+        }
     }
 }
 
@@ -108,18 +112,6 @@ fn to_confirmed_transaction<N: Network>(
     finalize_operations: Vec<FinalizeOperation<N>>,
 ) -> Result<ConfirmedTransaction<N>> {
     match confirmed_type {
-        ConfirmedTxType::AcceptedBuiltin(index) => {
-            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
-        }
-        ConfirmedTxType::AcceptedProoflessExecution(index) => {
-            ConfirmedTransaction::accepted_proofless_execution(index, transaction, finalize_operations)
-        }
-        ConfirmedTxType::RejectedBuiltin(index) => {
-            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
-        }
-        ConfirmedTxType::RejectedProoflessExecution(index) => {
-            ConfirmedTransaction::rejected_proofless_execution(index, transaction, finalize_operations)
-        }
         ConfirmedTxType::AcceptedDeploy(index) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::accepted_deploy(index, transaction, finalize_operations)
@@ -135,6 +127,22 @@ fn to_confirmed_transaction<N: Network>(
         ConfirmedTxType::RejectedExecute(index, rejected) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedProoflessExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_proofless_execution(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedProoflessExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_proofless_execution(index, transaction, finalize_operations)
         }
     }
 }
@@ -809,10 +817,12 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
+        // A rejected built-in transaction or proof-less execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
-            .filter(|tx| tx.is_rejected())
+            .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
 
@@ -929,10 +939,12 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
+        // A rejected built-in transaction or proof-less execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
-                .filter(|tx| tx.is_rejected())
+                .filter(|tx| tx.to_rejected().is_some())
                 .map(|tx| Ok((tx.to_unconfirmed_transaction_id()?, tx.to_rejected_id()?)))
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
@@ -1022,13 +1034,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected proof-less execution included,
+        // so the index of rejected and aborted IDs answers for the other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // Rejected calls and votes keep their original IDs in the confirmed transaction map.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedProoflessExecution(_) | ConfirmedTxType::RejectedBuiltin(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
@@ -1339,17 +1360,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns the transaction for the given `TransactionID`, or `None` if no transaction of this ID exists.
     fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs: a later block may abort the ID of a confirmed transaction, and
+        // the index then names that block.
+        if let Some(transaction) = self.transaction_store().get_transaction(transaction_id)? {
+            return Ok(Some(transaction));
+        }
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
-            return self.transaction_store().get_transaction(transaction_id);
+            return Ok(None);
         };
-        // A rejected signed intent is stored under its original ID. Resolving it through its block would recurse.
-        if let Some(transaction @ (Transaction::Builtin(..) | Transaction::ProoflessExecution(..))) =
-            self.transaction_store().get_transaction(transaction_id)?
-        {
-            return Ok(Some(transaction));
-        }
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
         };
@@ -1396,44 +1417,42 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// - `Ok(None)` if no such unconfirmed transaction exist
     /// - `Err(_)` if any other error occured (most likely a storage corruption)
     fn get_unconfirmed_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs, as in `get_transaction`.
+        if let Some(txn) = self.transaction_store().get_transaction(transaction_id)? {
+            // If the transaction is a fee transaction, return the original execution/deployment instead.
+            let Transaction::Fee(_, fee) = txn else {
+                return Ok(Some(txn));
+            };
+            // Look up the original transaction in its block.
+            let Some(block_hash) = self.find_block_hash(transaction_id)? else {
+                // This is an error, because a fee transaction must always have an original transaction associated with it.
+                bail!("Transaction {transaction_id} is a fee transaction with no associated block");
+            };
+            return match self.get_block_transactions(&block_hash)? {
+                Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
+                None => bail!(
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transactions entry exists for it"
+                ),
+            };
+        }
+
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
-        match self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? {
-            Some(block_hash) => match self.get_block_transactions(&block_hash)? {
-                Some(transactions) => {
-                    match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
-                        Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
-                        None => Ok(None),
-                    }
-                }
-                // This is an error, because there must always be a transactions entry for a known block hash.
-                None => bail!(
-                    "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
-                ),
-            },
-            None => {
-                let Some(txn) = self.transaction_store().get_transaction(transaction_id)? else {
-                    return Ok(None);
-                };
-
-                // If the transaction is a fee transaction, return the original execution/deployment instead.
-                if let Transaction::Fee(_, fee) = txn {
-                    // Look up the original transaction in its block.
-                    let Some(block_hash) = self.find_block_hash(transaction_id)? else {
-                        // This is an error, because a fee transaction must always have an original transaction associated with it.
-                        bail!("Transaction {transaction_id} is a fee transaction with no associated block");
-                    };
-
-                    match self.get_block_transactions(&block_hash)? {
-                        Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
-                        None => bail!(
-                            "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
-                        ),
-                    }
-                } else {
-                    Ok(Some(txn))
+        let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
+            return Ok(None);
+        };
+        match self.get_block_transactions(&block_hash)? {
+            Some(transactions) => {
+                match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
+                    Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
+                    None => Ok(None),
                 }
             }
+            // This is an error, because there must always be a transactions entry for a known block hash.
+            None => bail!(
+                "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
+            ),
         }
     }
 
